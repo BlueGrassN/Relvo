@@ -1,45 +1,71 @@
-<p align="center">
+<div align="center">
   <a href="https://relvo.boot.im/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/brand/relvo-logo-dark.svg">
-      <img src="web/src/assets/brand/relvo-logo.svg" width="220" alt="Relvo">
+      <img src="web/src/assets/brand/relvo-logo.svg" width="235" alt="Relvo">
     </picture>
   </a>
-</p>
 
-# Relvo 社区版
+  <p><em>Relvo 社区版 · 开源、自托管的 TCP / UDP 转发平台</em></p>
+  <p>在一个面板里管理多台 Linux 服务器，配置端口转发和加密隧道，查看线路状态与流量用量。</p>
 
-Relvo 是一款开源、自托管的 TCP / UDP 转发平台。你可以在一个网页面板里管理多台 Linux 服务器，设置流量从哪里进入、经过哪些节点、最终送到哪个服务。
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/BlueGrassN/Relvo" alt="AGPL-3.0"></a>
+  <a href="https://github.com/BlueGrassN/Relvo/actions/workflows/ci.yml"><img src="https://github.com/BlueGrassN/Relvo/actions/workflows/ci.yml/badge.svg?branch=main" alt="Relvo CI"></a>
+  <a href="https://github.com/BlueGrassN/Relvo/releases/latest"><img src="https://img.shields.io/badge/Linux-AMD64%20%7C%20ARM64-555555?logo=linux&amp;logoColor=white" alt="Linux AMD64 / ARM64"></a>
+  <a href="https://github.com/BlueGrassN/Relvo/stargazers"><img src="https://img.shields.io/github/stars/BlueGrassN/Relvo?style=flat&amp;color=%23ED8936&amp;logo=github" alt="Stars"></a>
+  <a href="https://github.com/BlueGrassN/Relvo/forks"><img src="https://img.shields.io/github/forks/BlueGrassN/Relvo?style=flat&amp;color=%237251ED&amp;logo=github" alt="Forks"></a>
 
-例如，你有一台公网服务器和一台没有公网 IP 的内网主机。用公网服务器做入口，让内网主机主动回连，就能通过公网入口访问内网服务。证书、节点和转发规则都由你自己管理。
+🌐 [官方网站](https://relvo.boot.im/)　·　📖 [使用教程](https://relvo.boot.im/docs/community/)　·　📦 [下载最新版](https://github.com/BlueGrassN/Relvo/releases/latest)　·　💬 [问题反馈](https://github.com/BlueGrassN/Relvo/issues)
 
-[官网](https://relvo.boot.im/) · [社区版使用教程](https://relvo.boot.im/docs/community/) · [下载最新版](https://github.com/BlueGrassN/Relvo/releases/latest) · [English](README_EN.md)
+**简体中文**　|　[English](README_EN.md)
 
-## 一键安装面板
+</div>
 
-在 Linux **AMD64 或 ARM64** 主机上，以 root 身份执行。安装器会自动识别架构、下载最新正式版、校验文件并启动面板。
+---
+
+## 一键安装
+
+在运行 **Linux AMD64 或 ARM64** 的面板主机上，以 root 身份执行以下命令。安装脚本会自动识别架构，下载并校验最新正式版，然后启动面板。
 
 ```sh
 curl -fsSL https://github.com/BlueGrassN/Relvo/releases/latest/download/install.sh | sh
 ```
 
-安装后，按[首次登录与 HTTPS 配置](https://relvo.boot.im/docs/community/#install)获取初始账号并设置访问地址。之后在面板里[添加节点](https://relvo.boot.im/docs/community/#agent)，就可以[创建第一条转发规则](https://relvo.boot.im/docs/community/#rule)。
+> 第一次使用？从[查看初始账号](https://relvo.boot.im/docs/community/#install)开始，配置好 [HTTPS](https://relvo.boot.im/docs/community/#https) 后，就可以在面板里[添加节点](https://relvo.boot.im/docs/community/#agent)了。面板包已包含两种架构的节点程序。
 
-## 社区版能做什么
+---
 
-| 使用场景 | Relvo 提供的功能 |
-| --- | --- |
-| 管理多台服务器 | 在面板生成节点安装命令，按用途分组，逐台查看在线状态和规则是否已同步。 |
-| 转发端口 | 将入口端口指向目标服务。两台服务器之间需要中转时，可用 TLS 或 WSS 加密隧道，最多支持三跳。 |
-| 让多个网站共用 443 端口 | 在单目标 TCP 直连规则中，按 TLS 握手里的域名分流。证书保留在各自的源站。 |
-| 控制流量用量 | 查看活跃连接和流量趋势，分别限制上传与下载速率，设置周期流量配额。 |
-| 迁移和备份 | 导入已有的 realm、gost 直连规则，保存前先预览。支持定时将加密备份发送到 S3、WebDAV 或 Telegram。 |
+## 功能简介
+
+把网站接到一台新的公网服务器上，或让没有公网 IP 的内网主机接收访问请求，都可以从一条转发规则开始。你只需选好入口、端口和目标服务，就能在面板里看到哪些节点已应用规则。
+
+### 连接你的服务
+
+- **端口转发**　将入口的 TCP 或 UDP 端口转发到指定服务。例如，将入口的 `23001` 端口转到网站的 `443` 端口。[创建第一条规则](https://relvo.boot.im/docs/community/#rule)
+- **域名分流**　多个 HTTPS 网站可以共用一个入口端口。Relvo 根据 TLS 握手中的域名选择目标，证书留在各自的源站。[配置同端口分流](https://relvo.boot.im/docs/community/#sni)
+- **加密隧道**　通过 TLS 或 WSS 串联入口、中转和出口节点，最多支持三跳。[选择转发路径](https://relvo.boot.im/docs/community/#routes)
+- **反向连接**　内网出口可以主动连接公网入口，无需在内网侧开放隧道监听端口。[接入内网服务](https://relvo.boot.im/docs/community/#reverse)
+
+### 管理节点与流量
+
+- **节点管理**　按用途分组，查看节点在线状态、规则同步进度和活跃连接。
+- **限速与配额**　分别限制每条规则的上传、下载速率，按周期分配流量并查看用量趋势。
+- **规则迁移**　导入支持的 realm、gost 直连规则或 JSON、CSV 文件，预览确认后再保存。
+- **加密备份**　定时将备份发送至 S3、WebDAV 或 Telegram，支持恢复前校验。
+
+---
 
 ## 面板预览
 
+社区版提供五套主题，每套都支持浅色与深色模式。下图是默认的「云境」主题。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/3-dark.webp">
-  <img src="web/src/assets/theme-previews/3-light.webp" alt="Relvo 社区版面板预览" width="100%">
+  <img src="web/src/assets/theme-previews/3-light.webp" alt="Relvo 社区版面板，展示在线节点、活跃连接、流量趋势和节点用量排名" width="100%">
 </picture>
 
-社区版采用 [AGPL-3.0](LICENSE) 开源许可。遇到问题可以查阅[常见问题](https://relvo.boot.im/docs/community/#faq)或[提交反馈](https://github.com/BlueGrassN/Relvo/issues)。
+## 帮助与支持
+
+[常见问题](https://relvo.boot.im/docs/community/#faq) · [限速与配额](https://relvo.boot.im/docs/community/#limits) · [导入规则](https://relvo.boot.im/docs/community/#import) · [备份与升级](https://relvo.boot.im/docs/community/#backup) · [提交问题](https://github.com/BlueGrassN/Relvo/issues)
+
+Relvo 社区版使用 [AGPL-3.0](LICENSE) 开源许可。
