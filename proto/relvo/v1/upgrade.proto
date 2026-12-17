@@ -1,0 +1,57 @@
+syntax = "proto3";
+
+package relvo.v1;
+
+enum UpgradeStage {
+  UPGRADE_STAGE_UNSPECIFIED = 0;
+  UPGRADE_STAGE_DOWNLOADING = 1;
+  UPGRADE_STAGE_VERIFYING = 2;
+  UPGRADE_STAGE_INSTALLING = 3;
+  UPGRADE_STAGE_RESTARTING = 4;
+  UPGRADE_STAGE_SUCCEEDED = 5;
+  UPGRADE_STAGE_FAILED = 6;
+}
+
+message UpgradeTask {
+  string task_id = 1;
+  string target_version = 2;
+  string package_url = 3;
+  string sha256_hex = 4;
+  string ed25519_sig_b64 = 5;
+  bool requires_panel_token = 6;
+  int64 issued_at_unix = 7;
+  int64 expires_at_unix = 8;
+  // Required runtime OS (linux) and architecture (x86_64 or aarch64).
+  // These differ from the architecture labels used in package filenames.
+  string target_os = 9;
+  string target_arch = 10;
+  // Required positive size. Cap the download and verify the exact byte count.
+  uint64 package_size_bytes = 11;
+  reserved 100 to 199;
+}
+
+message UpgradeStatusReport {
+  string task_id = 1;
+  string node_id = 2;
+  reserved 3;
+  reserved "stage";
+  bool success = 4;
+  string active_version = 5;
+  string message = 6;
+  int64 reported_at_unix = 7;
+  UpgradeStage stage_state = 8;
+  reserved 100 to 199;
+}
+
+message CertRenewRequest {
+  string node_id = 1;
+  string csr_pem = 2;
+  string current_serial_hex = 3;
+}
+
+message CertRenewResponse {
+  string cert_pem = 1;
+  string ca_bundle_pem = 2;
+  bytes crl_signed_payload = 3;
+  int64 expires_at_unix = 4;
+}

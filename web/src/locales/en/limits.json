@@ -1,0 +1,22 @@
+{
+  "label": "Speed limit",
+  "unlimited": "Unlimited",
+  "default": "Unlimited (system default)",
+  "custom": "Custom speed",
+  "standard": "Standard speeds",
+  "saved": "Saved profiles",
+  "mbps": "Speed (Mbps)",
+  "hint": "All connections share this default speed in each direction. Directional limits in advanced settings take priority.",
+  "invalidSpeed": "Enter a positive speed in steps of 0.000001 Mbps (1 bit/s).",
+  "manage": "Profiles",
+  "localOnly": "Profiles are saved in this browser for your account and workspace. Each rule keeps its speed even if you remove the profile.",
+  "name": "Profile name",
+  "nameExample": "Video calls",
+  "invalidName": "Enter a profile name of up to {{max}} characters.",
+  "duplicateName": "Choose a different name. This one is already in use.",
+  "full": "You’ve saved {{max}} profiles. Remove one to add another.",
+  "saveAndApply": "Save and use",
+  "remove": "Remove {{name}}",
+  "readError": "This browser can’t load your saved profiles. You can still choose a speed.",
+  "saveError": "Couldn’t save this change. Reopen the rule editor and check browser storage."
+}

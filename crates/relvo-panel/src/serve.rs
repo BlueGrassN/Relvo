@@ -1,0 +1,713 @@
+//! The shared panel server loads configuration, assembles services,
+//! runs bootstrap, and starts background tasks for billing, lifecycle
+//! sweeps, and scheduled backups. It then accepts connections and drains
+//! them on shutdown. The CLI in `main.rs` and downstream editions call
+//! [`run_serve`] to use this lifecycle.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+mod control;
+mod shutdown;
+#[path = "serve/tls.rs"]
+mod tls;
+pub use tls::{PreparedTls, prepare_tls, resolve_tls_config, resolve_tls_config_with_binding};
+use tracing_subscriber::EnvFilter;
+
+use relvo_panel_core::security::notify::{Notifier, alert_event_from_panel};
+use relvo_panel_core::security::notify_config::AlertConfig;
+use relvo_panel_core::security::settings::SecuritySettingsService;
+use relvo_panel_core::services::lifecycle::LifecycleService;
+use relvo_panel_core::services::rollup::RollupService;
+
+use crate::assemble::{self, assemble, bootstrap_admin, read_init_token};
+use crate::config::Config;
+use crate::{acme, assets, pkg_cache, router, server};
+
+/// Billing drain deadline on shutdown.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(5);
+
+/// Hard bound on the graceful serve drain. SSE forwarders end on
+/// the shutdown watch (belt 1); this timeout is belt 2 — past it,
+/// the serve future is dropped and teardown (abort + billing
+/// drain) proceeds regardless of any lingering connection.
+const SERVE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub fn init_tracing(filter: &str) -> anyhow::Result<()> {
+    let env_filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init()
+        .map_err(|_| anyhow::anyhow!("tracing subscriber is already initialized"))?;
+    Ok(())
+}
+
+/// `serve` subcommand body: config → assembly → bootstrap →
+/// background tasks → accept loop → graceful drain.
+fn prepare_acme_and_epoch(
+    assembled: &crate::assemble::Assembled,
+    config: &Config,
+    secret_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    // Persist/restore the EndpointsUpdate sequence counter
+    // (append-only store beside the CA master key): agents reject
+    // epochs <= their last persisted value, so a restart reset
+    // would strand the fleet.
+    assembled
+        .hub
+        .set_endpoints_epoch_store(secret_dir.join("endpoints-epoch.log"));
+    // ACME validation/preparation (see acme.rs): resolve the cert
+    // dir now; provisioning runs below once the challenge store
+    // exists, fail-closed before the real serve binds TLS.
+    let acme_cert_dir = secret_dir.join("acme");
+    acme::prepare(&config.acme, &acme_cert_dir)
+}
+
+pub async fn run_serve(
+    config_path: Option<&Path>,
+    init_token_file: Option<PathBuf>,
+    bootstrap_email_override: Option<String>,
+) -> anyhow::Result<()> {
+    let config = load_config(config_path)?;
+    init_tracing(&config.effective_log_filter())?;
+    relvo_sys_io::ignore_sigpipe()?;
+    match relvo_sys_io::raise_nofile_limit(65_536) {
+        Ok(status) => {
+            tracing::info!(
+                soft = status.soft,
+                hard = status.hard,
+                "file descriptor limits"
+            );
+        }
+        Err(err) => tracing::warn!(error = %err, "could not raise nofile limit; continuing"),
+    }
+
+    // Ensure parent directories for the database + secret dir exist
+    // before connect/create calls (sqlite create_if_missing still
+    // needs the directory itself).
+    ensure_parent_dir(&config.database_url())?;
+    let secret_dir = config.effective_secret_dir();
+    std::fs::create_dir_all(&secret_dir).map_err(|err| {
+        anyhow::anyhow!("cannot create secret dir {}: {err}", secret_dir.display())
+    })?;
+
+    let assembled = assemble(
+        &config.database_url(),
+        &config.secret_base_path,
+        &config.panel_domain,
+        &config.effective_agent_endpoints(),
+        &secret_dir,
+    )
+    .await?;
+    let state = assembled.state.clone();
+    let cert_dir = prepare_acme_and_epoch(&assembled, &config, &secret_dir)?;
+
+    // First-run bootstrap (prints the generated password once).
+    let init_token = match &init_token_file {
+        Some(path) => Some(read_init_token(path)?),
+        None => None,
+    };
+    let admin_email = bootstrap_email_override
+        .as_deref()
+        .unwrap_or(&config.admin_email);
+    bootstrap_admin(&state, admin_email, init_token.as_ref()).await?;
+
+    let public_base = compute_public_base(&config);
+    let pkg = Arc::new(pkg_cache::PkgCacheConfig {
+        dir: config.pkg_cache_dir.clone(),
+        upstream_url: config.pkg_upstream_url.clone(),
+        upstream_pins: config.pkg_upstream_sha256.clone(),
+        public_base,
+    });
+    let challenges = Arc::new(acme::ChallengeStore::new());
+    let embedded_assets = Arc::new(assets::AssetSource::Embed);
+    let (shutdown_tx, shutdown_rx) = server::shutdown_channel();
+    let router = router::build_router(
+        state.clone(),
+        assembled.hub.clone(),
+        &embedded_assets,
+        &pkg,
+        challenges.clone(),
+        shutdown_rx.clone(),
+    );
+
+    // TLS material: ACME (provisioned/renewed fail-closed) xor an
+    // operator-configured cert pair (see `resolve_tls_config`).
+    let tls_challenges = Arc::new(acme::ChallengeStore::new());
+    let tls = prepare_tls(&config, &cert_dir, &tls_challenges, async { Ok(true) })
+        .await?
+        .with_private_control(&config, &state, &assembled.hub)
+        .await?;
+
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .map_err(|err| anyhow::anyhow!("cannot bind {}: {err}", config.listen))?;
+    // Start long-lived tasks only after TLS preparation and bind succeed.
+    // Background billing flusher + lifecycle sweep (60s cadence).
+    let (flusher, sweep) = spawn_background_tasks(&assembled, &state);
+    // Operator-alert subscriber (event_bus -> Notifier). Secrets
+    // resolve from the environment by config-named variables.
+    let alert_subscriber = spawn_alert_subscriber(
+        &state,
+        config.alert_tg_bot_token(),
+        config.alert_webhook_secret(),
+    );
+    // Periodic RTT matrix sweep (300s cadence), own dispatcher
+    // instance (see `spawn_matrix_sweep_task` for the limiter note).
+    let matrix_sweep = spawn_matrix_sweep_task(&assembled);
+    // The hub event pump delivers debounced `route.changed` events, quota
+    // hints, and node state updates, including drain notifications, to agents.
+    // The hub keeps the task handle for `stop_pump` during shutdown.
+    assembled.hub.start_pump().await;
+
+    let backup_scheduler = spawn_backup_scheduler(state.clone(), secret_dir.clone(), shutdown_rx);
+    tracing::info!(
+        listen = %config.listen,
+        secret_base = %config.secret_base_path,
+        tls = tls.is_native(),
+        "relvo-panel serving"
+    );
+    let served = tls
+        .serve(
+            listener,
+            server::with_external_tls_origin(&config, router),
+            shutdown_tx,
+            SERVE_DRAIN_TIMEOUT,
+            || async { true },
+        )
+        .await;
+
+    let shutdown = shutdown::stop(
+        &assembled,
+        flusher,
+        [sweep, alert_subscriber, backup_scheduler, matrix_sweep],
+        tokio::time::Instant::now() + SHUTDOWN_DRAIN,
+    )
+    .await;
+    if let Err(error) = &shutdown {
+        tracing::error!(%error, "panel shutdown incomplete");
+    }
+    served.and(shutdown)
+}
+
+/// Spawn the periodic RTT matrix sweep (300s cadence) feeding the
+/// shared panel-wide segment recorder. The sweep keeps its OWN
+/// diag limiter instance deliberately: it is system-initiated (nil
+/// principal, no user principal cap applies), so it must neither
+/// be starved by user diag traffic nor consume the shared user
+/// global/per-subject permits the router wires; its concurrency
+/// is separately bounded by the sweep's chunk cap.
+#[must_use]
+pub fn spawn_matrix_sweep_task(assembled: &assemble::Assembled) -> tokio::task::JoinHandle<()> {
+    relvo_panel_core::routes::diag::spawn_matrix_sweep(
+        assembled.hub.clone(),
+        Arc::new(relvo_panel_core::routes::diag::HubDiagTaskDispatcher::new(
+            assembled.hub.clone(),
+        )),
+    )
+}
+
+/// Background billing flusher + 60s lifecycle sweep handles.
+/// Pass the first handle to `BillingService::shutdown_flusher` on exit.
+#[must_use]
+pub fn spawn_background_tasks(
+    assembled: &assemble::Assembled,
+    state: &relvo_panel_core::state::AppState,
+) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+    let flusher = assembled.billing.spawn_flusher();
+    let lifecycle = LifecycleService::from_state(state);
+    let rollup = RollupService::new(state.db.clone());
+    let sweep = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            if let Err(err) = lifecycle.run_sweep(chrono::Utc::now()).await {
+                tracing::warn!(error = %err, "lifecycle sweep failed");
+            }
+            // Run retention on the same 60s tick. Traffic deltas, batches, and
+            // minute rollups expire after 7 days. Hourly rollups expire after 90 days.
+            if let Err(err) = rollup.run_ttl_cleanup(chrono::Utc::now()).await {
+                tracing::warn!(error = %err, "traffic TTL cleanup failed");
+            }
+        }
+    });
+    (flusher, sweep)
+}
+
+/// Operator-alert subscriber: the production consumer of
+/// `AppState.event_bus` alerts. For every
+/// `alert_event_from_panel`-classified event it rebuilds the
+/// [`AlertConfig`] from current DB settings plus the runtime
+/// secrets resolved from the environment (config env-name fields,
+/// see `config.rs`) and dispatches via [`Notifier`].
+/// Settings are re-read per alert so admin changes apply without
+/// a restart. Broadcast lag warns and continues; a misconfigured
+/// channel set warns loudly per event and never panics the task.
+/// Secrets are never logged (the notifier's own errors are
+/// generic channel/status strings by design).
+#[must_use]
+pub fn spawn_alert_subscriber(
+    state: &relvo_panel_core::state::AppState,
+    tg_bot_token: Option<relvo_crypto::Zeroizing<String>>,
+    webhook_secret: Option<relvo_crypto::Zeroizing<String>>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_alert_subscriber_with(state.clone(), tg_bot_token, webhook_secret, |config| {
+        Notifier::new(config)
+    })
+}
+
+fn spawn_alert_subscriber_with<F>(
+    state: relvo_panel_core::state::AppState,
+    tg_bot_token: Option<relvo_crypto::Zeroizing<String>>,
+    webhook_secret: Option<relvo_crypto::Zeroizing<String>>,
+    make_notifier: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(AlertConfig) -> Result<Notifier, relvo_panel_core::error::ApiError> + Send + 'static,
+{
+    // Subscribe synchronously, before spawning: events published
+    // in the gap (startup bursts) must not be missed.
+    let mut rx = state.event_bus.subscribe();
+    tokio::spawn(async move {
+        let settings_service = SecuritySettingsService::new(state.db.clone());
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let Some(alert) = alert_event_from_panel(&event) else {
+                        continue;
+                    };
+                    let settings = match settings_service.get().await {
+                        Ok(settings) => settings,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "alert settings load failed; alert skipped");
+                            continue;
+                        }
+                    };
+                    let config = AlertConfig::from_settings(
+                        &settings,
+                        tg_bot_token.clone(),
+                        webhook_secret.clone(),
+                    );
+                    match make_notifier(config) {
+                        Ok(notifier) => {
+                            let report = notifier.dispatch(&alert).await;
+                            if !report.is_clean() {
+                                tracing::warn!(
+                                    event_type = %alert.event_type,
+                                    errors = ?report.errors,
+                                    "alert dispatch reported channel failures"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                event_type = %alert.event_type,
+                                error = %err,
+                                "alert config invalid; alert skipped"
+                            );
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "alert subscriber lagged; continuing");
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    })
+}
+
+/// Every 30 seconds, read the stored configuration's `updated_at` timestamp
+/// (epoch milliseconds) without unsealing secrets. When a backup is due,
+/// export it, push it to enabled sinks, and prune old backups.
+/// The scheduler unseals secrets with Argon2id in `resolve_scheduler`
+/// only when the peek changed (a config PUT), on first sight, or
+/// when a run is due — an unchanged config that is not due (or
+/// is idle with no stored passphrase) skips it entirely. On a
+/// peek change the anchor is recomputed from the new interval
+/// (`now + interval`, `run_on_start` honoured only when no run
+/// was scheduled before), so a PUT never leaves a stale
+/// `next_run` computed from the old cadence. Ends on the shared
+/// shutdown watch (and is aborted on teardown like the sweep).
+#[must_use]
+pub fn spawn_backup_scheduler(
+    state: relvo_panel_core::state::AppState,
+    secret_dir: PathBuf,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Some(service) = state.backup_service.clone() else {
+            return;
+        };
+        let backup_dir = secret_dir.join("backups");
+        // Outer `None` = never peeked; inner value = last peek.
+        let mut last_peek: Option<Option<i64>> = None;
+        let mut next_run: Option<tokio::time::Instant> = None;
+        // Last successful resolve found no stored passphrase.
+        let mut idle = false;
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_secs(30)) => {}
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let peek =
+                match relvo_panel_core::routes::backup::store::peek_scheduler_updated_at(&state.db)
+                    .await
+                {
+                    Ok(peek) => peek,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "backup config peek failed");
+                        continue;
+                    }
+                };
+            let now = tokio::time::Instant::now();
+            let changed = last_peek != Some(peek);
+            if !changed {
+                if idle {
+                    continue;
+                }
+                if next_run.is_some_and(|at| now < at) {
+                    // Unchanged and not due: skip the full
+                    // resolve (and its Argon2id unseals) entirely.
+                    continue;
+                }
+            }
+            let resolved = match relvo_panel_core::routes::backup::resolve_scheduler(&state).await {
+                Ok(resolved) => resolved,
+                Err(err) => {
+                    tracing::warn!(error = %err, "backup config resolve failed");
+                    continue;
+                }
+            };
+            // Only a successful resolve advances the peek cache,
+            // so a failed resolve retries on the next tick.
+            last_peek = Some(peek);
+            let Some(resolved) = resolved else {
+                idle = true;
+                next_run = None;
+                continue;
+            };
+            idle = false;
+            let due = if changed {
+                // Re-anchor on the new cadence (no stale
+                // next_run from the previous interval);
+                // run_on_start applies only when nothing was
+                // scheduled before this config appeared.
+                let had_anchor = next_run.is_some();
+                next_run = Some(now + resolved.scheduler.interval);
+                !had_anchor && resolved.scheduler.run_on_start
+            } else {
+                match next_run {
+                    None => {
+                        next_run = Some(now + resolved.scheduler.interval);
+                        resolved.scheduler.run_on_start
+                    }
+                    Some(at) => now >= at,
+                }
+            };
+            if !due {
+                continue;
+            }
+            if next_run.is_some_and(|at| at <= now) {
+                next_run = Some(now + resolved.scheduler.interval);
+            }
+            let scheduler = relvo_panel_core::backup::scheduler::BackupScheduler::new(
+                service.clone(),
+                resolved.scheduler.clone(),
+                backup_dir.clone(),
+                resolved.tg,
+                resolved.s3,
+                resolved.webdav,
+            );
+            if let Err(err) = scheduler.run_once(&resolved.passphrase).await {
+                tracing::warn!(error = %err, "scheduled backup failed");
+            }
+        }
+    })
+}
+
+/// Public base for the generated installer: explicit config
+/// wins; otherwise derive scheme (https under TLS) + domain +
+/// secret path. `PANEL_BASE` env in the script overrides both.
+#[must_use]
+pub fn compute_public_base(config: &Config) -> Option<String> {
+    if let Some(base) = &config.public_base_url {
+        return Some(base.trim_end_matches('/').to_owned());
+    }
+    let domain = config.panel_domain.trim().trim_end_matches('/');
+    if domain.is_empty() {
+        return None;
+    }
+    let scheme = if config.acme.enabled
+        || config.tls_cert_path.is_some()
+        || config.tls_termination == crate::config::TlsTermination::External
+    {
+        "https"
+    } else {
+        "http"
+    };
+    Some(format!("{scheme}://{domain}{}", config.secret_base_path))
+}
+
+/// Belt 2 of graceful shutdown: bound the drain *after* the
+/// shutdown signal fires, never from startup. Belt 1 (in
+/// `server::serve_http`) broadcasts the signal to long-lived
+/// streams (SSE) and axum's graceful future; if the serve
+/// future still has not returned `drain_timeout` after the
+/// signal, it is dropped here and the caller proceeds to
+/// abort + billing drain. The shutdown receiver is subscribed
+/// **before** the sender moves into `serve_http` so no signal
+/// can be missed.
+pub async fn serve_bounded(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    tls_config: Option<Arc<rustls::ServerConfig>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    drain_timeout: Duration,
+) -> anyhow::Result<()> {
+    serve_bounded_with_tls(
+        listener,
+        router,
+        tls_config.map(server::tls_state::TlsSource::Static),
+        shutdown_tx,
+        drain_timeout,
+    )
+    .await
+}
+
+async fn serve_bounded_with_tls(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    tls: Option<server::tls_state::TlsSource>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    drain_timeout: Duration,
+) -> anyhow::Result<()> {
+    let mut shutdown_rx = shutdown_tx.subscribe();
+    let mut serve_fut = Box::pin(server::serve_http_with_tls(
+        listener,
+        router,
+        tls,
+        shutdown_tx,
+    ));
+    tokio::select! {
+        result = &mut serve_fut => result,
+        () = async move {
+            let _ = shutdown_rx.wait_for(|value| *value).await;
+            tokio::time::sleep(drain_timeout).await;
+        } => {
+            tracing::warn!(
+                bound_secs = drain_timeout.as_secs(),
+                "graceful serve drain timed out after shutdown signal; forcing shutdown"
+            );
+            Ok(())
+        }
+    }
+}
+
+pub fn load_config(path: Option<&Path>) -> anyhow::Result<Config> {
+    if let Some(path) = path {
+        return Config::load(path);
+    }
+    let config = Config::default();
+    config.validate()?;
+    Ok(config)
+}
+
+/// Create the parent directory of a bare sqlite file path when the
+/// URL names one (`sqlite://...` / `sqlite:...` forms pass through
+/// untouched besides `:memory:`).
+pub fn ensure_parent_dir(database_url: &str) -> anyhow::Result<()> {
+    let Some(rest) = database_url.strip_prefix("sqlite://") else {
+        return Ok(());
+    };
+    let file_part = rest.split('?').next().unwrap_or(rest);
+    if file_part.is_empty() || file_part == ":memory:" {
+        return Ok(());
+    }
+    let path = Path::new(file_part);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            anyhow::anyhow!("cannot create database dir {}: {err}", parent.display())
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    #[test]
+    fn installer_base_tracks_tls_mode_but_keeps_operator_override() {
+        let mut config = Config {
+            panel_domain: "panel.example.test".into(),
+            secret_base_path: "/hidden".into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            compute_public_base(&config).as_deref(),
+            Some("http://panel.example.test/hidden")
+        );
+        config.acme.enabled = true;
+        assert_eq!(
+            compute_public_base(&config).as_deref(),
+            Some("https://panel.example.test/hidden")
+        );
+        config.public_base_url = Some("https://front.example.test/custom/".into());
+        assert_eq!(
+            compute_public_base(&config).as_deref(),
+            Some("https://front.example.test/custom")
+        );
+    }
+
+    #[tokio::test]
+    async fn no_tls_is_an_explicit_mode_not_an_error_fallback() {
+        let mut config = Config::default();
+        let dir = std::env::temp_dir().join(format!("relvo-no-cert-{}", uuid::Uuid::new_v4()));
+        let challenges = Arc::new(acme::ChallengeStore::new());
+        assert!(
+            resolve_tls_config(&config, &dir, &challenges)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        config.tls_cert_path = Some(dir.join("cert.pem"));
+        assert!(
+            resolve_tls_config(&config, &dir, &challenges)
+                .await
+                .is_err()
+        );
+        config.tls_key_path = Some(dir.join("key.pem"));
+        assert!(
+            resolve_tls_config(&config, &dir, &challenges)
+                .await
+                .is_err()
+        );
+        config.acme.enabled = true;
+        let err = resolve_tls_config(&config, &dir, &challenges)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not both"));
+    }
+
+    /// Subscriber wiring: a `quota_alert` published on the app
+    /// event bus reaches the fake webhook transport (loopback
+    /// factory flips only the test seam flag; production factory
+    /// is `Notifier::new`).
+    #[tokio::test]
+    async fn alert_subscriber_dispatches_quota_alert_to_webhook() {
+        check_webhook_delivery(false).await;
+    }
+
+    #[tokio::test]
+    async fn alert_subscriber_keeps_webhook_when_runtime_telegram_token_is_missing() {
+        check_webhook_delivery(true).await;
+    }
+
+    async fn check_webhook_delivery(enable_telegram: bool) {
+        use relvo_panel_core::security::entities::security_setting;
+        use relvo_panel_core::traits::PanelEvent;
+        use sea_orm::{ActiveModelTrait as _, EntityTrait as _, Set};
+        #[expect(deprecated, reason = "Relvo selects the ring provider for musl builds")]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("relvo-serve-alert-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let secret_dir = dir.join("secret");
+        std::fs::create_dir_all(&secret_dir).expect("secret dir");
+        // Fake webhook server on loopback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake webhook");
+        let addr = listener.local_addr().expect("addr");
+        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let captured_srv = captured.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let captured = captured_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    if let Ok(Ok(n)) =
+                        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
+                    {
+                        captured
+                            .lock()
+                            .expect("captured lock")
+                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+        let db_url = format!("sqlite://{}?mode=rwc", dir.join("panel.db").display());
+        let assembled = assemble(&db_url, "", "", &[], &secret_dir)
+            .await
+            .expect("assemble");
+        let state = assembled.state.clone();
+        // Enable webhook routing in DB settings (secrets come from
+        // the runtime args, here: none needed for webhook).
+        let svc = SecuritySettingsService::new(state.db.clone());
+        svc.get().await.expect("settings row");
+        let row = security_setting::Entity::find_by_id(1)
+            .one(&state.db)
+            .await
+            .expect("settings query")
+            .expect("settings row exists");
+        let mut active: security_setting::ActiveModel = row.into();
+        active.alert_tg_enabled = Set(enable_telegram);
+        active.alert_tg_chat_id = Set(Some("42".to_owned()));
+        active.alert_webhook_enabled = Set(true);
+        active.alert_webhook_url = Set(Some(format!("http://{addr}/hook")));
+        active.update(&state.db).await.expect("enable webhook");
+        let handle =
+            spawn_alert_subscriber_with(state.clone(), None, None, |mut config: AlertConfig| {
+                config.allow_loopback_http = true;
+                Notifier::new(config)
+            });
+        state
+            .event_bus
+            .publish(PanelEvent {
+                event_id: uuid::Uuid::new_v4(),
+                event_type: "quota_alert".to_owned(),
+                actor_id: None,
+                payload: serde_json::json!({"route_id": "r-1", "traffic_used_bytes": 42}),
+                occurred_at_unix: 1_700_000_000,
+            })
+            .await
+            .expect("publish");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let hit = captured.lock().expect("captured lock").clone();
+            if hit.iter().any(|b| b.contains("quota_alert")) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "webhook never received quota_alert"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        handle.abort();
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

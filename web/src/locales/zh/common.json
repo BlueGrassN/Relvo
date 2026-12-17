@@ -1,0 +1,159 @@
+{
+  "nav": {
+    "dashboard": "网络总览",
+    "routes": "转发规则",
+    "nodes": "节点管理",
+    "diag": "链路诊断",
+    "status": "状态公告",
+    "backup": "备份与恢复",
+    "import": "导入规则",
+    "settings": "系统设置",
+    "expand": "展开侧边栏",
+    "collapse": "收起侧边栏",
+    "openMenu": "打开导航菜单",
+    "closeMenu": "关闭导航菜单",
+    "group": {
+      "core": "工作台",
+      "operations": "工具",
+      "system": "系统",
+      "portal": "自助服务",
+      "personal": "个人中心"
+    },
+    "menu": "主导航",
+    "breadcrumb": "当前位置",
+    "myRoutes": "我的转发",
+    "account": "个人账户",
+    "users": "用户管理",
+    "home": "返回首页"
+  },
+  "studio": {
+    "workspace": "管理工作区",
+    "personal": "个人工作区",
+    "healthy": "系统正常",
+    "connected": "实时更新已连接",
+    "disconnected": "实时更新未连接",
+    "overview": "总览",
+    "nodes": "节点",
+    "routes": "规则",
+    "users": "用户",
+    "diag": "诊断",
+    "status": "公告",
+    "events": "事件",
+    "eventLog": "事件日志",
+    "trafficAnalysis": "流量分析",
+    "diagShort": "诊断",
+    "traffic": "流量",
+    "logs": "日志",
+    "settings": "设置",
+    "themes": "主题",
+    "search": "搜索节点、规则",
+    "profile": "账户菜单",
+    "logTitle": "本次会话日志",
+    "noEvents": "本次会话还没有操作或状态更新。",
+    "event": {
+      "routeStatus": "规则状态已更新",
+      "routeChanged": "规则配置已变更",
+      "routeRestored": "规则已恢复",
+      "metrics": "节点指标已更新",
+      "diagnostics": "诊断进度已更新",
+      "reachability": "连通性检查完成",
+      "snapshot": "节点日志已更新",
+      "upgrade": "升级状态已更新",
+      "grant": "配额已更新",
+      "policy": "套餐已更新",
+      "quotaAlert": "流量接近上限",
+      "quotaExceeded": "流量已达上限",
+      "nodeAlert": "节点流量接近上限",
+      "nodeLimit": "节点已限制新增规则",
+      "nodePaused": "节点因流量限制暂停",
+      "nodeRestored": "节点配额已恢复",
+      "resync": "正在重新同步数据",
+      "success": "操作成功",
+      "failed": "操作失败"
+    }
+  },
+  "view": {
+    "admin": "管理",
+    "portal": "个人",
+    "switch": "切换视图"
+  },
+  "app": {
+    "loading": "正在加载…",
+    "notFoundTitle": "页面不存在",
+    "notFoundBody": "当前地址在本控制台中没有对应页面。"
+  },
+  "actions": {
+    "close": "关闭",
+    "save": "保存",
+    "cancel": "取消",
+    "create": "新建",
+    "delete": "删除",
+    "refresh": "刷新",
+    "search": "搜索",
+    "switchLanguage": "切换语言",
+    "openPalette": "打开快速跳转",
+    "reload": "重新加载"
+  },
+  "status": {
+    "active": "运行中",
+    "paused": "已暂停",
+    "offline": "离线",
+    "online": "在线"
+  },
+  "theme": {
+    "choose": "切换主题",
+    "light": "浅色主题",
+    "dark": "深色主题",
+    "toggle": "切换深浅主题",
+    "default": "默认",
+    "skins": {
+      "coast": "晴屿",
+      "orbit": "星轨",
+      "studio": "云境",
+      "grid": "印刻",
+      "flux": "脉流"
+    }
+  },
+  "errors": {
+    "generic": "操作失败，请稍后重试",
+    "network": "无法连接服务器，请检查网络后重试",
+    "notFound": "请求的内容不存在",
+    "unauthorized": "登录状态已失效，请重新登录",
+    "forbidden": "当前账号无权访问该资源",
+    "rateLimited": "请求过于频繁，请稍后再试",
+    "validation": "提交的内容不符合要求，请检查后重试",
+    "conflict": "数据已变更，请刷新后重试",
+    "badRequest": "请求不正确，请稍后重试",
+    "internalError": "服务器内部错误，请稍后重试"
+  },
+  "table": {
+    "loading": "正在加载数据…",
+    "empty": "暂无数据",
+    "previousPage": "上一页",
+    "nextPage": "下一页",
+    "pageInfo": "第 {{page}} / {{totalPages}} 页，共 {{total}} 条",
+    "perPage": "每页条数",
+    "selectedCount": "已选 {{count}} 条",
+    "selectRow": "选择本行"
+  },
+  "command": {
+    "placeholder": "搜索页面或操作…",
+    "empty": "没有匹配的结果",
+    "move": "上下选择",
+    "choose": "执行",
+    "headingNavigation": "页面导航",
+    "headingActions": "操作",
+    "accountTerms": "个人账户 账号安全 登录会话 设备 语言 偏好 主题",
+    "userTerms": "创建账号 添加账户 新增用户 新建用户 注册",
+    "inviteTerms": "生成邀请码 邀请用户",
+    "newRoute": "新建转发规则",
+    "routeTerms": "创建转发 添加规则 端口映射",
+    "newNode": "接入节点",
+    "nodeTerms": "添加节点 新建服务器 安装"
+  },
+  "account": {
+    "superAdmin": "超级管理员",
+    "admin": "管理员",
+    "user": "普通用户"
+  }
+}

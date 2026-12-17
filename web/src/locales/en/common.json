@@ -1,0 +1,159 @@
+{
+  "nav": {
+    "dashboard": "Dashboard",
+    "routes": "Routes",
+    "nodes": "Nodes",
+    "diag": "Diagnostics",
+    "status": "Status",
+    "backup": "Backup & restore",
+    "import": "Import rules",
+    "settings": "System settings",
+    "expand": "Expand sidebar",
+    "collapse": "Collapse sidebar",
+    "openMenu": "Open navigation menu",
+    "closeMenu": "Close navigation menu",
+    "group": {
+      "core": "Workspace",
+      "operations": "Tools",
+      "system": "System",
+      "portal": "Self-service",
+      "personal": "Personal"
+    },
+    "menu": "Main navigation",
+    "breadcrumb": "Breadcrumb",
+    "myRoutes": "My routes",
+    "account": "My account",
+    "users": "User management",
+    "home": "Back to home"
+  },
+  "studio": {
+    "workspace": "Admin workspace",
+    "personal": "Personal workspace",
+    "healthy": "All systems normal",
+    "connected": "Live updates connected",
+    "disconnected": "Live updates unavailable",
+    "overview": "Home",
+    "nodes": "Nodes",
+    "routes": "Rules",
+    "users": "Users",
+    "diag": "Diagnostics",
+    "status": "Status",
+    "events": "Events",
+    "eventLog": "Event log",
+    "trafficAnalysis": "Traffic",
+    "diagShort": "Diag",
+    "traffic": "Traffic",
+    "logs": "Logs",
+    "settings": "Settings",
+    "themes": "Themes",
+    "search": "Quick search",
+    "profile": "Account menu",
+    "logTitle": "Session activity",
+    "noEvents": "No actions or updates in this session yet.",
+    "event": {
+      "routeStatus": "Rule status updated",
+      "routeChanged": "Rule configuration changed",
+      "routeRestored": "Rule reactivated",
+      "metrics": "Node metrics updated",
+      "diagnostics": "Diagnostic progress updated",
+      "reachability": "Reachability check complete",
+      "snapshot": "Node logs updated",
+      "upgrade": "Upgrade status updated",
+      "grant": "Quota updated",
+      "policy": "Plan updated",
+      "quotaAlert": "Approaching traffic limit",
+      "quotaExceeded": "Traffic limit reached",
+      "nodeAlert": "Node nearing traffic limit",
+      "nodeLimit": "New rules limited on node",
+      "nodePaused": "Node paused at traffic limit",
+      "nodeRestored": "Node quota restored",
+      "resync": "Syncing data again",
+      "success": "Action completed",
+      "failed": "Action failed"
+    }
+  },
+  "view": {
+    "admin": "Admin",
+    "portal": "Personal",
+    "switch": "Switch view"
+  },
+  "app": {
+    "loading": "Loading…",
+    "notFoundTitle": "Page not found",
+    "notFoundBody": "This address has no matching page in the console."
+  },
+  "actions": {
+    "close": "Close",
+    "save": "Save",
+    "cancel": "Cancel",
+    "create": "Create",
+    "delete": "Delete",
+    "refresh": "Refresh",
+    "search": "Search",
+    "switchLanguage": "Switch language",
+    "openPalette": "Open quick jump",
+    "reload": "Reload"
+  },
+  "status": {
+    "active": "Active",
+    "paused": "Paused",
+    "offline": "Offline",
+    "online": "Online"
+  },
+  "theme": {
+    "choose": "Choose theme",
+    "light": "Light theme",
+    "dark": "Dark theme",
+    "toggle": "Toggle light/dark theme",
+    "default": "Default",
+    "skins": {
+      "coast": "Coast",
+      "orbit": "Orbit",
+      "studio": "Studio",
+      "grid": "Grid",
+      "flux": "Flux"
+    }
+  },
+  "errors": {
+    "generic": "Something went wrong. Please try again later.",
+    "network": "Cannot reach the server. Check your network and try again.",
+    "notFound": "The requested content does not exist.",
+    "unauthorized": "Your session has expired. Please sign in again.",
+    "forbidden": "This account cannot access that resource.",
+    "rateLimited": "Too many requests. Please try again later.",
+    "validation": "The submitted data is invalid. Please review and retry.",
+    "conflict": "The data changed since you loaded it. Refresh and retry.",
+    "badRequest": "The request was invalid. Please try again.",
+    "internalError": "Internal server error. Please try again later."
+  },
+  "table": {
+    "loading": "Loading data…",
+    "empty": "No data yet",
+    "previousPage": "Previous page",
+    "nextPage": "Next page",
+    "pageInfo": "Page {{page}} of {{totalPages}}, {{total}} rows",
+    "perPage": "Rows per page",
+    "selectedCount": "{{count}} selected",
+    "selectRow": "Select this row"
+  },
+  "command": {
+    "placeholder": "Search pages or actions…",
+    "empty": "No matching results",
+    "move": "Navigate",
+    "choose": "Select",
+    "headingNavigation": "Navigate",
+    "headingActions": "Actions",
+    "accountTerms": "profile sign-in sessions security devices language preferences theme",
+    "userTerms": "add user new account register",
+    "inviteTerms": "invitation code invite user",
+    "newRoute": "Create forwarding rule",
+    "routeTerms": "new route forward port",
+    "newNode": "Connect a node",
+    "nodeTerms": "add node server install"
+  },
+  "account": {
+    "superAdmin": "Super admin",
+    "admin": "Admin",
+    "user": "Member"
+  }
+}

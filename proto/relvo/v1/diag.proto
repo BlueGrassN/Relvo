@@ -1,0 +1,184 @@
+syntax = "proto3";
+
+package relvo.v1;
+
+import "relvo/v1/common.proto";
+
+enum DiagStage {
+  DIAG_STAGE_UNSPECIFIED = 0;
+  DIAG_STAGE_STARTED = 1;
+  DIAG_STAGE_RUNNING = 2;
+  DIAG_STAGE_COMPLETED = 3;
+  DIAG_STAGE_FAILED = 4;
+}
+
+// Ascending severity: an entry is at/above min_level iff value >= min_level
+// (both non-UNSPECIFIED).
+enum LogLevel {
+  LOG_LEVEL_UNSPECIFIED = 0;
+  LOG_LEVEL_TRACE = 1;
+  LOG_LEVEL_DEBUG = 2;
+  LOG_LEVEL_INFO = 3;
+  LOG_LEVEL_WARN = 4;
+  LOG_LEVEL_ERROR = 5;
+}
+
+message DiagTaskRequest {
+  string task_id = 1;
+  string rule_id = 2;
+  string target_host = 3;
+  uint32 target_port = 4;
+  uint32 probe_count = 5;
+  uint32 timeout_ms = 6;
+  bool include_hops = 7;
+}
+
+message DiagSegmentResult {
+  uint32 hop_index = 1;
+  string from_node_id = 2;
+  string to_label = 3;
+  double latency_ms = 4;
+  double packet_loss_pct = 5;
+  bool reachable = 6;
+  string error_message = 7;
+  // Transport handshake RTT (stream open -> ready ack) in whole ms;
+  // 0 = unavailable (not measured / peer did not ack). Additive field
+  // approved for the diagnostics §10 closure: the coordinator contract
+  // named field 6, but 6 is already `reachable`, so the next free
+  // number 8 is used — no existing field is renumbered or removed.
+  uint32 handshake_rtt_ms = 8;
+}
+
+// Panel-side input only. The control stream carries signed commands.
+message DiagThroughputRequest {
+  string task_id = 1;
+  string target_node_id = 2;
+  string endpoint = 3;
+  // Required transport identifier, identical to HopSpec.scheme.
+  string scheme = 4;
+  uint32 duration_secs = 5;
+  uint32 streams = 6;
+  // Hop-by-hop dial override, mirrors HopSpec.via_endpoint.
+  // Empty = dial endpoint directly.
+  string via_endpoint = 7;
+  // TLS server_name override. Empty = derive from endpoint host.
+  string server_name = 8;
+  // Expected SPKI SHA-256, 64 lowercase hex chars. Empty = no pinning
+  // beyond the configured trust policy.
+  string pinned_spki_sha256 = 9;
+  // Hop tunnel credential (secret, never log). Empty = none.
+  bytes tunnel_credential = 10;
+  reserved 11;
+  reserved "scheme_kind";
+  reserved 100 to 199;
+}
+
+message DiagProgressEvent {
+  string task_id = 1;
+  uint32 seq = 2;
+  reserved 3;
+  reserved "stage";
+  bool completed = 4;
+  double throughput_mbps = 5;
+  repeated DiagSegmentResult segments = 6;
+  ErrorDetail error = 7;
+  DiagStage stage_state = 8;
+  reserved 100 to 199;
+}
+
+message ReachabilityProbeRequest {
+  string probe_id = 1;
+  string host = 2;
+  uint32 port = 3;
+  uint32 timeout_ms = 4;
+}
+
+message ReachabilityProbeResult {
+  string probe_id = 1;
+  bool reachable = 2;
+  double latency_ms = 3;
+  string resolved_ip = 4;
+  string error_message = 5;
+  // DNS resolution elapsed in whole ms (named hosts only; 0 =
+  // unavailable, e.g. IP-literal targets). Additive field approved
+  // for the diagnostics §10 closure; no existing field renumbered.
+  uint32 dns_ms = 6;
+}
+
+message RingLogEntry {
+  int64 timestamp_unix = 1;
+  reserved 2;
+  reserved "level";
+  string target = 3;
+  string message = 4;
+  LogLevel log_level = 5;
+  reserved 100 to 199;
+}
+
+message RingLogSnapshot {
+  string node_id = 1;
+  repeated RingLogEntry entries = 2;
+  reserved 100 to 199;
+}
+
+// Request half of the RingLogSnapshot pair (panel -> agent). The reply is
+// a RingLogSnapshot in a ControlEnvelope with reply_to set to this
+// envelope's msg_id. Entries must be redacted of secrets before sending.
+message RingLogRequest {
+  string node_id = 1;
+  // Max entries to return (most recent tail). 0 = panel-side default cap.
+  uint32 max_entries = 2;
+  // Explicit presence: absent = no time filter; present = only entries
+  // with timestamp_unix >= since_unix.
+  optional int64 since_unix = 3;
+  // Minimum severity filter; UNSPECIFIED = all levels.
+  LogLevel min_level = 4;
+  reserved 100 to 199;
+}
+
+// A live diagnostic command is distinct from a route assignment. The panel
+// first signs PREPARE for the receiver and waits for its correlated response.
+// Only then may it sign START for the probing agent.
+enum DiagOperation {
+  DIAG_OPERATION_UNSPECIFIED = 0;
+  DIAG_OPERATION_PREPARE = 1;
+  DIAG_OPERATION_START = 2;
+}
+
+message DiagThroughputPermit {
+  DiagOperation operation = 1;
+  string cluster_epoch = 2;
+  string task_id = 3;
+  // Random panel-chosen probe nonce, also used for the one-shot RV upload.
+  string probe_id = 4;
+  string source_node_id = 5;
+  string target_node_id = 6;
+  string rule_id = 7;
+  uint64 rule_version = 8;
+  uint32 hop_index = 9;
+  string scheme = 10;
+  string endpoint = 11;
+  uint32 duration_secs = 12;
+  uint32 payload_bytes = 13;
+  int64 issued_at_unix = 14;
+  int64 expires_at_unix = 15;
+  // Bound to this audience's authenticated ResumeCheck and signed snapshot.
+  bytes session_id = 16;
+  uint64 config_version = 17;
+  bytes snapshot_hash = 18;
+  string message_id = 19;
+  string correlation_id = 20;
+  string ingress_node_id = 21;
+}
+
+message DiagThroughputCommand {
+  DiagThroughputPermit permit = 1;
+  bytes panel_signature = 2;
+}
+
+message DiagThroughputReady {
+  string task_id = 1;
+  string probe_id = 2;
+  bool ready = 3;
+  ErrorDetail error = 4;
+}

@@ -1,0 +1,12 @@
+services:
+  - name: iface-svc
+    addr: ":18082"
+    interface: eth0
+    listener:
+      type: tcp
+    handler:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: t1
+          addr: "1.1.1.1:443"

@@ -1,0 +1,34 @@
+[package]
+name = "relvo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+hickory-resolver = { workspace = true }
+idna = { workspace = true }
+ipnet = { workspace = true }
+moka = { workspace = true }
+arc-swap = { workspace = true }
+relvo-proto = { workspace = true }
+relvo-sys-io = { workspace = true }
+relvo-transport = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+relvo-crypto = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true }
+
+[lints]
+workspace = true

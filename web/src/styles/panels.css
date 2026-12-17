@@ -1,0 +1,75 @@
+/* The dialog fits short content. Only the form body scrolls on small screens. */
+.rv-panel.rv-dialog {
+  --panel-pad: clamp(1rem, 2.5vw, 1.5rem);
+  --panel-size: 40rem;
+  --panel-gap: clamp(1rem, 4vmin, 3rem);
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  width: var(--panel-size);
+  max-width: calc(100% - 2 * var(--panel-gap));
+  max-height: calc(100dvh - 2 * var(--panel-gap));
+  height: fit-content;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: .875rem;
+  animation: none;
+}
+.rv-panel[data-wide] { --panel-size: 51rem; }
+.rv-panel[role="alertdialog"] { --panel-size: 29rem; }
+.rv-panel[role="alertdialog"] .rv-panel-icon { color: var(--danger); }
+.rv-panel[open], .rv-panel-form { display: flex; flex-direction: column; }
+.rv-panel::backdrop {
+  background: var(--scrim);
+  backdrop-filter: blur(6px);
+}
+
+.rv-panel-head, .rv-panel-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: .75rem;
+  padding: 1rem var(--panel-pad);
+}
+.rv-panel-head {
+  padding-top: max(1rem, env(safe-area-inset-top));
+  border-bottom: 1px solid var(--border);
+}
+.rv-panel-head h2 { font-weight: 650; font-size: 1.125rem; line-height: 1.35; letter-spacing: -.015em; }
+.rv-panel-icon {
+  display: grid;
+  place-items: center;
+  width: 2.375rem;
+  height: 2.375rem;
+  flex: none;
+  border-radius: .75rem;
+  color: var(--primary);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.rv-panel-form, .rv-panel-body { flex: 1 1 auto; min-width: 0; min-height: 0; }
+.rv-panel-body {
+  padding: var(--panel-pad);
+  scroll-padding-block: var(--panel-pad);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.rv-panel-body:focus { outline: none; }
+.rv-panel-body :where(fieldset, label, form, .grid > *) { min-width: 0; }
+.rv-panel-foot {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--border);
+}
+@media (max-width: 40rem), (max-height: 32rem) {
+  .rv-panel.rv-dialog { --panel-gap: .5rem; --panel-pad: .875rem; border-radius: 1rem; }
+  .rv-panel-head, .rv-panel-foot { gap: .5rem; padding-block: .75rem; }
+  .rv-panel-head { padding-top: max(.75rem, env(safe-area-inset-top)); }
+  .rv-panel-foot { padding-bottom: max(.75rem, env(safe-area-inset-bottom)); }
+  .rv-panel-head h2 { font-size: 1rem; }
+}
+@media (max-height: 26rem) {
+  .rv-panel-head, .rv-panel-foot { padding-block: .4rem; }
+  .rv-panel-head p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}

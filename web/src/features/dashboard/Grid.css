@@ -1,0 +1,115 @@
+@import "../../themes/grid/styles.css";
+
+/* Use the original page widths and type metrics in the production shell. */
+.gridapp.rv-shell { display: block; }
+.gridapp .rg-wrap.rv-content { padding-block: 0; }
+.gridapp :is(.rg-header, .rg-dashboard) {
+  font-size: 16px;
+  line-height: normal;
+  -webkit-font-smoothing: antialiased;
+}
+.gridapp .rg-brand { flex-shrink: 0; }
+.gridapp .rg-brand img { width: 35px; height: auto; }
+.gridapp .rg-nav button, .gridapp .rg-heading button { white-space: nowrap; }
+@media (min-width: 761px) and (max-width: 1300px) {
+  .gridapp .rg-nav { margin-left: clamp(22px, 8vw - 54px, 64px); gap: clamp(14px, 6vw - 44px, 32px); }
+  .gridapp .rg-actions button:first-child { padding: 0; margin: 0; }
+  .gridapp .rg-actions button:first-child span { display: none; }
+}
+@media (min-width: 761px) and (max-width: 1000px) {
+  .gridapp:lang(en) .rg-menu { height: auto; flex-wrap: wrap; padding-top: 13px; }
+  .gridapp:lang(en) .rg-nav { order: 2; width: 100%; height: 50px; margin: 0; justify-content: space-between; }
+}
+@media (max-width: 630px) {
+  .gridapp .rg-nav:has(button:nth-child(5)) {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(max-content, 1fr));
+    height: auto;
+    grid-auto-rows: 40px;
+    gap: 0;
+    margin-top: 6px;
+  }
+  .gridapp .rg-nav:not(:has(button:nth-child(7))) { grid-template-columns: repeat(3, 1fr); }
+}
+@media (min-width: 481px) and (max-width: 630px) {
+  .gridapp:lang(zh) .rg-nav:has(button:nth-child(5)) { grid-template-columns: none; grid-auto-flow: column; }
+}
+.gridapp .rg-state[data-connected='false'] i { background: var(--muted); animation: none; }
+.gridapp .rg-empty {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font: 14px/1.5 var(--rg-sans);
+}
+.gridapp .rg-nodes .rg-empty { padding: 32px 0; border-block: 1px solid var(--line); }
+.gridapp .rg-empty button { color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }
+.gridapp .rg-stat strong.rg-long { font-size: clamp(16px, 2vw, 32px); }
+.gridapp .rg-rate.rg-long { font-size: min(5.6vw, 90px); }
+.gridapp .rg-row span:not(:last-of-type) { padding-right: 6px; }
+.gridapp .rg-row span:nth-child(3) i { flex-shrink: 0; }
+.gridapp .rg-plot svg { overflow: visible; }
+.gridapp .rg-stat:disabled, .gridapp .rg-row:disabled { opacity: 1; cursor: default; }
+
+/* Retain the page header, controls and meter styling outside the overview. */
+.gridapp .rg-wrap.rv-content:not(:has(.rg-dashboard, .rv-boot)) {
+  --accent: #007452;
+  padding-block: 35px 60px;
+  animation: rg-rise .36s ease-out;
+}
+.gridapp[data-dark='true'] .rg-wrap.rv-content:not(:has(.rg-dashboard, .rv-boot)) { --accent: #51d8a7; }
+.gridapp .rv-content .rv-page-head {
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--ink);
+}
+.gridapp .rv-content .rv-title { font-size: clamp(32px, 2.65vw, 44px); font-weight: 700; }
+.gridapp .rv-page-head .rv-primary { background: var(--ink); color: var(--surface); }
+.gridapp .rv-page-head .rv-primary:hover { background: var(--skin-signal); color: var(--onaccent); }
+.gridapp .rv-content .rv-card { border-radius: 1px; }
+.gridapp .rv-content .rv-meter {
+  height: 9px;
+  border-radius: 0;
+  background: var(--line);
+  mask: repeating-linear-gradient(90deg, black 0 4px, transparent 4px 6px);
+}
+.gridapp .rv-content .rv-meter i { border-radius: 0; }
+
+@media (min-width: 761px) and (max-width: 1100px) {
+  .gridapp:lang(en) .rg-subtotals > div { font-size: 12px; gap: 3px; }
+  .gridapp:lang(en) .rg-subtotals svg { width: 14px; }
+  .gridapp:lang(en) .rg-stat span { font-size: 12px; gap: 3px; }
+}
+@media (min-width: 501px) and (max-width: 760px) {
+  .gridapp .rg-read { grid-template-columns: 50% 50%; }
+}
+@media (max-width: 760px) {
+  .gridapp .rg-wrap.rv-content:not(:has(.rg-dashboard, .rv-boot)) { padding-block: 22px 40px; }
+  .gridapp .rv-content .rv-page-head { padding-bottom: 18px; }
+  .gridapp .rv-content .rv-title { font-size: 27px; }
+  .gridapp .rv-page-head .rv-primary { font-size: 13px; padding: 9px 13px; }
+  .gridapp .rg-band { grid-template-columns: minmax(0, 1fr); }
+  .gridapp .rg-rate.rg-long { font-size: min(11vw, 60px); }
+  .gridapp .rg-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .gridapp .rg-stat strong.rg-long { font-size: clamp(16px, 4.8vw, 23px); }
+}
+@media (max-width: 500px) {
+  .gridapp:lang(en) .rg-heading .rg-state { display: none; }
+  .gridapp:lang(en) .rg-heading h1 { font-size: clamp(20px, 5.6vw, 27px); }
+  .gridapp:lang(en) .rg-subtotals > div { font-size: 12px; gap: 3px; }
+  .gridapp .rg-row span:nth-child(3) { font-size: 12px; }
+  .gridapp .rg-value { white-space: normal; width: max-content; max-width: 35vw; line-height: 1.25; }
+}
+@media (max-width: 400px) {
+  .gridapp:lang(en) .rg-subtotals svg { display: none; }
+  .gridapp:lang(en) .rg-stat span { font-size: 11px; }
+  .gridapp:lang(en) .rg-nav button { font-size: 12px; letter-spacing: 0; }
+  .gridapp:lang(en) .rg-row span:nth-child(3) { font-size: 11px; gap: 3px; }
+}
+@media (max-width: 350px) {
+  .gridapp:lang(en) .rg-heading { gap: 6px; }
+  .gridapp:lang(en) .rg-heading button { padding-inline: 9px; }
+  .gridapp:lang(en) .rg-subtotals > div { font-size: 11px; gap: 2px; }
+  .gridapp .rg-subtotals strong { font-size: 16px; }
+  .gridapp .rg-rate small { font-size: 12px; }
+}

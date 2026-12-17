@@ -1,0 +1,58 @@
+syntax = "proto3";
+
+package relvo.v1;
+
+import "relvo/v1/common.proto";
+
+message TrafficDeltaItem {
+  string rule_id = 1;
+  string user_id = 2;
+  LegRole leg_role = 3;
+  uint64 raw_in = 4;
+  uint64 raw_out = 5;
+  uint64 wire_rx = 6;
+  uint64 wire_tx = 7;
+  uint64 diag_bytes = 8;
+  // Required positive Unix timestamp of the sample, in seconds.
+  int64 period_hour_unix = 9;
+  reserved 100 to 199;
+}
+
+message TrafficBatchReport {
+  string node_id = 1;
+  uint64 seq_id = 2;
+  int64 reported_at_unix = 3;
+  repeated TrafficDeltaItem items = 4;
+  reserved 100 to 199;
+}
+
+message TrafficBatchAck {
+  uint64 seq_id = 1;
+  uint32 accepted_items = 2;
+  // Only these ingress rules from this batch may be sampled more frequently.
+  // Absent or empty keeps the normal reporting cadence. Never changes quota enforcement.
+  repeated string accelerated_rule_ids = 3;
+  // At least one of the eligible rules has low route or shared quota.
+  bool quota_near_limit = 4;
+  reserved 100 to 199;
+}
+
+message NodeMetrics {
+  string node_id = 1;
+  int64 collected_at_unix = 2;
+  float cpu_pct = 3;
+  uint64 mem_used_bytes = 4;
+  uint64 mem_total_bytes = 5;
+  float load_1m = 6;
+  uint32 active_tcp_conns = 7;
+  uint32 active_udp_sessions = 8;
+  uint64 nic_rx_bps = 9;
+  uint64 nic_tx_bps = 10;
+  uint64 nic_rx_bytes_total = 11;
+  uint64 nic_tx_bytes_total = 12;
+  string agent_version = 13;
+  uint64 uptime_secs = 14;
+  uint64 fd_used = 15;
+  uint64 fd_limit = 16;
+  reserved 100 to 199;
+}

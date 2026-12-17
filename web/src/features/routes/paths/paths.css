@@ -1,0 +1,102 @@
+.rt-path-preview, .rt-path-preview li, .rt-path-address, .rt-path-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rt-path-preview {
+  font-size: .825rem;
+  font-weight: 550;
+  padding: .65rem .8rem;
+  background-color: color-mix(in srgb, var(--primary) 6%, var(--surface));
+  border-radius: .65rem;
+  color: var(--primary);
+}
+.rt-path-preview li { flex-wrap: nowrap; }
+.rt-path-preview li:last-child { color: var(--accent); }
+.rt-path-preview svg { width: 1rem; height: 1rem; flex: none; }
+.rt-path-actions { justify-content: end; }
+.rt-path-picker, .rt-path-pair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: .65rem;
+}
+.rt-path-picker > div, .rt-path-pair > div:first-child {
+  flex: 1 1 11rem;
+  min-width: min(100%, 10rem);
+}
+.rt-path-leg, .rt-path-chain { display: grid; min-width: 0; gap: .5rem; }
+.rt-path-chain { gap: .85rem; }
+.rt-path-chain > button { justify-self: start; }
+.rt-path-address { font-size: .78rem; color: var(--muted); }
+.rt-path-address > div { flex: 1 1 15rem; min-width: 0; }
+.rt-path-address > button {
+  min-height: 1.75rem;
+  color: var(--primary);
+  font-weight: 550;
+  text-decoration: underline;
+  text-underline-offset: .18rem;
+}
+.rt-path-list > li { display: grid; gap: .65rem; }
+.rt-path-list > li + li { padding-top: 1rem; margin-top: 1rem; border-top: 1px solid var(--border); }
+.rt-path-list strong { flex: 1 1 10rem; min-width: 0; }
+
+.rt-path-options {
+  min-width: 0;
+  color: var(--muted);
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
+.rt-path-options > summary {
+  color: var(--muted);
+  min-height: 1.65rem;
+  font-weight: 530;
+}
+.rt-path-options > :is(.grid, .rt-path-address) { margin: .5rem 0; }
+.rt-path-options .rt-path-address > div:first-child { flex: 0 1 7rem; }
+.rt-path-options label { color: var(--foreground); }
+.rt-path-chain > .rt-path-options { margin-top: -.65rem; }
+.rt-path-chain .rt-info { overflow-wrap: anywhere; }
+.rt-path-leg, .rt-path-chain { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 40rem) {
+  .rt-path-options > summary { min-height: 2.25rem; }
+}
+
+/* New rules start with the actual nodes, including the direct exit. */
+.rt-inline-path { display: grid; gap: .45rem; min-width: 0; }
+.rt-rule-nodes {
+  display: grid;
+  align-items: start;
+  gap: .65rem 1rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.rt-rule-nodes:has(.rt-path-options[open]) { grid-template-columns: minmax(0, 1fr); }
+.rt-rule-nodes > .rt-path-leg:not(:last-child) { animation: rv-rise .2s var(--ease); }
+.rt-rule-nodes > .rt-path-leg { gap: .25rem; }
+.rt-rule-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem .75rem;
+}
+.rt-rule-tools :is(button, span) {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  font-size: .82rem;
+  font-weight: 550;
+  color: var(--primary);
+  min-height: 2.15rem;
+  overflow-wrap: anywhere;
+}
+.rt-rule-tools > button:hover { text-decoration: underline; text-underline-offset: .18rem; }
+.rt-rule-tools > span { color: var(--accent); font-size: .78rem; }
+.rt-rule-tools > :not(.rt-add-relay, .rt-weighted) { margin-inline-start: auto; }
+.rt-rule-tools svg { width: 1rem; height: 1rem; flex: none; }
+@media (max-width: 40rem) {
+  .rt-rule-nodes { grid-template-columns: minmax(0, 1fr); gap: .45rem; }
+  .rt-rule-tools > button { min-height: 2.5rem; }
+}

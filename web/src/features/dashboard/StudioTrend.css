@@ -1,0 +1,70 @@
+.studio .st-trend .st-legend button {
+  color: inherit;
+  font: inherit;
+}
+.studio .st-trend .st-legend button + button span::before {
+  background: #38cfc6;
+}
+.studio .st-legend button[aria-pressed="false"] {
+  opacity: .55;
+  text-decoration: line-through;
+}
+.studio .st-trend .st-legend button:hover {
+  color: var(--accent);
+}
+.studio .st-trend .st-canvas {
+  touch-action: pan-y;
+}
+.studio .st-trend .st-tip span {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 1em;
+}
+.studio .st-trend .st-tip bdi {
+  white-space: nowrap;
+}
+.studio .st-trend-status {
+  display: grid;
+  flex: 1;
+  place-content: center;
+  justify-items: center;
+  min-height: clamp(238px, 21vw, 355px);
+  gap: 8px;
+  color: var(--muted);
+  text-align: center;
+  text-wrap: balance;
+}
+.studio .st-trend-status strong {
+  color: var(--ink);
+}
+.studio .st-trend-status :is(button, a) {
+  color: var(--accent);
+  font-weight: 650;
+}
+.studio .st-trend-note {
+  margin-top: 12px;
+  color: var(--muted);
+}
+@media (max-width: 430px) {
+  .studio .st-trend .st-title {
+    flex-wrap: wrap;
+  }
+  .studio .st-trend .st-legend {
+    gap: 12px;
+  }
+  .studio .st-trend .st-tip span {
+    min-width: 90px;
+    column-gap: 6px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio .st-overview .st-trend,
+  .studio .st-trend .st-canvas svg {
+    animation: none;
+  }
+}
+.studio .st-trend-status.ov-welcome { gap: 12px; padding-block: 20px; }
+.studio .st-trend-status.ov-welcome strong { font-size: 1.18rem; }
+.studio .st-trend-status.ov-welcome p { line-height: 1.75; max-width: 28rem; }
+.studio .st-trend-status.ov-welcome > a { border-radius: 12px; padding: 11px 18px; background: var(--accent); color: var(--onaccent, white); }
+.studio .st-trend-status.ov-welcome nav { display: flex; flex-wrap: wrap; gap: 16px; font-size: .84rem; }

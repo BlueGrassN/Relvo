@@ -1,0 +1,162 @@
+{
+  "title": "Service status",
+  "announcements": "Announcements",
+  "nodeHealth": "Node status",
+  "pollHint": "Status refreshes every 30 seconds.",
+  "summary": {
+    "lastUpdated": "Last updated {{when}}",
+    "stale": "Data may be stale",
+    "fresh": "Data is up to date"
+  },
+  "health": {
+    "nodesTotal": "Total nodes",
+    "nodesOnline": "Online",
+    "nodesOffline": "Offline",
+    "nodesDrain": "Draining",
+    "nodesPausedQuota": "Paused (quota)",
+    "routesTotal": "Total routes",
+    "routesActive": "Active",
+    "routesSuspended": "Suspended",
+    "routesExpiredSuspended": "Expired (suspended)",
+    "routesQuotaExceeded": "Quota exceeded",
+    "routesSuspendedPro": "Suspended (Pro feature)",
+    "syncTotal": "Total sync records",
+    "syncSynced": "Synced",
+    "syncPending": "Pending",
+    "syncFailed": "Failed",
+    "noRecords": "No records"
+  },
+  "nodeStatus": {
+    "online": "Online",
+    "offline": "Offline",
+    "drain": "Draining",
+    "paused_quota": "Paused (quota)",
+    "unknown": "Unknown"
+  },
+  "nodesPanel": {
+    "empty": "No node status records yet",
+    "updatedAt": "Sync updated at {{when}}",
+    "neverSynced": "No sync records yet",
+    "search": "Find a node by name",
+    "nonOnline": "Hide online nodes",
+    "noMatch": "No matching nodes",
+    "showAll": "Show all nodes"
+  },
+  "announcementsPanel": {
+    "empty": "No announcements yet",
+    "loadError": "Failed to load announcements (visible after login)",
+    "pinned": "Pinned",
+    "publishAt": "Published",
+    "expiresAt": "Valid until"
+  },
+  "syncSection": "Sync status",
+  "announcementManagement": {
+    "open": "Manage announcements",
+    "close": "Exit announcement management",
+    "pageHint": "The management list shows up to 50 announcements per page. Change pages manually; the list does not refresh on a timer. Window labels use your device clock.",
+    "pagination": "Announcement management pages",
+    "currentPage": "Page {{page}}",
+    "previous": "Previous page",
+    "next": "Next page",
+    "loadError": "Unable to load the announcement management view.",
+    "empty": "No announcements on this management page.",
+    "scheduled": "Scheduled (not active)",
+    "effective": "Within active window",
+    "expired": "Expired",
+    "unknown": "Unknown time status",
+    "unknownTime": "Unknown time",
+    "publishAt": "Publish time",
+    "globalScope": "Global scope",
+    "workspaceScope": "Limited to one workspace"
+  },
+  "severity": {
+    "info": "Info",
+    "warning": "Warning",
+    "critical": "Critical"
+  },
+  "announcementForm": {
+    "new": "New announcement",
+    "edit": "Edit announcement",
+    "titleField": "Title",
+    "bodyField": "Body",
+    "severityField": "Severity",
+    "pinnedField": "Pinned",
+    "publishAtField": "Publish at (empty = now)",
+    "expiresAtField": "Expires at (blank for no expiry)",
+    "save": "Save announcement",
+    "delete": "Delete announcement",
+    "deleteConfirm": "Delete this announcement? This cannot be undone.",
+    "globalHint": "Visible across all workspaces. By default it publishes immediately and stays up indefinitely.",
+    "timing": "Schedule or set an expiry",
+    "publishAtEdit": "Publish at (leave blank to keep the original time)"
+  },
+  "errors": {
+    "generic": "Failed to load status. Please try again later.",
+    "rateLimited": "Too many requests. Please try again later.",
+    "unauthorized": "Sign in to view announcements."
+  },
+  "validation": {
+    "titleRequired": "Title is required.",
+    "bodyRequired": "Body is required.",
+    "windowInvalid": "Expires at must be after publish at."
+  },
+  "batch": {
+    "title": "Batch operations",
+    "selectedCount": "{{count}} route(s) selected",
+    "clearSelection": "Clear selection",
+    "modeLabel": "Batch mode",
+    "resultsTitle": "Per-item results",
+    "receiptSummary": "{{op}} · {{mode}} · {{succeeded}} succeeded · {{failed}} failed",
+    "receiptUnknown": "Unable to confirm this batch’s results. Check the rule states.",
+    "itemOk": "OK",
+    "itemFailed": "Failed",
+    "atomicRollback": "Atomic mode failed: nothing was applied.",
+    "copied": "Copied to clipboard",
+    "noAddressesToCopy": "No forwarding addresses to copy",
+    "dismissResults": "Dismiss results",
+    "confirmSummary": "{{op}} · {{count}} route(s) · {{mode}}",
+    "selectionChanged": "Your selection changed. Reopen the batch action to continue.",
+    "sortSelectionChanged": "Your selection changed. Select the routes you want, then reopen Reorder routes.",
+    "op": {
+      "replaceTarget": "Replace target",
+      "switchIngress": "Switch ingress group",
+      "switchEgress": "Switch egress node",
+      "setTags": "Set tags",
+      "setRateLimit": "Set rate limit",
+      "setSortOrder": "Reorder routes",
+      "exportJson": "Export port table (JSON)",
+      "exportCsv": "Export port table (CSV)",
+      "copyAddresses": "Copy forwarding addresses"
+    },
+    "fields": {
+      "host": "Target host",
+      "port": "Target port",
+      "allowPrivateLan": "Allow private LAN targets",
+      "privateLanWarning": "Allows forwarding to private LAN addresses — only enable for trusted targets.",
+      "ingressGroup": "Ingress group",
+      "pinnedNode": "Pinned ingress node (empty = keep current)",
+      "egressNode": "Egress node",
+      "tags": "Tags (comma or newline separated; empty clears all tags)",
+      "bandwidthUp": "Upload limit (bps)",
+      "bandwidthDown": "Download limit (bps)",
+      "unchanged": "Unchanged",
+      "setValue": "Set value",
+      "clearValue": "Clear limit",
+      "sortOrder": "Sort order",
+      "moveUp": "Move up",
+      "moveDown": "Move down",
+      "dragHint": "Drag to reorder, or use the move buttons and sort-order inputs."
+    },
+    "validation": {
+      "hostRequired": "Target host is required.",
+      "portInvalid": "Target port must be an integer between 1 and 65535.",
+      "groupRequired": "Select an ingress group.",
+      "nodeRequired": "Select an egress node.",
+      "rateInvalid": "Rate limit must be a non-negative integer (bps).",
+      "rateEmpty": "Set or clear at least one limit.",
+      "sortInvalid": "Sort orders must be integers, with no duplicate route."
+    }
+  },
+  "dashboard": "Panel",
+  "login": "Sign in"
+}

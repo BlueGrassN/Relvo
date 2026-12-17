@@ -1,0 +1,96 @@
+/* Native showModal() puts the dialog in the top layer before its first frame.
+   Keep the dialog in that layer through both exit transitions. */
+.rv-panel[open] {
+  --settle: cubic-bezier(.18, .9, .24, 1.14);
+  transition: opacity .2s ease-out, transform .42s var(--settle);
+}
+.rv-panel[open]::backdrop { transition: opacity .28s ease-out; }
+@starting-style {
+  .rv-panel[open] { opacity: 0; transform: translateY(2rem) scale(.91); }
+  .rv-panel[open]::backdrop { opacity: 0; }
+}
+.rv-panel[data-closing] {
+  opacity: 0;
+  transform: translateY(1.25rem) scale(.94);
+  transition: transform .22s cubic-bezier(.4, 0, .7, .45), opacity .22s ease-in;
+}
+.rv-panel[data-closing]::backdrop { opacity: 0; transition: opacity .22s ease-in; }
+
+/* Preserve a quiet fade even when all positional motion is turned off. */
+@media (prefers-reduced-motion: reduce) {
+  .rv-panel[open], .rv-panel[open]::backdrop {
+    transform: none;
+    transition: opacity .09s linear !important;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .rv-panel-icon { animation: panel-icon .48s .055s var(--settle) backwards; }
+  .rv-panel-body { animation: panel-reveal .32s .045s var(--ease) backwards; }
+  .rv-panel-foot { animation: panel-reveal .32s .095s var(--ease) backwards; }
+  .rv-panel-head button svg { transition: transform .3s var(--settle); }
+  .rv-panel-head button:enabled:hover svg { transform: rotate(90deg); }
+  .rv-panel .rv-btn:enabled:active { transform: scale(.96); }
+
+  .rv-panel[aria-busy="true"]::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    inset: 0 0 auto;
+    height: 3px;
+    background: linear-gradient(90deg, transparent, var(--primary), transparent);
+    animation: panel-progress 1.25s ease-in-out infinite;
+  }
+
+  .rt-step[data-step="ingress"] { --step-shift: -1.5rem; }
+  .rt-step[data-step="target"] { --step-shift: 1.5rem; }
+  .rt-step[data-step] { animation: panel-step .35s var(--ease); }
+  .rt-steps li[aria-current] > span { animation: panel-icon .38s var(--settle); }
+  .rt-steps li[aria-current]::after { transform-origin: left; animation: panel-line .4s var(--ease); }
+  .rt-steps li:first-child[aria-current]::after { transform-origin: right; }
+
+  .net-section summary svg:last-child { transition: transform .28s var(--ease); }
+  .rv-panel :is([role="status"], [role="alert"]), .net-step, .rt-info {
+    animation: panel-reveal .32s var(--ease);
+  }
+  .net-status[data-status="online"]::before { animation: panel-signal .9s ease-out; }
+  .rv-panel :is(input, select, textarea)[aria-invalid="true"] { animation: panel-invalid .52s ease-out; }
+
+  @supports selector(details::details-content) and (interpolate-size: allow-keywords) {
+    :is(.rv-panel details, .bk-sink)::details-content {
+      interpolate-size: allow-keywords;
+      height: 0;
+      opacity: 0;
+      overflow: clip;
+      overflow-clip-margin: .5rem;
+      transition: height .28s var(--ease), opacity .2s, content-visibility .28s allow-discrete;
+    }
+    :is(.rv-panel details, .bk-sink)[open]::details-content { height: auto; opacity: 1; }
+    /* Validation opens the disclosure and focuses its first error in one frame. */
+    details:has([role="alert"], [aria-invalid="true"])::details-content { transition: none; }
+  }
+}
+
+@keyframes panel-icon {
+  from { opacity: 0; transform: scale(.62) rotate(-14deg); }
+}
+@keyframes panel-reveal {
+  from { opacity: 0; transform: translateY(.75rem); }
+}
+@keyframes panel-progress {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+@keyframes panel-step {
+  from { opacity: 0; transform: translateX(var(--step-shift)); }
+}
+@keyframes panel-line {
+  from { transform: scaleX(0); }
+}
+@keyframes panel-signal {
+  from { box-shadow: 0 0 0 0 currentColor; }
+  to { box-shadow: 0 0 0 .5rem transparent; }
+}
+@keyframes panel-invalid {
+  30% { box-shadow: 0 0 0 .22rem color-mix(in srgb, var(--danger) 18%, transparent); }
+}

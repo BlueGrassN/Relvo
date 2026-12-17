@@ -1,0 +1,164 @@
+/* Keep native form, validation and keyboard behavior. Traditional pickers use
+   the system menu in the active color-scheme and share the same chevron. */
+select.rv-field:where(:not([multiple], [size])) {
+  --rv-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m5 8 5 5 5-5' fill='none' stroke='%237183a1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  appearance: none;
+  background-image: var(--rv-chevron);
+  background-repeat: no-repeat;
+  background-size: 1.125rem;
+  background-position: right .65rem center;
+  padding-inline-end: 2.35rem;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 400;
+}
+
+select.rv-select-compact {
+  width: auto;
+  min-height: 2rem;
+  padding-block: .25rem;
+  padding-inline-start: .625rem;
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+}
+
+select.rv-field:disabled {
+  background-color: var(--surface-elevated);
+  color: var(--muted);
+  opacity: .8;
+}
+
+@supports (appearance: base-select) and selector(::picker(select)) {
+  select.rv-field:where(:not([multiple], [size])),
+  select.rv-field:where(:not([multiple], [size]))::picker(select) {
+    appearance: base-select;
+  }
+
+  select.rv-field:where(:not([multiple], [size])) {
+    /* Customizable selects expose anonymous text and force visible overflow. */
+    display: block;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    position: relative;
+    background-image: none;
+  }
+
+  select.rv-field::picker-icon {
+    content: "";
+    position: absolute;
+    inset-inline-end: .65rem;
+    top: 50%;
+    translate: 0 -50%;
+    width: 1.125rem;
+    height: 1.125rem;
+    background-color: var(--muted);
+    mask: var(--rv-chevron) center / contain no-repeat;
+  }
+
+  select.rv-field:enabled:open {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 13%, transparent);
+  }
+
+  select.rv-field:open::picker-icon {
+    background-color: var(--primary);
+    rotate: 180deg;
+  }
+
+  select.rv-field::picker(select) {
+    max-width: max(9rem, anchor-size(width));
+    margin-block: .375rem;
+    max-height: min(20rem, 45dvh);
+    padding: .3125rem;
+    border: 1px solid var(--border);
+    border-radius: .875rem;
+    background-color: var(--surface);
+    color: var(--foreground);
+    box-shadow: var(--float-shadow);
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--input-border) transparent;
+  }
+
+  select.rv-select-compact::picker(select) { min-width: 5rem; }
+
+  select.rv-field optgroup {
+    color: var(--muted);
+    font-size: .8125rem;
+    font-weight: 550;
+  }
+
+  select.rv-field optgroup + optgroup {
+    border-top: 1px solid var(--border);
+    margin-top: .375rem;
+    padding-top: .375rem;
+  }
+
+  select.rv-field:where(:not([multiple], [size])) option {
+    display: flex;
+    align-items: center;
+    gap: .625rem;
+    min-height: 2.25rem;
+    padding: .45rem .625rem;
+    border-radius: .55rem;
+    color: var(--foreground);
+    font-weight: 400;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+
+  select.rv-field optgroup option { font-size: .875rem; }
+
+  select.rv-field option:enabled:is(:hover, :focus-visible) {
+    background-color: var(--surface-elevated);
+  }
+
+  select.rv-field option:checked {
+    background-color: color-mix(in srgb, var(--primary) 10%, var(--surface));
+    color: var(--primary);
+    font-weight: 550;
+  }
+
+  select.rv-field option:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+  }
+
+  select.rv-field option::checkmark {
+    content: "";
+    flex: none;
+    order: 1;
+    margin-inline-start: auto;
+    width: 1rem;
+    height: 1rem;
+    background-color: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m4 10 4 4 8-8' fill='none' stroke='black' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
+
+  select.rv-field option:disabled { color: var(--muted); cursor: not-allowed; }
+
+  @media (max-width: 640px), (pointer: coarse) {
+    select.rv-field:where(:not([multiple], [size])) option { min-height: 2.75rem; }
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    select.rv-field::picker-icon { transition: rotate .18s var(--ease), background-color .16s; }
+    select.rv-field:open::picker(select) { animation: rv-fade .14s var(--ease); }
+  }
+}
+
+select.rv-field:enabled:is([aria-invalid="true"], :user-invalid) {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 13%, transparent);
+}
+
+@media (forced-colors: active) {
+  select.rv-field:where(:not([multiple], [size]))::picker(select) { appearance: auto; }
+  select.rv-field:where(:not([multiple], [size])) {
+    appearance: auto;
+    background-image: none;
+    padding-inline-end: .65rem;
+  }
+}

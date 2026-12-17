@@ -1,0 +1,2 @@
+{"dest":["example.org:443"],"listen_port":18080,"name":"web"}
+{"dest":["dns.example.org:53"],"listen_port":18081,"name":"DNS"}

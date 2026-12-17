@@ -1,0 +1,17 @@
+services:
+  - name: auther-svc
+    addr: ":18080"
+    listener:
+      type: tcp
+    handler:
+      type: tcp
+      auther: auther-secret-name-xyz
+    forwarder:
+      nodes:
+        - name: t1
+          addr: "1.1.1.1:443"
+authers:
+  - name: auther-secret-name-xyz
+    auth:
+      username: fixture-user
+      password: fixture-secret-token-xyz

@@ -1,0 +1,180 @@
+import { useId, useMemo, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { DataTable, type DataTableColumn } from '@/components/shared/DataTable';
+import {
+  PREVIEW_ROW_FILTERS,
+  errorKeyForCode,
+  groupPreviewRows,
+  summarizeRows,
+  rowErrorKey,
+  warningKeyForCode,
+  type ImportWarning,
+  type PreviewRow,
+  type PreviewRowFilter,
+} from './importLogic';
+
+const PREVIEW_ROWS_PER_PAGE = 20;
+
+export interface ImportPreviewTableProps {
+  rows: readonly PreviewRow[];
+  fileWarnings?: ReadonlyArray<Pick<ImportWarning, 'code'>>;
+  total: number;
+  accepted: number;
+  rejected: number;
+}
+
+/**
+ * Dry-run preview table (server parse results only — this component
+ * renders whatever the preview seam returned; it parses nothing).
+ * Status is icon + localized text (never color alone); per-item
+ * errors and warnings render inside their row, localized by frozen
+ * code / landed warning code, naming fields only — never source
+ * secret values. The `<pre>` highlight below is derived solely from
+ * these mapped fields (no source text, no syntax parser).
+ */
+export function ImportPreviewTable({ rows, fileWarnings, total, accepted, rejected }: ImportPreviewTableProps) {
+  const { t } = useTranslation('import');
+  // ImportPage keys this by preview generation so filter, page and selection never carry over.
+  const [{ filter, page }, setView] = useState<{ filter: PreviewRowFilter; page: number }>({ filter: 'all', page: 1 });
+  const fileWarningsId = useId();
+  const filterName = useId();
+
+  // Group by allowlisted translation key, never by a source field, message or raw code.
+  const fileWarningCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const { code } of fileWarnings ?? []) {
+      const key = warningKeyForCode(code);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [fileWarnings]);
+
+  const rowsByFilter = useMemo(() => groupPreviewRows(rows), [rows]);
+  const matchingRows = rowsByFilter[filter];
+  const pageRows = useMemo(
+    () => matchingRows.slice((page - 1) * PREVIEW_ROWS_PER_PAGE, page * PREVIEW_ROWS_PER_PAGE),
+    [matchingRows, page],
+  );
+  const summary = useMemo(() => summarizeRows(rows), [rows]);
+
+  const detailFor = (row: PreviewRow): string => {
+    if (!row.ok && row.error) {
+      const rowKey = rowErrorKey(row.error, fileWarningCounts.has('warnings.direct_template'));
+      const base = rowKey ? t(rowKey)
+        : t(errorKeyForCode(row.error.code), row.error.params?.field ? { field: row.error.params.field } : {});
+      return row.error.request_id ? `${base} (${row.error.request_id})` : base;
+    }
+    const labels: string[] = [];
+    if (row.ok && row.limits) {
+      const { up, down, traffic, expires } = row.limits;
+      for (const [key, value] of [['up', up], ['down', down], ['traffic', traffic]] as const) {
+        if (value != null && Number.isSafeInteger(value) && value >= 0) {
+          labels.push(t(`previewTable.${key}`, { value: String(value) }));
+        }
+      }
+      if (typeof expires === 'string' && Number.isFinite(Date.parse(expires))) {
+        labels.push(t('previewTable.expires', { value: new Date(expires).toISOString() }));
+      }
+    }
+    return labels.join(' · ') || '—';
+  };
+
+  const columns: DataTableColumn<PreviewRow>[] = [
+    { key: 'index', header: t('previewTable.columns.index'), render: (r) => r.index + 1 },
+    {
+      key: 'status',
+      header: t('previewTable.columns.status'),
+      render: (r) =>
+        r.ok ? (
+          <span className="rv-badge whitespace-nowrap bg-accent/10 text-accent">✓ {t('previewTable.accepted')}</span>
+        ) : (
+          <span className="rv-badge whitespace-nowrap bg-danger/10 text-danger">✗ {t('previewTable.rejected')}</span>
+        ),
+    },
+    { key: 'name', header: t('previewTable.columns.name'), render: (r) => r.remark ?? '—' },
+    { key: 'listen', header: t('previewTable.columns.listen'), render: (r) => r.listen ?? '—' },
+    { key: 'protocol', header: t('previewTable.columns.protocol'), render: (r) => r.protocol?.toUpperCase().replace('_', '+') ?? '—' },
+    {
+      key: 'targets',
+      header: t('previewTable.columns.targets'),
+      render: (r) => (r.targets.length ? r.targets.join(', ') : '—'),
+    },
+    {
+      key: 'detail',
+      header: t('previewTable.columns.detail'),
+      render: (r) => (
+        <span className="space-y-1">
+          <span className={r.ok ? 'text-muted-foreground' : 'text-danger'}>{detailFor(r)}</span>
+          {r.warnings.map((w, i) => (
+            <span key={i} className="block text-xs text-warning">
+              ⚠ {t(warningKeyForCode(w.code), { field: w.field })}
+            </span>
+          ))}
+        </span>
+      ),
+    },
+  ];
+
+  return (
+    <section aria-label={t('preview')} className="rv-enter rv-card imp-panel">
+      <h2 className="imp-heading">{t('preview')}</h2>
+      <p role="status" className="text-sm text-muted-foreground">
+        {t('previewTable.summary.total', { count: total ?? summary.total })} ·{' '}
+        {t('previewTable.summary.accepted', { count: accepted ?? summary.accepted })} ·{' '}
+        {t('previewTable.summary.rejected', { count: rejected ?? summary.rejected })}
+      </p>
+      {fileWarningCounts.size > 0 && (
+        <section aria-labelledby={fileWarningsId} className="imp-warning">
+          <h3 id={fileWarningsId} className="font-medium">{t('previewTable.fileWarnings')}</h3>
+          <ul className="mt-1 list-disc pl-5">
+            {Array.from(fileWarningCounts, ([key, count]) => (
+              <li key={key}>{t(key, { context: 'file', count })}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+      <fieldset hidden={!rowsByFilter.warnings.length && !rowsByFilter.rejected.length} className="space-y-1">
+        <legend className="text-sm font-medium">{t('previewTable.filters.label')}</legend>
+        <div className="imp-radios">
+          {PREVIEW_ROW_FILTERS.map((option) => (
+            <label key={option} className="flex items-center gap-1.5 text-sm">
+              <input
+                type="radio"
+                name={filterName}
+                value={option}
+                checked={filter === option}
+                className="accent-primary"
+                onChange={() => setView({ filter: option, page: 1 })}
+              />
+              {t(`previewTable.filters.${option}`, { count: rowsByFilter[option].length })}
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <DataTable<PreviewRow>
+        selectable={false}
+        columns={columns.filter(({ key }) => key !== 'detail' || pageRows.some(row => !row.ok || row.warnings.length || row.limits))}
+        data={pageRows}
+        rowKey={(row) => String(row.index)}
+        page={page}
+        perPage={PREVIEW_ROWS_PER_PAGE}
+        total={matchingRows.length}
+        onPageChange={(nextPage) => setView((view) => ({ ...view, page: nextPage }))}
+        empty={filter === 'all' ? t('previewTable.summary.total', { count: 0 }) : t('previewTable.filters.empty')}
+      />
+      {pageRows.length > 0 && (
+        <details>
+          <summary className="mb-1 text-sm text-primary">{t('previewTable.highlightTitle')}</summary>
+          <pre className="max-h-64 overflow-auto rounded-xl bg-background p-4 text-xs leading-5">
+            {pageRows
+              .map((r) => {
+                const status = r.ok ? t('previewTable.accepted') : t('previewTable.rejected');
+                return `${r.index + 1}: ${status} ${r.listen ?? '—'} → ${(r.targets ?? []).join(', ') || '—'}${r.external_ref ? ` [${r.external_ref}]` : ''}`;
+              })
+              .join('\n')}
+          </pre>
+        </details>
+      )}
+    </section>
+  );
+}

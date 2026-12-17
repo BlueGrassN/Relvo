@@ -1,0 +1,143 @@
+name: Relvo CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  static-gate:
+    name: Static checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Check source files and translations
+        run: bash scripts/agent-gate.sh static
+
+  web-ci:
+    name: Web Lint, Test, Typecheck, OpenAPI & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: "26"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Lint
+        run: npm run lint
+      - name: Test
+        run: npm test
+      - name: TypeScript check
+        run: npm run typecheck
+      - name: Vite production build
+        run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Export OpenAPI and regenerate web types
+        run: |
+          cargo run -p relvo-panel --locked -- export-openapi --output ../openapi.json
+          npx openapi-typescript ../openapi.json --output src/api/generated.ts
+      - name: Fail if generated API types are stale
+        run: git diff --exit-code -- src/api/generated.ts
+
+  rust-ci:
+    name: Rust Check, Clippy & Test (${{ matrix.os }})
+    needs: [static-gate, web-ci]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2.9.3
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests including Unix-only service and recovery scenarios
+        if: runner.os == 'Linux'
+        run: cargo test --workspace --locked
+      - name: Check all Windows targets
+        if: runner.os == 'Windows'
+        run: cargo check --workspace --all-targets --locked
+      - name: Run portable protocol, TLS and control-plane tests
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p relvo-proto -p relvo-crypto -p relvo-transport -p relvo-public-identity-wire -p relvo-control-config -p relvo-control-inner-tls -p relvo-control-identity-material
+
+  musl-check:
+    name: Musl Cross-Check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          key: musl-check-${{ matrix.target }}
+      # C build scripts (ring) need a musl-capable C compiler; use
+      # the same zig toolchain as release.yml (host gcc cannot
+      # target musl/aarch64-musl).
+      - uses: taiki-e/install-action@v2.90.16
+        with:
+          tool: zig,cargo-zigbuild@0.24.1
+      - name: Cargo zigbuild check (${{ matrix.target }})
+        run: cargo-zigbuild check --locked --workspace --all-targets --target ${{ matrix.target }}
+
+  shellcheck:
+    name: ShellCheck (deploy & scripts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+      - name: Shellcheck deploy and scripts shell files
+        run: shellcheck deploy/*.sh scripts/*.sh
+
+  actionlint:
+    name: Workflow Lint (actionlint, pinned)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install actionlint (pinned version, checksum-verified)
+        run: |
+          version="1.7.12"
+          tarball="actionlint_${version}_linux_amd64.tar.gz"
+          expected="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          curl -fsSL -o "$tarball" "https://github.com/rhysd/actionlint/releases/download/v${version}/${tarball}"
+          printf '%s  %s\n' "$expected" "$tarball" | sha256sum -c -
+          tar -xzf "$tarball" actionlint
+          sudo install -m 0755 actionlint /usr/local/bin/actionlint
+      - name: Lint workflows
+        run: actionlint .github/workflows/*.yml
+
+  security-audit:
+    name: Cargo Security Audit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

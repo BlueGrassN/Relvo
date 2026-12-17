@@ -1,0 +1,21 @@
+services:
+  - name: web-tcp
+    addr: ":8080"
+    handler:
+      type: tcp
+    listener:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: origin-1
+          addr: "1.1.1.1:443"
+  - name: dns-udp
+    addr: "0.0.0.0:5353"
+    listener:
+      type: udp
+    handler:
+      type: udp
+    forwarder:
+      nodes:
+        - name: resolver-1
+          addr: "8.8.8.8:53"

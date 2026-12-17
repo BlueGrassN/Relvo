@@ -1,0 +1,9 @@
+{
+  "shared": "Each row creates one TCP rule with its own automatic port and speed limit.",
+  "settings": "Settings for all rules",
+  "changed": "The account or workspace has changed. Reopen this dialog to start a new batch.",
+  "created": "Created",
+  "result": "{{created}} of {{total}} rules created",
+  "correction": "Edit failed rules to try those rows again. Successful rows will be left out.",
+  "uncertain": "We couldn’t confirm which rules were created. Check the rule list before trying again to avoid duplicates."
+}

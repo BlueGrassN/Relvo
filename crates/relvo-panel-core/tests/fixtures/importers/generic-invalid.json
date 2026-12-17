@@ -1,0 +1,20 @@
+[
+  {
+    "name": "bad-port",
+    "listen_port": 0,
+    "target_host": "example.com",
+    "target_port": 443
+  },
+  {
+    "name": "unknown-key",
+    "listen_port": 18082,
+    "target_host": "example.com",
+    "target_port": 443,
+    "mystery_field": true
+  },
+  {
+    "name": "missing-target-port",
+    "listen_port": 18083,
+    "target_host": "example.com"
+  }
+]

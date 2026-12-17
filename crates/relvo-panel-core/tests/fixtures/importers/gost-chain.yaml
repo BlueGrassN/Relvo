@@ -1,0 +1,23 @@
+services:
+  - name: chained-svc
+    addr: ":18081"
+    listener:
+      type: tcp
+      chain: chain-secret-name-xyz
+    handler:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: t1
+          addr: "1.1.1.1:443"
+chains:
+  - name: chain-secret-name-xyz
+    hops:
+      - name: hop1
+        nodes:
+          - name: n1
+            addr: "8.8.8.8:443"
+            connector:
+              type: tcp
+            dialer:
+              type: tcp

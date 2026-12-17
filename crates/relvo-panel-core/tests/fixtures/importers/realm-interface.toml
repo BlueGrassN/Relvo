@@ -1,0 +1,9 @@
+[[endpoints]]
+listen = "0.0.0.0:5002"
+listen_interface = "eth0"
+remote = "1.1.1.1:443"
+
+[[endpoints]]
+listen = "0.0.0.0:5003"
+interface = "eth1"
+remote = "1.1.1.1:443"

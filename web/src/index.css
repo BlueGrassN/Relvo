@@ -1,0 +1,120 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "./styles/primitives.css" layer(components);
+@import "./styles/select.css" layer(components);
+@import "./styles/auth.css" layer(components);
+@import "./styles/shell.css" layer(components);
+@import "./styles/palette.css" layer(components);
+@import "./styles/skins.css";
+@import "./styles/studio.css";
+@source "./";
+
+:root {
+  color-scheme: light;
+  --background: #f4f7fb;
+  --surface: #fff;
+  --surface-elevated: #edf2f8;
+  --foreground: #111e36;
+  --muted: #596a83;
+  --border: #dfe6f0;
+  --input-border: #cbd6e4;
+  --primary: #2459df;
+  --action: #2459df;
+  --action-hover: #1748c2;
+  --accent: #087562;
+  --danger: #bd3346;
+  --warning: #9b590b;
+  --panel-shadow: 0 1px 2px #192f5305, 0 5px 16px #192f5306;
+  --float-shadow: 0 24px 80px #0e1a3933, 0 4px 20px #0e1a3914;
+  --scrim: #0b163c50;
+  --ease: cubic-bezier(.2,.78,.23,1);
+  --gutter: clamp(1rem, 2.35vw, 2.5rem);
+}
+
+:root[data-relvo-theme="dark"] {
+  color-scheme: dark;
+  --background: #080f1e;
+  --surface: #111d31;
+  --surface-elevated: #1d2b41;
+  --foreground: #eef3ff;
+  --muted: #a2b1ca;
+  --border: #28364e;
+  --input-border: #42536f;
+  --primary: #8caeff;
+  --action: #285adf;
+  --action-hover: #3256d3;
+  --accent: #54d9c3;
+  --danger: #ff8d9c;
+  --warning: #ffbf72;
+  --panel-shadow: 0 4px 16px #0308181f;
+  --float-shadow: 0 24px 80px #02061480, 0 4px 20px #02061440;
+  --scrim: #03081699;
+}
+
+@theme inline {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Noto Sans CJK SC", "Microsoft YaHei", "Droid Sans Fallback", sans-serif;
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-card: var(--surface);
+  --color-card-foreground: var(--foreground);
+  --color-border: var(--border);
+  --color-primary: var(--primary);
+  --color-primary-foreground: #fff;
+  --color-accent: var(--accent);
+  --color-muted: var(--surface-elevated);
+  --color-muted-foreground: var(--muted);
+  --color-danger: var(--danger);
+  --color-destructive: var(--danger);
+  --color-warning: var(--warning);
+}
+
+@layer base {
+  html {
+    background: var(--background);
+    color: var(--foreground);
+    scroll-padding-top: 5rem;
+    transition: background-color .32s, color .28s;
+  }
+  :where(.rv-card, .rv-bar, .rv-profile, .rv-badge, .rv-content .rv-card-head) {
+    transition: background-color .32s var(--ease), color .25s, border-color .25s, box-shadow .28s;
+  }
+  body { margin: 0; font-size: .875rem; line-height: 1.55; }
+  body:has(dialog:modal, .rv-overlay) { overflow: hidden; }
+  ::selection { background-color: color-mix(in srgb, var(--primary) 24%, transparent); }
+  * { scrollbar-width: thin; scrollbar-color: var(--input-border) transparent; }
+  :focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
+  :where(a, button, input, select, textarea, summary) {
+    transition: color .16s, background-color .16s, border-color .16s, box-shadow .16s, opacity .16s;
+    -webkit-tap-highlight-color: transparent;
+  }
+  :where(button, select, [role="button"], summary, input[type="checkbox"], input[type="radio"]) {
+    cursor: pointer;
+  }
+  :disabled { cursor: not-allowed; opacity: .58; }
+  :where(input, select, textarea) {
+    min-width: 0;
+    max-width: 100%;
+    accent-color: var(--action);
+    caret-color: var(--primary);
+  }
+  :where(input, textarea)::placeholder { color: color-mix(in srgb, var(--muted) 84%, transparent); }
+  :where(input, textarea, select)[aria-invalid="true"] { border-color: var(--danger); }
+  :where(button, a) > svg { flex-shrink: 0; }
+  :where(h1, h2, h3, p) { overflow-wrap: anywhere; }
+  :where(h1, h2, h3) { text-wrap: balance; }
+}
+
+@keyframes rv-fade { from { opacity: 0; } }
+@keyframes rv-rise { from { opacity: 0; transform: translateY(7px); } }
+@keyframes rv-pop { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

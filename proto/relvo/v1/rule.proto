@@ -1,0 +1,160 @@
+syntax = "proto3";
+
+package relvo.v1;
+
+import "relvo/v1/common.proto";
+
+message HopSpec {
+  uint32 hop_index = 1;
+  string node_id = 2;
+  // Required transport identifier for native and registered extension hops.
+  string scheme = 3;
+  string endpoint = 4;
+  string via_endpoint = 5;
+  string server_name = 6;
+  string pinned_spki_sha256 = 7;
+  bytes tunnel_credential = 8;
+  // Untrusted route metadata reserved for M4 Federation.
+  NodeOrigin origin = 9;
+  optional string grant_id = 10;
+  // Federation grant proof bound to grant_id (Ed25519 signature payload).
+  // Absent = no grant proof; present must be 1..=256 bytes, matching the RV
+  // frame grant proof bound. Distinct from tunnel_credential (hop auth).
+  optional bytes proof = 11;
+  reserved 12;
+  reserved "scheme_kind";
+  // 100..=199 reserved for future standard fields (contract change only);
+  // 200 starts the pro_extensions partition. See docs/protocol.md.
+  reserved 100 to 199;
+  map<string, bytes> pro_extensions = 200;
+}
+
+message TargetSpec {
+  string host = 1;
+  uint32 port = 2;
+  uint32 weight = 3;
+  DnsPolicy dns_policy = 4;
+  bool allow_private_lan = 5;
+}
+
+message GuardPolicy {
+  bool block_port_25 = 1;
+  bool block_ssrf_private = 2;
+  repeated string src_allow_cidrs = 3;
+  repeated string src_deny_cidrs = 4;
+  bool require_tls = 5;
+  bool block_plain_http = 6;
+  uint32 peek_timeout_ms = 7;
+  uint32 max_concurrent_conns = 8;
+  uint32 max_concurrent_per_ip = 9;
+  repeated string sni_whitelist = 10;
+  repeated string sni_blacklist = 11;
+  bool block_http_bittorrent = 12;
+  reserved 100 to 199;
+  map<string, bytes> pro_extensions = 200;
+}
+
+message RateLimitSpec {
+  reserved 1;
+  reserved "speed_limit_bps";
+  uint64 burst_bytes = 2;
+  uint32 max_conns = 3;
+  // Byte rates are independent. Zero means unlimited in that direction.
+  uint64 upload_bytes_per_sec = 4;
+  uint64 download_bytes_per_sec = 5;
+  reserved 100 to 199;
+  map<string, bytes> pro_extensions = 200;
+}
+
+// One audience and one local role. No role implies diagnostic or federation
+// permissions. With a PEER hop the signed snapshot MUST also require
+// relvo.peer-link.v1 and relvo.peer-grant.v1. RuleSpec.pro_extensions carries
+// the 32-byte commitment to an independently verified binding under the former
+// key and a signed lease under the latter. A peer path has one TLS hop, one
+// TCP port and one target. Both roles identify that hop as PEER. Receivers
+// without the approved binding must not install the path.
+enum TunnelRole {
+  TUNNEL_ROLE_UNSPECIFIED = 0;
+  TUNNEL_ROLE_INGRESS = 1;
+  TUNNEL_ROLE_RELAY = 2;
+  TUNNEL_ROLE_EGRESS = 3;
+}
+message TunnelAssignment {
+  string recipient_node_id = 1;
+  TunnelRole role = 2;
+  // Absent at the user-facing ingress. Present (including zero) at the
+  // receiving hop, indexing the signed, ordered hops of the same RuleSpec.
+  optional uint32 hop_index = 3;
+  // Empty for ingress. Otherwise 1..=256 canonical UUID strings in
+  // strictly increasing order; never silently truncate or deduplicate.
+  repeated string predecessor_node_ids = 4;
+}
+
+message RuleSpec {
+  string rule_id = 1;
+  string user_id = 2;
+  uint64 version = 3;
+  RouteLifecycleState lifecycle_state = 4;
+  Protocol protocol = 5;
+  string listen_addr = 6;
+  uint32 listen_port_start = 7;
+  uint32 listen_port_end = 8;
+  PortMapMode port_map_mode = 9;
+  MatcherType matcher_type = 10;
+  string match_sni = 11;
+  ProxyProtoMode inbound_proxy_proto = 12;
+  OutboundProxyProto outbound_proxy_proto = 13;
+  repeated string trusted_proxies = 14;
+  TunnelDirection tunnel_direction = 15;
+  repeated HopSpec hops = 16;
+  repeated TargetSpec targets = 17;
+  GuardPolicy guard = 18;
+  RateLimitSpec rate_limit = 19;
+  CutoffMode cutoff_mode = 20;
+  uint32 udp_idle_timeout_secs = 21;
+  uint32 tcp_idle_timeout_secs = 22;
+  // Presence is signed, including an empty nested message (invalid).
+  // Absent does not authorize any tunnel role; direct rules omit it.
+  TunnelAssignment tunnel_assignment = 23;
+  reserved 100 to 199;
+  map<string, bytes> pro_extensions = 200;
+}
+
+message EgressRulePolicy {
+  string rule_id = 1;
+  uint64 version = 2;
+  RouteLifecycleState lifecycle_state = 3;
+  GuardPolicy guard = 4;
+  RateLimitSpec rate_limit = 5;
+  DnsPolicy default_dns_policy = 6;
+  OutboundProxyProto outbound_proxy_proto = 7;
+  // Exit socket bind IP (canonical IP text, no brackets/port). Absent =
+  // OS default bind; present-but-invalid must fail closed, never ignored.
+  optional string egress_bind_ip = 8;
+  reserved 100 to 199;
+  map<string, bytes> pro_extensions = 200;
+}
+
+message RuleDeltaOp {
+  reserved 1, 2;
+  reserved "kind", "rule_id";
+
+  oneof op {
+    RuleSpec rule = 3;
+    EgressRulePolicy egress_policy = 4;
+    string delete_rule = 5;
+    string delete_egress = 6;
+  }
+
+  reserved 100 to 199;
+}
+
+message RouteNodeStatusReport {
+  string node_id = 1;
+  string rule_id = 2;
+  uint64 version = 3;
+  SyncState sync_state = 4;
+  uint32 actual_listen_port = 5;
+  ErrorDetail error = 6;
+  int64 reported_at_unix = 7;
+}

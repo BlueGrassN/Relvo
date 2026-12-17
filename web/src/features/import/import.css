@@ -1,0 +1,117 @@
+.imp-page { container-type: inline-size; overflow-wrap: anywhere; }
+.imp-setup { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.imp-panel:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1rem;
+  padding: clamp(1rem, 1.55vw, 1.5rem);
+}
+.imp-panel :is(div, label, fieldset) { min-width: 0; }
+.imp-panel + .imp-panel { border-left: 1px solid var(--border); }
+.imp-heading {
+  display: flex;
+  gap: .625rem;
+  align-items: center;
+  font-size: 1rem;
+  font-weight: 620;
+}
+.imp-heading svg { color: var(--primary); }
+.imp-placement { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 1rem; }
+.imp-preview, .imp-receipt { scroll-margin-block-start: 6rem; }
+.imp-panel summary { cursor: pointer; }
+.imp-search + p:empty { display: none; }
+.imp-advanced[open] > summary { margin-bottom: .75rem; }
+@container (max-width: 20rem) {
+  .imp-placement:has(.rv-label:lang(en)) { grid-template-columns: minmax(0, 1fr); }
+}
+.imp-picker {
+  flex-grow: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: .875rem;
+  min-height: 9rem;
+  padding: 1rem;
+  color: var(--primary);
+  font-weight: 550;
+  background: color-mix(in srgb, currentColor 4%, var(--surface));
+  border: 1px dashed color-mix(in srgb, currentColor 52%, var(--border));
+  border-radius: .875rem;
+}
+.imp-picker svg { pointer-events: none; transition: transform .22s var(--ease); }
+.imp-picker:is(:hover,[data-active=true]) {
+  border-color: currentColor;
+  background: color-mix(in srgb, currentColor 9%, var(--surface));
+}
+.imp-picker:is(:hover,[data-active=true]) svg { transform: translateY(-4px); }
+.imp-run {
+  grid-column: 1 / -1;
+  display: flex;
+  justify-content: end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .75rem;
+  padding: 1rem clamp(1rem, 1.55vw, 1.5rem);
+  border-top: 1px solid var(--border);
+}
+.imp-warning {
+  background: color-mix(in srgb, var(--warning) 9%, transparent);
+  padding: .875rem;
+  border-radius: .75rem;
+  color: var(--warning);
+}
+.imp-radios { display: flex; flex-wrap: wrap; gap: .625rem; }
+.imp-radios label {
+  border: 1px solid var(--border);
+  border-radius: .625rem;
+  padding: .55rem .875rem;
+  cursor: pointer;
+  font-weight: 500;
+  transition: background .2s, border-color .2s;
+}
+.imp-radios label:has(input:checked) {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 6%, transparent);
+}
+.imp-mode > button { align-self: start; }
+.imp-panel .rv-table td { min-width: 5rem; }
+.imp-panel .rv-table td:nth-child(6) { min-width: 9rem; }
+.imp-panel .rv-table td:nth-child(-n+2) { min-width: 0; }
+@container (max-width: 48rem) {
+  .imp-setup { grid-template-columns: minmax(0, 1fr); }
+  .imp-panel + .imp-panel { border: 0; border-top: 1px solid var(--border); }
+}
+@container (max-width: 28rem) {
+  .imp-placement { grid-template-columns: minmax(0, 1fr) minmax(6.75rem, .8fr); gap: .6rem; }
+  .imp-placement .rv-label { font-size: .8rem; }
+  .imp-picker { min-height: 6rem; gap: .5rem; }
+  .imp-mode > button { width: 100%; }
+  .imp-run button { flex: 1 1 auto; }
+}
+
+.imp-preview .rv-card > .overflow-x-auto + div:not(:has(button:enabled)) { display: none; }
+@container (max-width: 47rem) {
+  .imp-preview .rv-table,
+  .imp-preview .rv-table tbody { display: block; }
+  .imp-preview .rv-table thead { clip-path: inset(50%); position: absolute; width: 1px; height: 1px; overflow: hidden; }
+  .imp-preview .rv-table tr {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: .5rem .7rem;
+    padding: .875rem;
+  }
+  .imp-preview .rv-table td { min-width: 0; padding: 0; }
+  .imp-preview .rv-table td:nth-child(1) { color: var(--muted); }
+  .imp-preview .rv-table td:nth-child(1):not([colspan])::before { content: '#'; }
+  .imp-preview .rv-table td:nth-child(2) { grid-column: 3; grid-row: 1; justify-self: end; }
+  .imp-preview .rv-table td:nth-child(3) { grid-column: 2; grid-row: 1; font-weight: 600; }
+  .imp-preview .rv-table td:nth-child(4) { grid-column: 1 / 3; }
+  .imp-preview .rv-table td:nth-child(5) { color: var(--muted); justify-self: end; font-size: .75rem; }
+  .imp-preview .rv-table td:nth-child(n+6),
+  .imp-preview .rv-table td[colspan] { grid-column: 1 / -1; }
+  .imp-preview .rv-table td:nth-child(6)::before { content: '→ '; color: var(--primary); }
+}

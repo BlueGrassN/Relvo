@@ -1,0 +1,11 @@
+{
+  "reuse": "Reuse path",
+  "reuseHelp": "Use this ingress, protocol, tunnel and speed in a new rule. Enter a new destination. The port is assigned automatically.",
+  "path": "Destination and path",
+  "exit": "Exit",
+  "direct": "Direct",
+  "speed": "Rule speed",
+  "speedHint": "↑ Upload, ↓ Download. Directional limits override the default speed and are shared across connections.",
+  "inventory": "Some node or group information is unavailable. Refresh before choosing a tunnel.",
+  "technical": "Tunnel addresses"
+}

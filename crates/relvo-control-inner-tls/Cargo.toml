@@ -1,0 +1,30 @@
+[package]
+name = "relvo-control-inner-tls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+autolib = false
+autotests = false
+description = "Isolated inner TLS 1.3 handshake component for the public identity fixture"
+
+# This is an isolated native fixture target, not a dependency for products.
+# The concrete TLS implementation in src is shared by fixtures, not mocked.
+[[test]]
+name = "inner_tls_fixture"
+path = "src/lib.rs"
+
+[dependencies]
+relvo-control-identity-material = { workspace = true }
+relvo-public-identity-wire = { workspace = true }
+rustls = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+relvo-crypto = { workspace = true }
+ring = { workspace = true }
+
+[lints]
+workspace = true

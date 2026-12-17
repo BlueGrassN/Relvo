@@ -1,0 +1,21 @@
+[package]
+name = "relvo-control-identity-material"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ed25519-dalek = { workspace = true }
+hex = { workspace = true }
+relvo-crypto = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }
+
+[lints]
+workspace = true

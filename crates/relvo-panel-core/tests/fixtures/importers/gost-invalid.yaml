@@ -1,0 +1,33 @@
+services:
+  - name: bad-port
+    addr: ":99999"
+    listener:
+      type: tcp
+    handler:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: t1
+          addr: "1.1.1.1:443"
+  - name: http-proxy
+    addr: ":3128"
+    listener:
+      type: tcp
+    handler:
+      type: http
+    forwarder:
+      nodes:
+        - name: t1
+          addr: "1.1.1.1:80"
+  - name: multi-target
+    addr: ":8081"
+    listener:
+      type: tcp
+    handler:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: t1
+          addr: "1.1.1.1:443"
+        - name: t2
+          addr: "8.8.8.8:443"

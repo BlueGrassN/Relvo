@@ -1,0 +1,4 @@
+wide: &wide ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+x1: [*wide, *wide, *wide, *wide, *wide, *wide, *wide, *wide, *wide, *wide]
+x2: [*wide, *wide, *wide, *wide, *wide, *wide, *wide, *wide, *wide, *wide]
+services: *wide

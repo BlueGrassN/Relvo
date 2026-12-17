@@ -1,0 +1,14 @@
+/* Use the same font, illustration layout, motion and breakpoints as the Studio design. */
+@import "../themes/studio/styles.css";
+
+:root[data-relvo-skin="studio"] body {
+  font-family: 'Studio Jakarta', Inter, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+}
+.studio .st-overview .st-notice {
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 10px;
+}
+.studio .st-overview .st-status-note { font-size: 13px; color: var(--hero-muted); }
+.studio .st-overview .st-foot i[data-offline] { background: var(--peach); }
+.studio .st-overview .st-number[data-long] { font-size: clamp(21px, 2.3vw, 34px); }

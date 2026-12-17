@@ -1,0 +1,10 @@
+[[endpoints]]
+listen = "0.0.0.0:5000"
+remote = "1.1.1.1:443"
+extra_remotes = ["8.8.8.8:443"]
+balance = "roundrobin"
+
+[[endpoints]]
+listen = "0.0.0.0:5001"
+remote = "1.1.1.1:8443"
+through = "127.0.0.2"

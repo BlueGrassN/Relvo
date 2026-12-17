@@ -1,0 +1,28 @@
+.studio .st-rank .st-region img { object-fit: cover; }
+.studio .st-rank .st-region:not(:has(img)) {
+  background: var(--soft);
+  color: var(--accent);
+  font-weight: 700;
+}
+.studio .st-rank .st-city { min-width: 0; }
+.studio .st-rank .st-city > * {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio .st-rank .st-title button,
+.studio .st-rank .st-traffic {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.studio .st-rank-note {
+  flex: 1;
+  min-height: 100px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.studio .st-rank-partial {
+  color: var(--muted);
+  font-size: 12px;
+}

@@ -1,0 +1,138 @@
+/* The dashboard supplies the original Studio layout. Strip the general
+   shell's grid, inner padding and wide search field on this skin only. */
+.rv-shell.studio { display: block; }
+.studio .st-main.rv-content { padding: 0; }
+.studio .st-toolbar > .rv-crumb { position: absolute; }
+.studio .st-rail .studio-mark { width: 38px; }
+.studio .st-wordmark .studio-mark { width: 30px; }
+.studio .st-find.rv-search { min-height: 0; white-space: nowrap; }
+.studio .st-find.rv-search span { min-width: 0; }
+.studio .st-status i { flex: none; }
+.studio .st-status i[data-offline] { background: var(--peach); box-shadow: none; }
+.studio .st-rail a:active, .studio .st-tool:active { transform: scale(.975); }
+.studio .st-rail a, .studio .st-toolbar a {
+  transition: transform .2s, background-color .2s, color .2s, box-shadow .25s;
+}
+.studio .st-tools .st-profile { anchor-name: --studio-profile; }
+.studio .st-tools .st-profile:hover { color: var(--accent); }
+
+#studio-profile {
+  --nav-soft: var(--muted);
+  --nav-line: var(--line);
+  position: fixed;
+  margin: 0;
+  inset: 74px max(var(--gutter), (100vw - 1594px) / 2) auto auto;
+  width: min(280px, calc(100vw - 24px));
+  max-height: calc(100dvh - 98px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--surface);
+  padding: 10px;
+  border-radius: 20px;
+  border: 1px solid var(--line);
+  box-shadow: var(--float-shadow);
+}
+@supports (top: anchor(bottom)) {
+  #studio-profile {
+    position-anchor: --studio-profile;
+    top: calc(anchor(bottom) + 10px);
+    right: anchor(right);
+  }
+}
+#studio-profile:popover-open, .st-events[open] { animation: rv-pop .18s var(--ease); }
+#studio-profile .rv-switch { margin: 2px 2px 8px; }
+#studio-profile nav a, #studio-profile > button {
+  padding: 8px 12px;
+  width: 100%;
+  display: flex;
+  gap: 12px;
+  min-height: 42px;
+  align-items: center;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 550;
+}
+#studio-profile :is(nav a, button):is(:hover, [aria-current]) {
+  background-color: var(--soft);
+  color: var(--accent);
+}
+#studio-profile nav { border-bottom: 1px solid var(--line); padding-bottom: 5px; margin-bottom: 5px; }
+#studio-profile nav svg, #studio-profile > button svg {
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+}
+#studio-profile > button span { margin-left: auto; font-size: 13px; color: var(--accent); }
+
+.st-events {
+  padding: 0;
+  margin: auto;
+  width: min(480px, calc(100vw - 28px));
+  max-height: min(70dvh, 640px);
+  border-radius: 22px;
+  box-shadow: var(--float-shadow);
+  background: var(--surface);
+  color: var(--foreground);
+  border: 1px solid var(--border);
+}
+.st-events::backdrop { background: var(--scrim); backdrop-filter: blur(4px); }
+.st-events header, .st-events li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.st-events header { position: sticky; top: 0; background: var(--surface); }
+.st-events h2 { font-weight: 700; font-size: 17px; }
+.st-events p { padding: 38px 24px; text-align: center; color: var(--muted); }
+.st-events time { color: var(--muted); font-size: 12px; white-space: nowrap; }
+
+@media (min-width: 901px) and (max-width: 1090px) {
+  .studio:lang(en) .st-toolbar .st-find {
+    width: 40px;
+    padding: 0;
+    justify-content: center;
+  }
+  .studio:lang(en) .st-toolbar .st-find :is(span, kbd) { display: none; }
+}
+@media (max-width: 900px) {
+  html:has(.rv-shell.studio) { scroll-padding-bottom: calc(96px + env(safe-area-inset-bottom)); }
+  .studio .account-save { bottom: calc(94px + env(safe-area-inset-bottom)); }
+  .studio .st-rail .st-item { min-width: 0; }
+}
+@media (min-width: 611px) and (max-width: 770px) {
+  .studio .st-toolbar .st-find :is(span, kbd) { display: block; }
+}
+@media (max-width: 374px) {
+  .studio .st-wordmark .studio-mark { width: 25px; }
+  :lang(en) .studio .st-rail .st-item { font-size: 10px; }
+}
+
+@media (min-width: 901px) {
+  .studio .st-rail[data-dense] { gap: clamp(3px, .6vh, 9px); padding-block: clamp(10px, 1.55vh, 20px); }
+  .studio .st-rail[data-dense] .st-brand { flex: none; margin-bottom: clamp(4px, 1vh, 12px); }
+  .studio .st-rail[data-dense] .st-item { flex: 1 1 0; min-height: 44px; max-height: 69px; gap: 4px; }
+  .studio:lang(en) .st-rail .st-item { width: 78px; }
+  .studio:lang(en) .st-rail [data-page="diag"] { font-size: 11px; }
+}
+@media (min-width: 521px) and (max-width: 900px) {
+  .studio .st-rail[data-dense] { width: min(calc(100% - 24px), 650px); }
+  .studio:lang(en) .st-rail[data-dense] [data-page="diag"] { flex: 1.5; }
+}
+@media (max-width: 520px) {
+  .studio .st-rail[data-dense] {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 3px;
+    padding: 6px;
+  }
+  .studio .st-rail[data-dense] .st-item { width: 100%; height: 47px; border-radius: 14px; gap: 2px; }
+  .studio .st-rail[data-dense] .st-gallery { display: flex; }
+  .studio .st-rail[data-dense] + .st-main .st-mgallery { display: none; }
+  .studio:has(.st-rail[data-dense]) { padding-bottom: calc(144px + env(safe-area-inset-bottom)); }
+  html:has(.st-rail[data-dense]) { scroll-padding-bottom: calc(132px + env(safe-area-inset-bottom)); }
+  .studio .st-rail[data-dense] + .st-main .account-save { bottom: calc(132px + env(safe-area-inset-bottom)); }
+}

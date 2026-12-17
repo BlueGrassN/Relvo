@@ -1,0 +1,44 @@
+{
+  "version": "1.0",
+  "exportedAt": 1700000000000,
+  "tunnels": [{
+    "relayAuthMode": "legacy",
+    "id": 1,
+    "name": "source-entry",
+    "trafficRatio": 1,
+    "type": 1,
+    "protocol": "tls",
+    "flow": 1,
+    "createdTime": 1690000000000,
+    "updatedTime": 1690000000000,
+    "status": 1,
+    "inIp": "entry.example.org",
+    "inx": 1,
+    "chainTunnels": [{
+      "id": 2,
+      "tunnelId": 1,
+      "chainType": "1",
+      "nodeId": 3,
+      "strategy": "round",
+      "inx": 1,
+      "protocol": "tls"
+    }]
+  }],
+  "forwards": [{
+    "id": 4,
+    "userId": 5,
+    "userName": "source-owner",
+    "name": "web",
+    "tunnelId": 1,
+    "remoteAddr": "example.org:443",
+    "strategy": "fifo",
+    "inFlow": 2468,
+    "outFlow": 1234,
+    "createdTime": 1690000000000,
+    "updatedTime": 1690000000000,
+    "status": 1,
+    "inx": 1,
+    "forwardPorts": [{"nodeId": 3, "port": 18080}],
+    "proxyProtocol": 0
+  }]
+}

@@ -1,0 +1,138 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/relvo-control-config",
+    "crates/relvo-control-identity-material",
+    "crates/relvo-control-inner-tls",
+    "crates/relvo-proto",
+    "crates/relvo-public-identity-wire",
+    "crates/relvo-sys-io",
+    "crates/relvo-crypto",
+    "crates/relvo-transport",
+    "crates/relvo-core",
+    "crates/relvo-diag",
+    "crates/relvo-cli",
+    "crates/relvo-agent",
+    "crates/relvo-schema",
+    "crates/relvo-panel-core",
+    "crates/relvo-panel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "AGPL-3.0-only"
+repository = "https://github.com/BlueGrassN/Relvo"
+
+[workspace.dependencies]
+# Internal workspace crates
+relvo-control-config = { path = "crates/relvo-control-config" }
+relvo-control-identity-material = { path = "crates/relvo-control-identity-material" }
+relvo-public-identity-wire = { path = "crates/relvo-public-identity-wire" }
+relvo-proto = { path = "crates/relvo-proto" }
+relvo-sys-io = { path = "crates/relvo-sys-io" }
+relvo-crypto = { path = "crates/relvo-crypto" }
+relvo-transport = { path = "crates/relvo-transport" }
+relvo-core = { path = "crates/relvo-core" }
+relvo-diag = { path = "crates/relvo-diag" }
+relvo-agent = { path = "crates/relvo-agent" }
+relvo-schema = { path = "crates/relvo-schema" }
+relvo-panel-core = { path = "crates/relvo-panel-core" }
+
+# Async & core runtime
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["rt", "io", "codec", "net"] }
+futures-util = "0.3.34"
+async-trait = "0.1.92"
+bytes = "1.12.2"
+
+# System & allocator
+mimalloc = "0.1.52"
+socket2 = { version = "0.6.5", features = ["all"] }
+nix = { version = "0.32.0", default-features = false, features = ["net", "uio"] }
+libc = "0.2.191"
+
+# Protobuf (pure Rust via protox, zero protoc binary required)
+prost = "0.14.6"
+prost-types = "0.14.6"
+prost-build = "0.14.6"
+protox = "0.10.0"
+
+# TLS & cryptography (strictly ring; avoid aws-lc-rs for linux-musl portability)
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "ring"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
+ring = "0.17.14"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8", "pem", "zeroize", "serde"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring", "zeroize"] }
+argon2 = { version = "0.6.0", features = ["password-hash", "getrandom", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["alloc", "getrandom", "zeroize"] }
+zeroize = { version = "1.9.2", features = ["derive"] }
+rand = "0.10.4"
+base64 = "0.23.1"
+sha2 = "0.11.3"
+hmac = "0.13.0"
+hex = "0.4.3"
+blake3 = "1.8.9"
+x509-parser = "0.18.1"
+subtle = "2.6.1"
+
+# Networking, Web, ACME
+url = "2.5.9"
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+tokio-tungstenite = "0.30.0"
+http = "1.6.0"
+axum = { version = "0.8.9", features = ["ws", "macros"] }
+axum-extra = { version = "0.12.6", features = ["cookie", "typed-header"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["trace", "cors", "limit", "timeout", "compression-gzip", "request-id", "set-header", "catch-panic"] }
+rust-embed = { version = "8.14.0", features = ["mime-guess", "compression"] }
+mime_guess = "2.0.5"
+instant-acme = { version = "0.8.6", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "charset", "http2", "json", "socks", "stream", "gzip"] }
+
+# Database & OpenAPI
+sea-orm = { version = "2.0.4", features = ["runtime-tokio-rustls", "sqlx-sqlite", "macros", "with-chrono", "with-uuid", "with-json", "sqlite-use-returning-for-3_35"] }
+sea-orm-migration = { version = "2.0.4", features = ["runtime-tokio-rustls", "sqlx-sqlite", "with-chrono", "with-uuid", "with-json", "sqlite-use-returning-for-3_35"] }
+utoipa = { version = "6.0.0", features = ["axum_extras", "chrono", "uuid"] }
+
+# Serialization & utilities
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml_ng = "0.10.0"
+toml = "1.2.3"
+csv = "1.4.0"
+uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = "0.10.4"
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "json"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+dashmap = "6.2.1"
+ipnet = { version = "2.12.3", features = ["serde"] }
+sysinfo = "0.40.5"
+hickory-resolver = "0.26.4"
+idna = "1.1.0"
+moka = { version = "0.12.16", features = ["future"] }
+arc-swap = "1.9.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3

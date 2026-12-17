@@ -1,0 +1,19 @@
+{
+  "data": {
+    "port": {
+      "id": 5,
+      "serverId": 2,
+      "num": 18080,
+      "externalNum": null,
+      "config": {},
+      "isActive": true,
+      "forwardRule": {
+        "id": 3,
+        "portId": 5,
+        "method": "SOCAT",
+        "isActive": true,
+        "config": {"type": "ALL", "remote_address": "1.1.1.1", "remote_port": 443}
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+[package]
+name = "relvo-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "relvo"
+path = "src/main.rs"
+
+[features]
+default = []
+mimalloc = ["dep:mimalloc"]
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+ipnet = { workspace = true }
+mimalloc = { workspace = true, optional = true }
+relvo-agent = { workspace = true }
+relvo-core = { workspace = true }
+relvo-crypto = { workspace = true }
+relvo-proto = { workspace = true }
+relvo-sys-io = { workspace = true }
+relvo-transport = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true

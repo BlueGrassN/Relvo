@@ -1,0 +1,136 @@
+{
+  "title": "链路诊断",
+  "tcping": {
+    "start": "测试规则连接"
+  },
+  "throughput": {
+    "start": "开始测速",
+    "running": "正在测速…",
+    "available": "仅显示在线、已同步的相邻节点。",
+    "refresh": "刷新",
+    "sender": "选择发送节点",
+    "receiver": "选择接收节点",
+    "path": "测速线路",
+    "selectPath": "选择线路",
+    "seconds": "{{count}} 秒",
+    "loading": "正在核对可用线路…",
+    "loadError": "暂时无法读取节点和转发规则。请刷新重试。",
+    "noPath": "暂无可测速的线路",
+    "prepare": "先创建一条使用 TLS 或 WSS 隧道的转发规则。等待相邻节点上线并同步规则后，再回来测速。",
+    "rules": "查看转发规则",
+    "stale": "线路已变化，请刷新并重新选择节点。",
+    "confirmed": "按接收端确认的有效数据量和实际用时计算。",
+    "busy": "有节点正在测速或处于冷却期。请等当前任务结束，稍后重试。",
+    "upgrade": "请将两端 Agent 升级到支持双端授权测速的版本，然后重新连接。",
+    "incomplete": "没有收到完整的测速回执。请检查两端连接和隧道监听状态后重试。"
+  },
+  "matrix": {
+    "segments": "跳间延迟矩阵"
+  },
+  "reachability": {
+    "check": "测试目标连接"
+  },
+  "tabs": {
+    "segment": "测规则",
+    "throughput": "测速度",
+    "reachability": "测目标"
+  },
+  "fields": {
+    "ruleId": "规则 ID（UUID）",
+    "targetHost": "目标主机",
+    "targetPort": "目标端口",
+    "probeCount": "探测次数（1–8）",
+    "timeoutMs": "超时（毫秒）",
+    "includeHops": "逐段测试隧道节点",
+    "node": "目标节点",
+    "probingNode": "从哪台节点发起",
+    "endpoint": "目标节点隧道地址与端口",
+    "durationSecs": "最长测速时长",
+    "host": "目标主机",
+    "port": "目标端口",
+    "rule": "转发规则",
+    "chooseRule": "选择一条规则",
+    "otherRule": "已指定的规则",
+    "enterId": "手动输入规则 ID",
+    "useTarget": "使用规则目标 {{host}} · {{port}}",
+    "probeOptions": "更多测试选项"
+  },
+  "stage": {
+    "started": "已启动",
+    "running": "运行中",
+    "completed": "已完成",
+    "failed": "失败"
+  },
+  "results": {
+    "handshake": "握手往返耗时 {{ms}} ms",
+    "dns": "DNS 解析耗时 {{ms}} ms",
+    "latencyMs": "延迟（ms）",
+    "lossPct": "丢包率（%）",
+    "reachable": "可达",
+    "unreachable": "不可达",
+    "resolvedIp": "解析 IP",
+    "throughputMbps": "接收确认速率（Mbps）",
+    "hopIndex": "跳",
+    "from": "起点节点",
+    "to": "目标",
+    "hops": "跳表",
+    "error": "错误信息"
+  },
+  "live": {
+    "connected": "实时更新",
+    "connecting": "连接中…",
+    "unavailable": "实时通道不可用，结果将仅在事件到达时显示",
+    "resync": "实时通道已重新连接。如结果缺失，请重新运行测试。",
+    "timeout": "等待结果超时，任务可能仍在服务端运行",
+    "idle": "等待测试",
+    "segmentsUnavailable": "本次测试未返回分段测量数据。",
+    "waiting": "正在等待节点返回测试结果…"
+  },
+  "guard": {
+    "adminOnlyNote": "单流测速，最多 1 MiB。达到流量或时间上限即停止，不占用业务配额。每个节点同时只能运行一项测试。",
+    "reachabilityFromNode": "由所选节点直接探测目标主机和端口。"
+  },
+  "validation": {
+    "ruleIdUuid": "请选择规则，或从规则详情复制完整的规则 ID。",
+    "hostRequired": "主机不能为空",
+    "targetPortRange": "端口须为 1–65535 的整数",
+    "probeCountRange": "探测次数须为 1–8 的整数",
+    "timeoutRange": "超时须为 1–15000 的整数毫秒",
+    "nodeRequired": "请选择目标节点",
+    "durationRange": "测速时长须为 1–15 秒"
+  },
+  "errors": {
+    "unauthorized": "登录状态已失效，请重新登录",
+    "forbidden": "当前账号无权执行此操作",
+    "notFound": "请求的内容不存在",
+    "badRequest": "请求不正确，请稍后重试",
+    "conflict": "数据已变更，请刷新后重试",
+    "rateLimited": "请求过于频繁，请稍后再试",
+    "loopDetected": "检测到循环引用，请检查配置后重试",
+    "quotaExceeded": "额度已用尽",
+    "ssrfBlocked": "地址命中安全黑名单，无法使用",
+    "validation": "提交的内容不符合要求，请检查后重试",
+    "internalError": "服务器内部错误，请稍后重试",
+    "network": "无法连接服务器，请检查网络后重试",
+    "generic": "操作失败，请稍后重试"
+  },
+  "empty": {
+    "noSegments": "暂无分段结果",
+    "noResult": "暂无结果",
+    "noNodes": "请添加节点后再运行诊断。",
+    "noOnline": "本页没有在线节点。"
+  },
+  "network": "基础设施",
+  "subtitle": "从指定节点发起测试，查看连通性与性能结果。",
+  "resultTitle": "测试结果",
+  "settings": "测试参数",
+  "chooseNode": "选择在线节点",
+  "loss": "丢包率 {{rate}}%",
+  "hint": {
+    "segment": "选择节点和规则，测试沿途各段延迟和丢包率。",
+    "throughput": "选择发送和接收节点。系统会自动匹配隧道协议和地址，收到回执后显示实测速率。",
+    "reachability": "从所选节点检查目标地址和端口能否连接。",
+    "ruleUnavailable": "无法加载列表。请从规则详情复制规则 ID。",
+    "noRules": "暂无规则。可以切换到“测目标”检查主机和端口。"
+  }
+}

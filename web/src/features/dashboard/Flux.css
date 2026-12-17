@@ -1,0 +1,52 @@
+@import '../../themes/flux/styles.css';
+.rv-shell.flux { display: block; line-height: 1.45; }
+.flux .fx-brand { flex-shrink: 0; }
+.flux .fx-brand .studio-mark { width: 34px; height: auto; }
+.flux .fx-head nav button { white-space: nowrap; }
+@media (min-width: 921px) {
+  .flux .fx-head nav:lang(en):has(button:nth-child(7)) button { padding-inline: clamp(5px, 5vw - 49px, 21px); }
+}
+@media (min-width: 921px) and (max-width: 1150px) {
+  .flux .fx-head nav:lang(en) { gap: 2px; }
+  .flux .fx-head nav:lang(en) button { font-size: 13px; }
+  .flux .fx-head .fx-frame { gap: 10px; }
+}
+@media (max-width: 920px) {
+  .flux .fx-head nav.shown {
+    width: min(348px, 100%);
+    max-height: calc(100dvh - 72px);
+    overflow-y: auto;
+    padding: 10px;
+  }
+  .flux .fx-head nav button { padding-inline: 5px; font-size: 14px; }
+  .flux .fx-head nav button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+@media (max-width: 370px) {
+  .flux .fx-tools button.fx-avatar { display: flex; }
+}
+.flux .fx-router .studio-mark { width: 67%; height: 70%; }
+.flux .fx-node { max-width: clamp(125px, 13vw, 220px); }
+.flux .fx-node span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.fx-node img { width: 25px; height: 18px; border-radius: 3px; object-fit: cover; flex: none; }
+.fx-empty { display: grid; place-content: center; justify-items: center; gap: 16px; height: clamp(215px,17vw,270px); margin: 26px 0 29px; color: var(--accent); }
+.fx-tr button:disabled { opacity: .55; cursor: default; }
+.fx-title, .fx-data { overflow-wrap: anywhere; }
+.flux .fx-data strong { font-size: clamp(21px,2vw,34px); }
+.flux .fx-bars > div { min-width: 0; }
+@media (max-width: 660px) {
+  .flux .fx-brand .studio-mark { width: 30px; }
+  .flux .fx-node { width: 25vw; }
+  .flux .fx-node > svg { flex: none; width: 14px; }
+  .flux .fx-data strong { font-size: clamp(15px,4.5vw,22px); }
+  .fx-empty { height: 160px; margin-block: 20px; }
+  .flux .fx-list .fx-title { gap: 6px; }
+  .flux .fx-list .fx-switch { margin-left: 0; }
+}
+@media (max-width: 370px) {
+  .flux .fx-node > svg { display: none; }
+  .flux .fx-use .fx-bars { min-width: 0; }
+  .flux .fx-grid .fx-bars > div { padding-inline: 1px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fx-flow { display: none; }
+}

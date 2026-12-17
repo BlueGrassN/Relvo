@@ -1,0 +1,39 @@
+dialog.relvo-skins {
+  --picker-accent: var(--primary, #7956f6);
+  --picker-stroke: var(--border, #dce0ea);
+  margin: auto;
+  padding: 0;
+  width: min(92vw, 800px);
+  max-width: none;
+  max-height: 88dvh;
+  border-radius: var(--radius, 22px);
+  border: 1px solid var(--picker-stroke);
+  background: var(--surface, white);
+  color: var(--foreground, #191c26);
+  box-shadow: 0 24px 90px #08132b38;
+  overscroll-behavior: contain;
+}
+dialog.relvo-skins::backdrop { background: #0a102269; backdrop-filter: blur(7px); }
+body:has(.relvo-skins[open]) { overflow: hidden; }
+.skin-picker { padding: clamp(14px, 3vw, 28px); }
+.skin-picker header, .skin-picker button, .skin-picker span { display: flex; align-items: center; }
+.skin-picker header { justify-content: space-between; margin: 0 0 18px; }
+.skin-picker h2 { font-size: 21px; font-weight: 650; margin: 0; }
+.skin-picker button { display: flex; justify-content: center; padding: 0; color: inherit; cursor: pointer; border: 0; background: none; }
+.skin-picker header button { width: 32px; height: 32px; border-radius: 50%; }
+.skin-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.skin-options button { flex-direction: column; padding: 5px; border: 1px solid var(--picker-stroke); border-radius: 14px; transition: border-color .18s, background-color .18s; }
+.skin-options img { width: 100%; height: auto; display: block; border-radius: 9px; }
+.skin-options span { gap: 7px; width: 100%; padding: 10px 6px 5px; font-size: 14px; font-weight: 580; }
+.skin-options small { font-size: 11px; background: color-mix(in srgb,currentColor 9%,transparent); padding: 1px 6px; border-radius: 6px; }
+.skin-options svg { margin-left: auto; }
+.skin-options [aria-pressed=true], .skin-options button:hover, .skin-picker header button:hover {
+  color: var(--picker-accent);
+  border-color: var(--picker-accent);
+  background: color-mix(in srgb,var(--picker-accent) 8%,transparent);
+}
+.skin-picker button:focus-visible { outline: 2px solid var(--picker-accent); outline-offset: 2px; }
+@media (max-width: 640px) {
+  .skin-options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .skin-options span { gap: 4px; padding: 8px 2px 4px; font-size: 13px; }
+}

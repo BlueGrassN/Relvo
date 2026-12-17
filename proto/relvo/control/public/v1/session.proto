@@ -1,0 +1,34 @@
+syntax = "proto2";
+
+package relvo.control.public.v1;
+
+// Identity-only records. All child fields must be present. The wire codec also
+// enforces canonical field order, minimal encodings, lengths and a single arm.
+message IdentityRecord {
+  oneof record {
+    AgentHello agent_hello = 1;
+    PanelProof panel_proof = 2;
+    NodeProof node_proof = 3;
+    IdentityResult identity_result = 4;
+  }
+}
+
+message AgentHello {
+  required bytes na = 1;
+  required uint64 ta = 2;
+  required bytes node = 3;
+}
+
+message PanelProof {
+  required bytes np = 1;
+  required uint64 tp = 2;
+  required bytes p = 3;
+}
+
+message NodeProof {
+  required bytes a = 1;
+}
+
+message IdentityResult {
+  required bytes r = 1;
+}

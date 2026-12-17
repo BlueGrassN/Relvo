@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Node / frontend artifacts
+/web/node_modules
+/web/*.tsbuildinfo
+/web/dist/*
+!/web/dist/.gitkeep
+
+# Runtime & secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.key
+*.pem
+openapi.json
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp

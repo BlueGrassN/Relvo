@@ -1,0 +1,25 @@
+[package]
+name = "relvo-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+ipnet = { workspace = true }
+relvo-crypto = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

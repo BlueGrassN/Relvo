@@ -1,0 +1,28 @@
+# Mirrors ServiceSpec::agent() and the systemd renderer.
+# Keep the installed executable read-only for the agent. A local administrator
+# runs signed upgrades outside the sandbox (deploy/UPGRADING.md).
+[Unit]
+Description=Relvo agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/relvo-agent --config /etc/relvo/agent.toml
+User=relvo-agent
+Group=relvo-agent
+WorkingDirectory=/var/lib/relvo/relvo-agent
+Restart=on-failure
+RestartSec=2s
+KillMode=control-group
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+LimitNOFILE=1048576
+ReadWritePaths=/var/lib/relvo/relvo-agent
+
+[Install]
+WantedBy=multi-user.target

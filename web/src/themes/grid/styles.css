@@ -1,0 +1,1021 @@
+@font-face {
+  font-family: 'Grid Grotesk';
+  src: url('./space-grotesk-latin-wght-normal.woff2') format('woff2');
+  font-weight: 300 700;
+  font-display: swap;
+}
+
+.gridapp {
+  --accent: #fa4b11;
+  --surface: #f8f8f4;
+  --ink: #1b1c1b;
+  --muted: #6a6b68;
+  --line: #d2d3cc;
+  --radius: 4px;
+  --soft: #ecece6;
+  --onaccent: #fff;
+  --rg-inkline: #9d9e97;
+  --rg-grid: #deded7;
+  --rg-sans: 'Grid Grotesk', Inter, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif;
+  --rg-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+  --rg-pad: clamp(22px, 2.3vw, 40px);
+  min-height: 100dvh;
+  background: var(--surface);
+  color: var(--ink);
+  transition:
+    background 0.22s,
+    color 0.22s;
+  font-family: var(--rg-sans);
+  font-variant-numeric: tabular-nums;
+}
+.gridapp[data-dark='true'] {
+  color-scheme: dark;
+  --accent: #ff652a;
+  --surface: #191a19;
+  --ink: #f8f8f2;
+  --muted: #aeafa9;
+  --line: #40413f;
+  --soft: #272826;
+  --onaccent: #191a19;
+  --rg-inkline: #62635e;
+  --rg-grid: #383938;
+}
+.gridapp .rg-wrap {
+  max-width: 1540px;
+  padding-inline: clamp(24px, 5vw, 88px);
+  margin: auto;
+}
+.gridapp :is(.rg-header, .rg-dashboard) button {
+  border: 0;
+  background: none;
+  padding: 0;
+  display: inline-flex;
+  color: inherit;
+  align-items: center;
+  justify-content: center;
+  transition:
+    color 0.18s,
+    background-color 0.18s,
+    transform 0.18s;
+}
+.gridapp :is(.rg-header, .rg-dashboard) button:active {
+  transform: translateY(1px);
+}
+.gridapp :is(.rg-header, .rg-dashboard) button:focus-visible,
+.gridapp .rg-plot:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.gridapp .rg-header {
+  border-bottom: 1px solid var(--line);
+}
+.gridapp .rg-menu {
+  height: 76px;
+  display: flex;
+  align-items: center;
+}
+.gridapp .rg-brand {
+  gap: 9px;
+  font-size: 32px;
+  font-weight: 700;
+  letter-spacing: -0.075em;
+  line-height: 1;
+}
+.gridapp .rg-nav {
+  display: flex;
+  gap: clamp(22px, 2.9vw, 52px);
+  height: 100%;
+  margin-left: clamp(46px, 6vw, 100px);
+}
+.gridapp .rg-nav button {
+  font-size: 14px;
+  font-weight: 550;
+  letter-spacing: 0.025em;
+  position: relative;
+  color: var(--muted);
+}
+.gridapp .rg-nav button[aria-current],
+.gridapp .rg-nav button:hover {
+  color: var(--ink);
+}
+.gridapp .rg-nav button[aria-current] {
+  font-weight: 700;
+}
+.gridapp .rg-nav button::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  background: var(--accent);
+  height: 3px;
+  width: 100%;
+  transform: scaleX(0);
+  transform-origin: left;
+  transition: transform 0.22s;
+}
+.gridapp .rg-nav button[aria-current]::after,
+.gridapp .rg-nav button:hover::after {
+  transform: scaleX(1);
+}
+.gridapp .rg-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+}
+.gridapp .rg-actions button {
+  height: 36px;
+  min-width: 36px;
+  border-radius: 4px;
+}
+.gridapp .rg-actions button:first-child {
+  gap: 6px;
+  margin-right: 10px;
+  font-size: 13px;
+  padding: 0 9px;
+}
+.gridapp .rg-actions button:hover,
+.gridapp .rg-actions button[aria-current] {
+  background: var(--soft);
+  color: var(--ink);
+}
+.gridapp .rg-actions button.rg-avatar {
+  background: var(--ink);
+  color: var(--surface);
+  margin-left: 6px;
+  font-size: 17px;
+  font-weight: 700;
+  border-radius: 50%;
+}
+.gridapp .rg-actions button.rg-avatar:hover {
+  background: var(--accent);
+  color: var(--onaccent);
+}
+
+.gridapp .rg-dashboard {
+  padding-bottom: 60px;
+  animation: rg-rise 0.36s ease-out;
+}
+.gridapp .rg-heading,
+.gridapp .rg-sect-title {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.gridapp .rg-heading {
+  padding: 35px 0 28px;
+}
+.gridapp .rg-dashboard :is(h1, h2) {
+  margin: 0;
+  font-weight: 700;
+}
+.gridapp .rg-heading h1 {
+  font-size: clamp(32px, 2.65vw, 44px);
+  letter-spacing: -0.035em;
+}
+.gridapp .rg-heading .rg-state {
+  font-size: 13px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: 4px;
+}
+.gridapp .rg-state i,
+.gridapp .rg-row i.rg-up,
+.gridapp .rg-row span:nth-child(3) i {
+  display: inline-block;
+  height: 7px;
+  width: 7px;
+  border-radius: 50%;
+  background: #22a673;
+}
+.gridapp .rg-state i {
+  animation: rg-blink 3s infinite;
+}
+.gridapp .rg-clock {
+  color: var(--muted);
+  font: 12px var(--rg-mono);
+  border-left: 1px solid var(--line);
+  padding-left: 16px;
+}
+.gridapp .rg-heading button {
+  margin-left: auto;
+  background: var(--ink);
+  color: var(--surface);
+  border-radius: var(--radius);
+  gap: 8px;
+  height: 42px;
+  padding: 0 18px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.gridapp .rg-heading button:hover {
+  background: var(--accent);
+  color: var(--onaccent);
+}
+
+.gridapp .rg-band {
+  display: grid;
+  grid-template-columns: 26% minmax(0, 1fr);
+  border-block: 1.5px solid var(--ink);
+  padding: 30px 0;
+}
+.gridapp .rg-read {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding-right: clamp(26px, 4vw, 70px);
+}
+.gridapp .rg-read h2 {
+  font-size: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.gridapp .rg-signal {
+  transform: skewX(-20deg);
+  width: 17px;
+  height: 16px;
+  background: repeating-linear-gradient(90deg, var(--accent) 0 4px, transparent 4px 6px);
+  margin-left: 3px;
+}
+.gridapp .rg-rate {
+  font-size: clamp(66px, 6vw, 104px);
+  font-weight: 600;
+  letter-spacing: -0.066em;
+  display: flex;
+  align-items: baseline;
+  line-height: 1.15;
+  margin-left: -0.045em;
+  padding-block: 10px 34px;
+}
+.gridapp .rg-rate small {
+  font-size: clamp(16px, 1.35vw, 23px);
+  letter-spacing: -0.03em;
+  margin-left: 0.72em;
+  font-weight: 500;
+}
+.gridapp .rg-subtotals {
+  display: grid;
+  gap: 15px;
+}
+.gridapp .rg-subtotals > div {
+  display: flex;
+  align-items: center;
+  font-size: 14px;
+  gap: 7px;
+}
+.gridapp .rg-subtotals > div:first-child svg {
+  color: var(--accent);
+}
+.gridapp .rg-subtotals strong {
+  margin-inline-start: auto;
+  font-size: 20px;
+  letter-spacing: -0.045em;
+  line-height: 1;
+  font-weight: 600;
+}
+.gridapp .rg-subtotals span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.gridapp .rg-chart {
+  border-left: 1px solid var(--line);
+  padding-left: var(--rg-pad);
+}
+.gridapp .rg-controls {
+  display: flex;
+  align-items: center;
+  margin: -2px 0 29px;
+}
+.gridapp .rg-legend {
+  font: 12px var(--rg-mono);
+  color: var(--muted);
+  letter-spacing: 0.035em;
+}
+.gridapp .rg-legend span {
+  margin: 0 0.3em;
+}
+.gridapp .rg-ranges {
+  display: flex;
+  gap: 3px;
+  margin-left: auto;
+}
+.gridapp .rg-ranges button,
+.gridapp button.rg-type {
+  color: var(--muted);
+  height: 30px;
+  min-width: 40px;
+  font: 12px var(--rg-mono);
+  border-radius: 3px;
+}
+.gridapp .rg-ranges button:hover,
+.gridapp button.rg-type:hover {
+  background: var(--soft);
+}
+.gridapp .rg-ranges button[aria-pressed='true'] {
+  background: var(--ink);
+  color: var(--surface);
+}
+.gridapp button.rg-type {
+  border: 1px solid var(--line);
+  min-width: 30px;
+  margin-left: 12px;
+  color: var(--ink);
+}
+.gridapp .rg-plot-area {
+  display: flex;
+  margin-bottom: 30px;
+  height: clamp(174px, 15vw, 240px);
+  font: 11px/1 var(--rg-mono);
+  color: var(--muted);
+}
+.gridapp .rg-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: end;
+  margin-block: -0.5em;
+  margin-right: 15px;
+}
+.gridapp .rg-plot {
+  flex: 1;
+  position: relative;
+  min-width: 0;
+  cursor: crosshair;
+  touch-action: pan-y;
+  user-select: none;
+}
+.gridapp .rg-plot svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--accent);
+  transform-origin: bottom;
+  animation: rg-draw 0.76s cubic-bezier(0.26, 0.84, 0.31, 1);
+}
+.gridapp .rg-grid-y {
+  position: absolute;
+  width: 100%;
+  border-top: 1px dashed var(--rg-grid);
+}
+.gridapp .rg-grid-y:nth-child(5) {
+  border-top: 1px solid var(--rg-inkline);
+}
+.gridapp .rg-grid-x {
+  position: absolute;
+  height: 100%;
+  border-left: 1px solid var(--rg-grid);
+}
+.gridapp .rg-time {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 16px);
+}
+.gridapp .rg-time span {
+  position: absolute;
+  white-space: nowrap;
+}
+.gridapp .rg-time span:not(:first-child, :last-child) {
+  transform: translateX(-50%);
+}
+.gridapp .rg-time span:last-child {
+  color: var(--ink);
+  transform: translateX(-100%);
+}
+.gridapp .rg-pointer {
+  position: absolute;
+  bottom: 0;
+  border-left: 1px dashed var(--ink);
+  pointer-events: none;
+}
+.gridapp .rg-pointer::before {
+  content: '';
+  display: block;
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 100%;
+  left: -5px;
+  top: -4px;
+  background: var(--ink);
+  outline: 2px solid var(--surface);
+}
+.gridapp .rg-value {
+  position: absolute;
+  top: 0;
+  left: 12px;
+  transform: translateY(-50%);
+  display: block;
+  white-space: pre;
+  color: var(--surface);
+  background: var(--ink);
+  padding: 7px 9px;
+  border-radius: 3px;
+}
+.gridapp .rg-shift {
+  left: auto;
+  right: 13px;
+}
+.gridapp .rg-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-bottom: 1px solid var(--rg-inkline);
+  padding-block: 26px;
+}
+.gridapp button.rg-stat {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding-inline: var(--rg-pad);
+  border-left: 1px solid var(--line);
+}
+.gridapp button.rg-stat:first-child {
+  padding-left: 0;
+  border-left: 0;
+}
+.gridapp .rg-stat span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.gridapp .rg-stat span svg {
+  transition: transform 0.25s;
+}
+.gridapp .rg-stat strong {
+  font-size: clamp(32px, 3vw, 47px);
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: -0.06em;
+}
+.gridapp .rg-stat small {
+  color: var(--muted);
+  font-size: 0.47em;
+  font-weight: 450;
+  letter-spacing: -0.035em;
+}
+.gridapp .rg-glyph {
+  position: absolute;
+  width: clamp(44px, 4.25vw, 72px);
+  right: var(--rg-pad);
+  top: 50%;
+  transform: translateY(-50%);
+  transition: transform 0.42s cubic-bezier(0.33, 0.2, 0.28, 1.45);
+}
+.gridapp .rg-stat:last-child .rg-glyph {
+  right: 0;
+}
+.gridapp .rg-stat:hover span,
+.gridapp .rg-sect-title button:hover {
+  color: var(--accent);
+}
+.gridapp .rg-stat:hover span svg {
+  transform: translate(2px, -2px);
+}
+.gridapp .rg-stat[aria-expanded='true'] span svg {
+  transform: rotate(180deg);
+}
+.gridapp .rg-stat:hover .rg-glyph {
+  transform: translateY(-50%) scale(1.1) rotate(8deg);
+}
+.gridapp .rg-sessions {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  border-bottom: 1px solid var(--rg-inkline);
+  padding-block: 20px;
+  animation: rg-rise 0.3s ease-out;
+  font-size: 14px;
+}
+.gridapp .rg-sessions strong {
+  width: 23%;
+}
+.gridapp .rg-sessions i {
+  flex: 1;
+  height: 13px;
+  background: linear-gradient(to right, var(--ink) 83.35%, var(--accent) 83.35%);
+  mask: repeating-linear-gradient(90deg, black 0 4px, transparent 4px 6px);
+}
+.gridapp .rg-nodes {
+  margin-top: 40px;
+}
+.gridapp .rg-sect-title {
+  gap: 13px;
+  margin-bottom: 14px;
+}
+.gridapp .rg-sect-title h2 {
+  font-size: 22px;
+  letter-spacing: -0.02em;
+}
+.gridapp .rg-sect-title > span {
+  font: 11px var(--rg-mono);
+  color: var(--muted);
+  letter-spacing: 0.05em;
+}
+.gridapp .rg-sect-title button {
+  gap: 8px;
+  margin-left: auto;
+  font-size: 13px;
+  height: 34px;
+}
+.gridapp div.rg-row,
+.gridapp button.rg-row {
+  width: 100%;
+  display: grid;
+  text-align: left;
+  align-items: center;
+  justify-content: stretch;
+  grid-template-columns: 23% 14% 14% 14% auto 13% 24px;
+  padding: 0 14px;
+  height: 55px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14px;
+}
+.gridapp div.rg-head {
+  background: var(--soft);
+  height: 38px;
+  font-size: 12px;
+  color: var(--muted);
+  border: none;
+}
+.gridapp .rg-row span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.gridapp .rg-row span:nth-child(2) {
+  display: block;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  padding-right: 6px;
+}
+.gridapp .rg-row span:nth-child(3) i:not(.rg-up) {
+  background: var(--muted);
+}
+.gridapp .rg-row small {
+  font: 11px var(--rg-mono);
+  color: var(--muted);
+  margin-right: 12px;
+}
+.gridapp .rg-row b {
+  font-size: 15px;
+  font-weight: 600;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.gridapp .rg-row:hover:not(.rg-head) {
+  background: var(--soft);
+}
+.gridapp .rg-row:hover svg {
+  color: var(--accent);
+}
+.gridapp .rg-gauge {
+  width: min(6.2vw, 92px);
+  height: 10px;
+  background: var(--line);
+  mask: repeating-linear-gradient(90deg, black 0 3px, transparent 3px 5px);
+}
+.gridapp .rg-gauge i {
+  background: var(--ink);
+  height: 100%;
+  display: block;
+}
+
+@keyframes rg-rise {
+  from {
+    transform: translateY(6px);
+    opacity: 0;
+  }
+}
+@keyframes rg-draw {
+  from {
+    transform: scaleY(0.24);
+    opacity: 0.2;
+  }
+}
+@keyframes rg-blink {
+  0%,
+  14% {
+    box-shadow: 0 0 0 0 #22a67352;
+  }
+  60%,
+  100% {
+    box-shadow: 0 0 0 7px #22a67300;
+  }
+}
+
+@media (max-width: 950px) {
+  .gridapp {
+    --rg-pad: 18px;
+  }
+  .gridapp .rg-wrap {
+    padding-inline: 4vw;
+  }
+  .gridapp .rg-menu {
+    height: 68px;
+  }
+  .gridapp .rg-brand {
+    font-size: 28px;
+    gap: 7px;
+  }
+  .gridapp .rg-brand .studio-mark {
+    width: 31px;
+  }
+  .gridapp .rg-nav {
+    margin-left: 4.2vw;
+    gap: 2.55vw;
+  }
+  .gridapp .rg-actions {
+    gap: 2px;
+  }
+  .gridapp .rg-actions button:first-child {
+    padding: 0;
+    margin: 0;
+  }
+  .gridapp .rg-actions button:first-child span {
+    display: none;
+  }
+  .gridapp .rg-heading {
+    padding: 28px 0 22px;
+  }
+  .gridapp .rg-rate {
+    font-size: 6.6vw;
+  }
+  .gridapp .rg-rate small {
+    font-size: 15px;
+  }
+  .gridapp .rg-read {
+    padding-right: 22px;
+  }
+  .gridapp .rg-subtotals > div {
+    gap: 4px;
+  }
+  .gridapp .rg-subtotals strong {
+    font-size: 18px;
+  }
+  .gridapp .rg-stats {
+    padding-block: 22px;
+  }
+  .gridapp .rg-stat strong {
+    font-size: 3.3vw;
+  }
+  .gridapp .rg-glyph {
+    width: 4.8vw;
+  }
+  .gridapp .rg-axis {
+    margin-right: 8px;
+  }
+  .gridapp .rg-nodes {
+    margin-top: 26px;
+  }
+  .gridapp .rg-row small {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .gridapp .rg-menu {
+    height: auto;
+    flex-wrap: wrap;
+    padding-top: 13px;
+  }
+  .gridapp .rg-actions {
+    margin-left: auto;
+  }
+  .gridapp .rg-nav {
+    order: 2;
+    width: 100%;
+    height: 50px;
+    margin: 0;
+    justify-content: space-between;
+  }
+  .gridapp .rg-nav button {
+    font-size: 13px;
+  }
+  .gridapp .rg-heading h1 {
+    font-size: 27px;
+  }
+  .gridapp .rg-heading {
+    padding: 22px 0 18px;
+    gap: 10px;
+  }
+  .gridapp .rg-heading button {
+    height: 36px;
+    padding-inline: 13px;
+    font-size: 13px;
+    gap: 5px;
+  }
+  .gridapp .rg-heading .rg-state {
+    font-size: 12px;
+    gap: 6px;
+  }
+  .gridapp .rg-clock {
+    padding-left: 10px;
+  }
+  .gridapp .rg-band {
+    grid-template-columns: 1fr;
+    padding-block: 22px;
+  }
+  .gridapp .rg-read {
+    display: grid;
+    grid-template-columns: auto auto;
+    gap: 5px 0;
+    padding: 0;
+  }
+  .gridapp .rg-rate {
+    padding-block: 0;
+    font-size: 64px;
+  }
+  .gridapp .rg-subtotals {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+    align-self: center;
+    border-left: 1px solid var(--line);
+    padding-left: 10%;
+  }
+  .gridapp .rg-subtotals > div {
+    gap: 6px;
+  }
+  .gridapp .rg-subtotals strong {
+    font-size: 20px;
+  }
+  .gridapp .rg-chart {
+    border: none;
+    padding: 22px 0 0;
+  }
+  .gridapp .rg-controls {
+    margin: 0 0 22px;
+  }
+  .gridapp .rg-legend {
+    font-size: 11px;
+    letter-spacing: 0;
+  }
+  .gridapp .rg-ranges {
+    gap: 0;
+  }
+  .gridapp button.rg-type {
+    margin-left: 6px;
+  }
+  .gridapp .rg-ranges button {
+    min-width: 35px;
+  }
+  .gridapp .rg-plot-area {
+    margin-bottom: 26px;
+  }
+  .gridapp .rg-time {
+    top: calc(100% + 12px);
+  }
+  .gridapp .rg-stats {
+    grid-template-columns: 1fr 1fr;
+    padding-block: 0;
+  }
+  .gridapp button.rg-stat {
+    margin-block: 16px;
+    padding-inline: 0;
+    gap: 7px;
+  }
+  .gridapp button.rg-stat:nth-child(odd) {
+    border: none;
+  }
+  .gridapp button.rg-stat:nth-child(even) {
+    padding-left: var(--rg-pad);
+  }
+  .gridapp .rg-stat strong {
+    font-size: 31px;
+  }
+  .gridapp .rg-stat span {
+    font-size: 13px;
+    gap: 4px;
+  }
+  .gridapp .rg-glyph {
+    width: 46px;
+  }
+  .gridapp .rg-stat:nth-child(even) .rg-glyph {
+    right: 0;
+  }
+  .gridapp .rg-sessions {
+    gap: 10px;
+    font-size: 13px;
+  }
+  .gridapp .rg-sessions strong {
+    display: none;
+  }
+  .gridapp .rg-sect-title {
+    margin-bottom: 10px;
+  }
+  .gridapp .rg-sect-title h2 {
+    font-size: 19px;
+  }
+  .gridapp .rg-sect-title > span {
+    font-size: 10px;
+  }
+  .gridapp div.rg-row,
+  .gridapp button.rg-row {
+    grid-template-columns: 30% 18% 18% 16% auto;
+    padding-inline: 7px;
+    font-size: 13px;
+  }
+  .gridapp div.rg-head {
+    font-size: 12px;
+  }
+  .gridapp .rg-row span:nth-child(5),
+  .gridapp .rg-row > svg {
+    display: none;
+  }
+  .gridapp .rg-row b {
+    font-size: 13px;
+  }
+  .gridapp .rg-row span:nth-child(6) {
+    justify-content: flex-end;
+  }
+}
+
+@media (max-width: 500px) {
+  .gridapp .rg-brand {
+    font-size: 24px;
+    gap: 6px;
+  }
+  .gridapp .rg-brand .studio-mark {
+    width: 27px;
+  }
+  .gridapp .rg-actions {
+    gap: 0;
+  }
+  .gridapp .rg-actions button {
+    min-width: 34px;
+  }
+  .gridapp .rg-actions button.rg-avatar {
+    width: 30px;
+    min-width: 30px;
+    height: 30px;
+    margin-top: 3px;
+  }
+  .gridapp .rg-clock {
+    display: none;
+  }
+  .gridapp .rg-read {
+    grid-template-columns: 51% 49%;
+  }
+  .gridapp .rg-read h2 {
+    font-size: 14px;
+  }
+  .gridapp .rg-rate {
+    font-size: min(13.8vw, 60px);
+  }
+  .gridapp .rg-rate small {
+    font-size: 14px;
+    margin-left: 0.48em;
+  }
+  .gridapp .rg-subtotals {
+    padding-left: 8%;
+  }
+  .gridapp .rg-subtotals strong {
+    font-size: 18px;
+  }
+  .gridapp .rg-subtotals span {
+    font-size: 12px;
+  }
+  .gridapp .rg-subtotals svg {
+    width: 16px;
+  }
+  .gridapp .rg-subtotals > div {
+    gap: 4px;
+    font-size: 13px;
+  }
+  .gridapp .rg-plot-area {
+    font-size: 10px;
+    height: 164px;
+  }
+  .gridapp .rg-time span:nth-child(even):not(:last-child),
+  .gridapp .rg-time span:nth-child(7):not(:last-child) {
+    display: none;
+  }
+  .gridapp .rg-glyph {
+    width: 39px;
+  }
+  .gridapp .rg-row span {
+    gap: 5px;
+  }
+  .gridapp div.rg-row,
+  .gridapp button.rg-row {
+    grid-template-columns: 37% 20% 20% auto;
+  }
+  .gridapp .rg-row span:nth-child(4) {
+    display: none;
+  }
+  .gridapp .rg-value {
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 370px) {
+  .gridapp {
+    --rg-pad: 12px;
+  }
+  .gridapp .rg-actions button {
+    min-width: 31px;
+  }
+  .gridapp .rg-brand {
+    font-size: 21px;
+  }
+  .gridapp .rg-heading h1 {
+    font-size: 24px;
+  }
+  .gridapp .rg-legend {
+    font-size: 10px;
+  }
+  .gridapp .rg-legend span {
+    margin: 0;
+  }
+  .gridapp .rg-subtotals {
+    padding-left: 6%;
+  }
+  .gridapp .rg-subtotals > div {
+    gap: 2px;
+  }
+  .gridapp .rg-ranges button {
+    min-width: 32px;
+  }
+  .gridapp .rg-glyph {
+    width: 29px;
+  }
+  .gridapp .rg-stat strong {
+    font-size: 27px;
+  }
+  .gridapp .rg-stat span {
+    font-size: 12px;
+  }
+  .gridapp .rg-row b {
+    font-size: 12px;
+  }
+  .gridapp .rg-row span {
+    gap: 4px;
+  }
+}
+
+.gridapp .rv {
+  padding-block: 35px 60px;
+  animation: rg-rise 0.36s ease-out;
+}
+.gridapp .rv-head {
+  margin-bottom: 24px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--ink);
+}
+.gridapp .rv-head h2 {
+  font-size: clamp(32px, 2.65vw, 44px);
+  font-weight: 700;
+}
+.gridapp .rv-head .rv-primary {
+  background: var(--ink);
+  color: var(--surface);
+}
+.gridapp .rv-head .rv-primary:hover {
+  background: var(--accent);
+  color: var(--onaccent);
+}
+.gridapp .rv .rv-box {
+  border-radius: 1px;
+}
+.gridapp .rv .rv-row strong {
+  letter-spacing: -0.01em;
+}
+.gridapp .rv .rv-meter {
+  height: 9px;
+  border-radius: 0;
+  background: var(--line);
+  mask: repeating-linear-gradient(90deg, black 0 4px, transparent 4px 6px);
+}
+.gridapp .rv .rv-meter i {
+  border-radius: 0;
+}
+.gridapp .rv .rv-line strong {
+  font-size: 15px;
+}
+.gridapp .rv .rv-toggle,
+.gridapp .rv .rv-toggle::after {
+  border-radius: 3px;
+}
+@media (max-width: 760px) {
+  .gridapp .rv {
+    padding-block: 22px 40px;
+  }
+  .gridapp .rv-head {
+    padding-bottom: 18px;
+  }
+  .gridapp .rv-head h2 {
+    font-size: 27px;
+  }
+  .gridapp .rv-head .rv-primary {
+    font-size: 13px;
+    padding: 9px 13px;
+  }
+}

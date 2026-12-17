@@ -1,0 +1,172 @@
+syntax = "proto3";
+
+package relvo.v1;
+
+import "relvo/v1/common.proto";
+import "relvo/v1/rule.proto";
+import "relvo/v1/telemetry.proto";
+import "relvo/v1/diag.proto";
+import "relvo/v1/upgrade.proto";
+
+message Challenge {
+  bytes nonce = 1;
+  int64 server_unix = 2;
+  string cluster_epoch = 3;
+}
+
+message AuthResponse {
+  string node_id = 1;
+  bytes nonce = 2;
+  int64 client_unix = 3;
+  bytes signature = 4;
+  string agent_version = 5;
+  // Epoch echoed from Challenge; the signature must bind this epoch so a
+  // response cannot be replayed across epochs. Empty epochs are invalid.
+  string cluster_epoch = 6;
+  reserved 100 to 199;
+}
+
+message AuthResult {
+  bool accepted = 1;
+  string reason = 2;
+  string panel_public_key_hex = 3;
+  string cluster_epoch = 4;
+}
+
+message ResumeCheck {
+  string cluster_epoch = 1;
+  uint64 config_version = 2;
+  bytes snapshot_hash = 3;
+  uint64 crl_version = 4;
+  reserved 5;
+  reserved "supports_signed_tunnel_roles";
+  // Required after authentication. A different revision ends the session.
+  uint32 protocol_revision = 6;
+}
+
+message UpToDate {
+  uint64 config_version = 1;
+  uint64 crl_version = 2;
+}
+
+message SignedDeltaBatch {
+  string cluster_epoch = 1;
+  uint64 base_version = 2;
+  uint64 target_version = 3;
+  repeated RuleDeltaOp ops = 4;
+  bytes snapshot_hash = 5;
+  bytes panel_signature = 6;
+  int64 issued_at_unix = 7;
+  // pro_extensions keys (in nested RuleSpec/HopSpec/guard messages) the
+  // receiver MUST understand; also carries standard critical capability
+  // relvo.tunnel-role.v1 for RuleSpec #23. Unknown key => reject the whole
+  // batch fail-closed; unknown optional keys are ignored. Empty means no required extensions.
+  repeated string required_extensions = 8;
+  reserved 100 to 199;
+}
+
+message FullSnapshot {
+  string cluster_epoch = 1;
+  uint64 config_version = 2;
+  repeated RuleSpec rules = 3;
+  repeated EgressRulePolicy egress_policies = 4;
+  bytes snapshot_hash = 5;
+  bytes panel_signature = 6;
+  int64 issued_at_unix = 7;
+  // See SignedDeltaBatch.required_extensions.
+  repeated string required_extensions = 8;
+  reserved 100 to 199;
+}
+
+message CrlUpdate {
+  uint64 crl_version = 1;
+  repeated string revoked_serial_hex = 2;
+  bytes panel_signature = 3;
+  int64 issued_at_unix = 4;
+  // Epoch the CRL belongs to; panel_signature binds epoch+version+serials.
+  // An empty epoch is invalid.
+  string cluster_epoch = 5;
+  reserved 100 to 199;
+}
+
+message EndpointsUpdate {
+  repeated string agent_endpoints = 1;
+  repeated string panel_spki_pins = 2;
+  // Persisted monotonic sequence for endpoint updates within this cluster.
+  // cluster_epoch below is authoritative; receivers must not trust an
+  // EndpointsUpdate whose panel_signature/cluster_epoch are absent.
+  uint64 epoch = 3;
+  string cluster_epoch = 4;
+  // Ed25519 signature over the canonical byte layout in docs/protocol.md
+  // §4.1.8; agent_endpoints/panel_spki_pins rotate trust anchors, hence signed.
+  bytes panel_signature = 5;
+  int64 issued_at_unix = 6;
+  reserved 100 to 199;
+}
+
+message QuotaBudgetHint {
+  string user_id = 1;
+  uint64 remaining_bytes = 2;
+  reserved 3, 4;
+  reserved "soft_warning", "hard_fuse";
+  CutoffMode cutoff_mode = 5;
+  QuotaBudgetState budget_state = 6;
+  // Monotonic per-user hint version (timestamp = issued_at_unix below).
+  uint64 version = 7;
+  int64 issued_at_unix = 8;
+  reserved 100 to 199;
+}
+
+message Heartbeat {
+  int64 unix_ts = 1;
+  uint64 config_version = 2;
+  uint64 crl_version = 3;
+}
+
+message ControlEnvelope {
+  string msg_id = 1;
+  int64 sent_at_unix = 2;
+  // Correlation for request/response pairing over the control stream.
+  // Empty for unsolicited messages.
+  string correlation_id = 3;
+  // msg_id of the request this envelope replies to; empty = not a reply.
+  string reply_to = 4;
+
+  oneof payload {
+    Challenge challenge = 10;
+    AuthResponse auth_response = 11;
+    AuthResult auth_result = 12;
+    ResumeCheck resume_check = 13;
+    UpToDate up_to_date = 14;
+    SignedDeltaBatch signed_delta_batch = 15;
+    FullSnapshot full_snapshot = 16;
+    CrlUpdate crl_update = 17;
+    EndpointsUpdate endpoints_update = 18;
+    QuotaBudgetHint quota_budget_hint = 19;
+    Heartbeat heartbeat = 20;
+    RouteNodeStatusReport route_status_report = 21;
+    TrafficBatchReport traffic_batch_report = 22;
+    TrafficBatchAck traffic_batch_ack = 23;
+    NodeMetrics node_metrics = 24;
+    DiagTaskRequest diag_task_request = 25;
+    DiagProgressEvent diag_progress_event = 27;
+    ReachabilityProbeRequest reachability_probe_request = 28;
+    ReachabilityProbeResult reachability_probe_result = 29;
+    RingLogSnapshot ring_log_snapshot = 30;
+    UpgradeTask upgrade_task = 31;
+    UpgradeStatusReport upgrade_status_report = 32;
+    CertRenewRequest cert_renew_request = 33;
+    CertRenewResponse cert_renew_response = 34;
+    ErrorDetail error_detail = 35;
+    RingLogRequest ring_log_request = 36;
+    DiagThroughputCommand diag_throughput_command = 37;
+    DiagThroughputReady diag_throughput_ready = 38;
+  }
+
+  // 5..=9 reserved (envelope header extension only via contract change);
+  // 39..=199 reserved payload numbers; 200 = pro_extensions partition.
+  reserved 5 to 9, 26;
+  reserved "diag_throughput_request";
+  reserved 39 to 199;
+  map<string, bytes> pro_extensions = 200;
+}

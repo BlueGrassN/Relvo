@@ -1,0 +1,61 @@
+.net-diag {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 1.25rem;
+  overflow-wrap: anywhere;
+}
+.net-diag .rv-card-head { min-height: 4.75rem; }
+.net-diag .net-switch { width: 100%; }
+.net-diag .net-switch button { flex: 1 1 auto; padding-inline: .625rem; }
+.net-diag .rv-field { max-width: 100%; min-width: 0; text-overflow: ellipsis; }
+.net-matrix summary { cursor: pointer; font-size: .875rem; color: var(--primary); margin-bottom: .5rem; }
+.net-diag h2 svg { color: var(--primary); }
+.net-params { container-type: inline-size; padding: clamp(1rem, 1.6vw, 1.5rem); }
+.net-diag-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.net-diag-form > :is(button, label), .net-diag-form > .net-test-wide { grid-column: 1 / -1; }
+.net-diag-form > div { display: flex; flex-direction: column; }
+.net-diag-form > div label { flex: 1; }
+.net-diag-form > div:has([role=alert], #diag-segment-node) label { flex: initial; }
+.net-diag-form > button { margin-top: .25rem; }
+.net-wait {
+  min-height: 17rem;
+}
+.net-wait p { max-width: 32ch; }
+@container (max-width: 24rem) {
+  .net-diag-form { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 1080px) {
+  .net-diag { grid-template-columns: minmax(0, 1fr); }
+  .net-wait { min-height: 12rem; }
+}
+.net-diag-form > .net-section { grid-column: 1 / -1; padding-top: 0; border: none; }
+.net-diag-form > .net-section summary { color: var(--muted); }
+.net-test { display: grid; gap: 1rem; min-width: 0; }
+.net-test-intro, .net-test-result, .net-diag-form > .net-test-edge {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: .65rem;
+  line-height: 1.55;
+  font-size: .875rem;
+}
+.net-test-intro { justify-content: space-between; color: var(--muted-foreground); }
+.net-test-intro button { flex-shrink: 0; padding: .5rem .65rem; font-size: .8125rem; }
+.net-test-result { justify-content: center; flex-wrap: wrap; font-weight: 550; }
+.net-diag-form > .net-test-edge {
+  background: color-mix(in srgb, var(--primary) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--primary) 18%, transparent);
+  border-radius: .875rem;
+  padding: .75rem;
+  font-size: .8125rem;
+}
+.net-test-edge output { min-width: 0; overflow-wrap: anywhere; }
+.net-test-edge .rv-badge { flex-shrink: 0; color: var(--primary); }
+.net-test aside { display: flex; align-items: start; gap: .625rem; }
+.net-test aside svg { margin-top: .15rem; flex-shrink: 0; }
+.net-test-empty { display: grid; justify-items: center; gap: .625rem; padding: 1.5rem .5rem; text-align: center; }
+.net-test-empty > svg { color: var(--primary); }
+.net-test-empty p { color: var(--muted-foreground); font-size: .875rem; max-width: 38ch; line-height: 1.65; }
+.net-test-empty a { margin-top: .5rem; }
+.net-test .rv-field { width: 100%; max-width: 100%; min-width: 0; text-overflow: ellipsis; }

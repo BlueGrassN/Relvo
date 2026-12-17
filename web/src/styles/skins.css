@@ -1,0 +1,333 @@
+/* Each skin uses the same semantic tokens in the console, public pages and Pro. */
+:root[data-relvo-skin="studio"] {
+  --background: #f6f7fc;
+  --surface: #fff;
+  --surface-elevated: #f5f4fc;
+  --foreground: #282543;
+  --muted: #686481;
+  --border: #eae8f4;
+  --input-border: #d6d1e7;
+  --primary: #6843dd;
+  --action: #7251ed;
+  --action-hover: #5c38d6;
+  --accent: #087862;
+  --skin-button: linear-gradient(125deg, #896aff, #6944ee);
+  --panel-shadow: 0 7px 28px #4938840a, 0 2px 6px #36257206;
+  --skin-radius: 1.4375rem;
+  --skin-control: .875rem;
+}
+:root[data-relvo-skin="studio"][data-relvo-theme="dark"] {
+  --background: #171623;
+  --surface: #242234;
+  --surface-elevated: #302d44;
+  --foreground: #f4f0ff;
+  --muted: #b5aecb;
+  --border: #3b3650;
+  --input-border: #57516d;
+  --primary: #ae98ff;
+  --accent: #43dcb2;
+  --panel-shadow: 0 6px 22px #0c071e22, inset 0 0 0 1px #ffffff08;
+}
+
+:root[data-relvo-skin="coast"] {
+  --background: #f5f8fd;
+  --surface: #fff;
+  --surface-elevated: #edf4ff;
+  --foreground: #142441;
+  --muted: #5a6e8b;
+  --border: #e2eaf5;
+  --input-border: #c5d5ec;
+  --primary: #1d5ae6;
+  --action: #2462ed;
+  --action-hover: #174ac9;
+  --accent: #007d68;
+  --panel-shadow: 0 5px 22px #153c7907;
+  --skin-radius: 1.15rem;
+  --skin-control: .7rem;
+}
+:root[data-relvo-skin="coast"][data-relvo-theme="dark"] {
+  --background: #0a1424;
+  --surface: #111e33;
+  --surface-elevated: #192e50;
+  --foreground: #ebf1fc;
+  --muted: #a0b2cd;
+  --border: #233651;
+  --input-border: #3f5879;
+  --primary: #7fb1ff;
+  --accent: #37cfb0;
+}
+
+:root[data-relvo-skin="orbit"] {
+  --background: #eff6fc;
+  --surface: #fff;
+  --surface-elevated: #e4f4ff;
+  --foreground: #0e243d;
+  --muted: #4b6680;
+  --border: #d6e7f4;
+  --input-border: #b7d0e5;
+  --primary: #006ea7;
+  --action: #006da8;
+  --action-hover: #005780;
+  --accent: #057a7b;
+  --panel-shadow: 0 8px 32px #0a43850c;
+  --skin-radius: 1rem;
+  --skin-control: .625rem;
+  --skin-active: color-mix(in srgb, var(--primary) 10%, var(--surface));
+  --skin-active-shadow: inset 3px 0 var(--primary);
+}
+:root[data-relvo-skin="orbit"][data-relvo-theme="dark"] {
+  --background: #050b16;
+  --surface: #0c1728;
+  --surface-elevated: #122942;
+  --foreground: #f1f7ff;
+  --muted: #98b1cb;
+  --border: #223146;
+  --input-border: #384d68;
+  --primary: #54e5ff;
+  --accent: #4ce7b8;
+  --panel-shadow: 0 5px 22px #03091838;
+  --skin-button: linear-gradient(115deg, #94fbff, #3dcaff);
+  --skin-button-ink: #041528;
+}
+
+:root[data-relvo-skin="grid"] {
+  --background: #f8f8f4;
+  --surface: #f8f8f4;
+  --surface-elevated: #ecece6;
+  --foreground: #1b1c1b;
+  --muted: #646560;
+  --border: #d1d2cc;
+  --input-border: #afb0a9;
+  --primary: #b33607;
+  --action: #1b1c1b;
+  --action-hover: #393a35;
+  --accent: #007452;
+  --panel-shadow: none;
+  --skin-signal: #fa4b11;
+  --skin-radius: .25rem;
+  --skin-control: .25rem;
+  --skin-active: var(--surface-elevated);
+  --skin-active-ink: var(--foreground);
+  --skin-active-shadow: inset 3px 0 var(--skin-signal);
+}
+:root[data-relvo-skin="grid"][data-relvo-theme="dark"] {
+  --background: #141514;
+  --surface: #191a19;
+  --surface-elevated: #272827;
+  --foreground: #f0f1eb;
+  --muted: #b3b4ae;
+  --border: #383a36;
+  --input-border: #51534f;
+  --primary: #ff7846;
+  --action: #b8370c;
+  --action-hover: #9e310c;
+  --accent: #51d8a7;
+  --skin-button: var(--foreground);
+  --skin-button-ink: var(--background);
+}
+
+:root[data-relvo-skin="flux"] {
+  --background: #f1f3ef;
+  --surface: #fff;
+  --surface-elevated: #edf1eb;
+  --foreground: #171d17;
+  --muted: #586555;
+  --border: #dce2d7;
+  --input-border: #bdc9bb;
+  --primary: #235632;
+  --action: #235632;
+  --action-hover: #173d22;
+  --accent: #26723b;
+  --panel-shadow: none;
+  --skin-radius: 1.45rem;
+  --skin-control: .9rem;
+  --skin-active: var(--foreground);
+  --skin-active-ink: var(--background);
+}
+:root[data-relvo-skin="flux"][data-relvo-theme="dark"] {
+  --background: #101110;
+  --surface: #191a19;
+  --surface-elevated: #242623;
+  --foreground: #f8faf5;
+  --muted: #a0a69b;
+  --border: #31332e;
+  --input-border: #484d44;
+  --primary: #c3f96a;
+  --accent: #c3f96a;
+  --panel-shadow: none;
+  --skin-button: var(--primary);
+  --skin-button-ink: #181b15;
+}
+
+/* Keep utility classes and feature-specific styles free to override component defaults. */
+@layer components {
+  [data-relvo-skin] :is(.rv-card, .rv-dialog, .rv-palette) {
+    border-radius: var(--skin-radius);
+  }
+  [data-relvo-skin] :is(.rv-btn, .rv-icon-btn, .rv-field, .rv-search, .rv-panel-icon) {
+    border-radius: var(--skin-control);
+  }
+  [data-relvo-skin] .rv-primary {
+    background: var(--skin-button, var(--action));
+    color: var(--skin-button-ink, white);
+    border-color: transparent;
+    box-shadow: 0 3px 9px color-mix(in srgb, var(--primary) 14%, transparent);
+  }
+  [data-relvo-skin] .rv-primary:hover:not(:disabled) {
+    background: var(--skin-button, var(--action-hover));
+    color: var(--skin-button-ink, white);
+    border-color: transparent;
+    box-shadow: 0 5px 14px color-mix(in srgb, var(--primary) 19%, transparent);
+  }
+  [data-relvo-skin] .rv-avatar {
+    color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 10%, var(--surface));
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary) 10%, transparent);
+  }
+  [data-relvo-skin] .rv-navigation {
+    --nav-soft: color-mix(in srgb, var(--foreground) 73%, var(--muted));
+    --nav-muted: var(--muted);
+    --nav-line: var(--border);
+    color: var(--foreground);
+    background: var(--surface);
+    border-inline-end: 1px solid var(--border);
+  }
+  [data-relvo-skin] .rv-navigation :focus-visible { outline-color: var(--primary); }
+  [data-relvo-skin] .rv-navigation nav { scrollbar-color: var(--input-border) transparent; }
+  [data-relvo-skin] .rv-navigation :is(nav, footer) a {
+    color: var(--nav-soft);
+    border-radius: var(--skin-control);
+  }
+  [data-relvo-skin] .rv-navigation :is(nav, footer) a:hover,
+  [data-relvo-skin] .rv-navigation .rv-icon-btn:hover {
+    color: var(--primary);
+    background: var(--surface-elevated);
+  }
+  [data-relvo-skin] .rv-navigation :is(nav, footer) a[aria-current] {
+    color: var(--skin-active-ink, var(--primary));
+    background: var(--skin-active, var(--surface-elevated));
+    box-shadow: var(--skin-active-shadow, none);
+  }
+  [data-relvo-skin] .rv-navigation nav a[aria-current]::after { display: none; }
+  [data-relvo-skin] .rv-navigation a .rv-nav-icon { color: currentColor; }
+  [data-relvo-skin] .rv-switch {
+    background: var(--surface-elevated);
+    border-radius: var(--skin-control);
+  }
+  [data-relvo-skin] .rv-switch::before {
+    background: var(--surface);
+    border-radius: calc(var(--skin-control) - .2rem);
+    box-shadow: 0 1px 5px #0d13201c;
+  }
+  [data-relvo-skin] .rv-switch button:is(:hover, [aria-pressed="true"]),
+  [data-relvo-skin] .rv-switch [aria-pressed="true"] svg { color: var(--primary); }
+  [data-relvo-skin] .rv-nav-tip { background: var(--foreground); color: var(--surface); }
+  [data-relvo-skin] .rv-identity button:hover { color: var(--danger); }
+
+  [data-relvo-skin="studio"] .rv-auth-art {
+    border-radius: 1.4rem;
+    background: radial-gradient(ellipse at 60% 45%, #faf9ff, transparent 58%), linear-gradient(140deg,#eeedff,#dcd7ff);
+  }
+  [data-relvo-skin="studio"][data-relvo-theme="dark"] .rv-auth-art {
+    background: radial-gradient(ellipse at 60% 45%, #4b3986, transparent 62%), linear-gradient(140deg,#29254c,#19182a);
+  }
+  [data-relvo-skin="studio"] .rv-auth-caption { color: var(--foreground); }
+  .rv-auth-stack { width: min(90%, 35rem); max-height: 70vh; }
+  .rv-auth-stack .st-float { animation: st-float 4s ease-in-out infinite; }
+  .rv-auth-stack .st-indicator { animation: st-blink 1.9s ease infinite; }
+  @media (min-width: 881px) {
+    [data-relvo-skin="studio"] .rv-auth-art { margin: 1.35rem 0 1.35rem 1.35rem; }
+    [data-relvo-skin="studio"] .rv-auth { grid-template-columns: minmax(0, .88fr) minmax(28rem, 1fr); }
+  }
+  @media (max-width: 880px) {
+    .rv-auth-stack { width: auto; height: 100%; max-height: clamp(8.25rem, 22vh, 12rem); }
+  }
+
+  /* Coast — day and night artwork follows the dashboard palette. */
+  [data-relvo-skin="coast"] .rv-auth-art {
+    background: linear-gradient(#07295461, transparent 38%, #06275382), url('../themes/coast/day.webp') 77% center / cover;
+  }
+  [data-relvo-skin="coast"][data-relvo-theme="dark"] .rv-auth-art {
+    background-image: linear-gradient(transparent 65%, #06275382), url('../themes/coast/night.webp');
+  }
+  [data-relvo-skin="coast"] .rv-auth-caption { color: white; }
+  [data-relvo-skin="coast"] .rv-relay { display: none; }
+  [data-relvo-skin="coast"] .rv-bar { background: var(--background); border-color: transparent; }
+  [data-relvo-skin="coast"] .rv-search { background: var(--surface); }
+
+  /* Orbit — luminous accents and layered backgrounds. */
+  .rv-auth-art > .orbit-globe { position: absolute; width: 118%; aspect-ratio: 910 / 700; }
+  .rv-auth-art > .orbit-globe :is(canvas,svg) { position: absolute; width: 100%; height: 100%; }
+  .rv-auth-art > .rv-brand { z-index: 1; }
+  [data-relvo-skin="orbit"] .rv-auth-caption { color: var(--foreground); }
+  [data-relvo-skin="orbit"] .rv-auth-art {
+    background: radial-gradient(ellipse at center, #fcfeff, #dcecff);
+  }
+  [data-relvo-skin="orbit"][data-relvo-theme="dark"] .rv-auth-art {
+    background: radial-gradient(ellipse at 53% 49%, #064c93, #041124 65%);
+  }
+  [data-relvo-skin="orbit"] .rv-shell {
+    background: radial-gradient(ellipse 70% 35rem at 80% 0, color-mix(in srgb, var(--primary) 8%, transparent), transparent);
+  }
+  [data-relvo-skin="orbit"] .rv-navigation {
+    background: linear-gradient(170deg, var(--surface), var(--background));
+  }
+  [data-relvo-skin="orbit"] .rv-navigation a[aria-current] .rv-nav-icon {
+    filter: drop-shadow(0 0 5px color-mix(in srgb, var(--primary) 45%, transparent));
+  }
+  [data-relvo-skin="orbit"] .rv-table th { background: var(--surface-elevated); }
+
+  /* Grid — straight edges, technical labels and high contrast rules. */
+  [data-relvo-skin="grid"] :is(.rv-eyebrow, .rv-table th, .rv-navigation nav h2) {
+    font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    letter-spacing: .065em;
+    text-transform: uppercase;
+  }
+  [data-relvo-skin="grid"] .rv-title { font-size: clamp(1.6rem, 2.25vw, 2.25rem); }
+  [data-relvo-skin="grid"] .rv-page-head {
+    padding-block-end: 1.25rem;
+    border-block-end: 1px solid var(--foreground);
+  }
+  [data-relvo-skin="grid"] :is(.rv-card, .rv-bar, .rv-navigation) { border-color: var(--input-border); }
+  [data-relvo-skin="grid"] .rv-primary { box-shadow: none; background-image: none; }
+  [data-relvo-skin="grid"] .rv-navigation a[aria-current] .rv-nav-icon { color: var(--skin-signal); }
+  [data-relvo-skin="grid"] .rv-auth-art {
+    background: radial-gradient(#ffffff19 1px, transparent 1px) 50% / 16px 16px, #1b1c1b;
+  }
+  [data-relvo-skin="grid"] .rv-relay-tint { filter: hue-rotate(157deg) saturate(1.7); }
+  [data-relvo-skin="grid"] .rv-auth-caption { color: #ff8b6a; }
+
+  /* Flux — pill-shaped actions, dark graphite and lime. */
+  [data-relvo-skin="flux"] :is(.rv-btn, .rv-icon-btn, .rv-search),
+  [data-relvo-skin="flux"] .rv-navigation :is(nav, footer) a { border-radius: 2rem; }
+  [data-relvo-skin="flux"] .rv-title { font-weight: 580; }
+  [data-relvo-skin="flux"] .rv-navigation,
+  [data-relvo-skin="flux"] .rv-bar { background: var(--background); }
+  [data-relvo-skin="flux"] .rv-avatar { background: #c3f96a; color: #181b15; }
+  [data-relvo-skin="flux"] .rv-auth-art {
+    background: radial-gradient(#ffffff19 1px, transparent 1px) 50% / 16px 16px,
+      radial-gradient(ellipse at center, #2c3a20, #101110 70%);
+  }
+  [data-relvo-skin="flux"] .rv-relay-tint { filter: hue-rotate(-118deg); }
+  [data-relvo-skin="flux"] .rv-auth-caption { color: #c3f96a; }
+
+  /* Reserve room for the skin selector alongside language and color mode. */
+  @media (max-width: 440px) {
+    [data-relvo-skin] :is(.rv-bar, .rv-auth-tools, .status-bar) .rv-tools { gap: .125rem; }
+    [data-relvo-skin] .rv-tools > :first-child span { display: none; }
+    [data-relvo-skin] .rv-tools > :first-child { width: 2.5rem; padding: 0; }
+    [data-relvo-skin] .rv-home { min-width: 0; }
+    [data-relvo-skin] :is(.rv-auth-tools, .status-bar) .rv-brand { max-width: 39%; }
+  }
+  @media (max-width: 360px) {
+    [data-relvo-skin] .rv-bar { padding-inline: .75rem; }
+    [data-relvo-skin] .rv-bar .rv-search,
+    [data-relvo-skin] :is(.rv-bar, .rv-auth-tools, .status-bar) .rv-icon-btn { width: 2.25rem; }
+  }
+}
+@media (max-width: 360px) {
+  [data-relvo-skin] .status-bar { gap: 4px; }
+  [data-relvo-skin] .status-bar .rv-brand { max-width: 36%; }
+  [data-relvo-skin] .status-bar .rv-icon-btn { width: 2rem; }
+  [data-relvo-skin] .status-bar-actions a.rv-btn { padding-inline: .375rem; }
+}

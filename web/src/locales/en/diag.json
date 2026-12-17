@@ -1,0 +1,136 @@
+{
+  "title": "Diagnostics",
+  "tcping": {
+    "start": "Test rule connection"
+  },
+  "throughput": {
+    "start": "Start speed test",
+    "running": "Measuring…",
+    "available": "Only online neighbours with synchronized rules are shown.",
+    "refresh": "Refresh",
+    "sender": "Choose sender",
+    "receiver": "Choose receiver",
+    "path": "Connection",
+    "selectPath": "Select a connection",
+    "seconds": "{{count}} s",
+    "loading": "Checking available connections…",
+    "loadError": "Could not load nodes and rules. Refresh and try again.",
+    "noPath": "No connections available to test",
+    "prepare": "Create a forwarding rule with a TLS or WSS tunnel. Wait for adjacent nodes to come online and sync the rule.",
+    "rules": "View forwarding rules",
+    "stale": "This connection has changed. Refresh and select the nodes again.",
+    "confirmed": "Calculated from confirmed payload bytes and actual elapsed time.",
+    "busy": "A node is already measuring or cooling down. Wait for the current test to finish and try again shortly.",
+    "upgrade": "Upgrade both agents to a version that supports two-sided test authorization, then reconnect.",
+    "incomplete": "No complete receipt was returned. Check both connections and the tunnel listener before retrying."
+  },
+  "matrix": {
+    "segments": "Hop Latency Matrix"
+  },
+  "reachability": {
+    "check": "Test destination"
+  },
+  "tabs": {
+    "segment": "Rule",
+    "throughput": "Speed",
+    "reachability": "Host"
+  },
+  "fields": {
+    "ruleId": "Rule ID (UUID)",
+    "targetHost": "Target host",
+    "targetPort": "Target port",
+    "probeCount": "Probe count (1–8)",
+    "timeoutMs": "Timeout (ms)",
+    "includeHops": "Include tunnel hops",
+    "node": "Target node",
+    "probingNode": "Run from node",
+    "endpoint": "Destination tunnel address and port",
+    "durationSecs": "Maximum duration",
+    "host": "Target host",
+    "port": "Target port",
+    "rule": "Forwarding rule",
+    "chooseRule": "Choose a rule",
+    "otherRule": "Specified rule",
+    "enterId": "Enter rule ID manually",
+    "useTarget": "Use destination {{host}} · {{port}}",
+    "probeOptions": "Test options"
+  },
+  "stage": {
+    "started": "Started",
+    "running": "Running",
+    "completed": "Completed",
+    "failed": "Failed"
+  },
+  "results": {
+    "handshake": "Handshake RTT {{ms}} ms",
+    "dns": "DNS lookup {{ms}} ms",
+    "latencyMs": "Latency (ms)",
+    "lossPct": "Loss (%)",
+    "reachable": "Reachable",
+    "unreachable": "Unreachable",
+    "resolvedIp": "Resolved IP",
+    "throughputMbps": "Acknowledged throughput (Mbps)",
+    "hopIndex": "Hop",
+    "from": "From node",
+    "to": "Target",
+    "hops": "Hop chain",
+    "error": "Error"
+  },
+  "live": {
+    "connected": "Live",
+    "connecting": "Connecting…",
+    "unavailable": "Live channel unavailable; results render only when events arrive",
+    "resync": "The live channel reconnected. Run the test again if a result is missing.",
+    "timeout": "Timed out waiting for results; the task may still be running server-side",
+    "idle": "Ready to test",
+    "segmentsUnavailable": "The agent did not return hop measurements for this test.",
+    "waiting": "Waiting for the agent…"
+  },
+  "guard": {
+    "adminOnlyNote": "One stream, up to 1 MiB. The test stops at the size or time limit and uses no traffic quota. Each node can run one test at a time.",
+    "reachabilityFromNode": "The selected node connects to the specified host and port."
+  },
+  "validation": {
+    "ruleIdUuid": "Choose a rule or copy the full ID from rule details.",
+    "hostRequired": "Host is required",
+    "targetPortRange": "Port must be an integer in 1–65535",
+    "probeCountRange": "Probe count must be an integer in 1–8",
+    "timeoutRange": "Timeout must be an integer in 1–15000 ms",
+    "nodeRequired": "Select a target node",
+    "durationRange": "Duration must be 1–15 seconds"
+  },
+  "errors": {
+    "unauthorized": "Your session has expired; please sign in again",
+    "forbidden": "Your account cannot perform this action",
+    "notFound": "The requested content does not exist",
+    "badRequest": "The request was invalid; please retry",
+    "conflict": "The data changed; please refresh and retry",
+    "rateLimited": "Too many requests; please try again later",
+    "loopDetected": "A loop was detected; please check the configuration",
+    "quotaExceeded": "Quota exceeded",
+    "ssrfBlocked": "This address is on the security blocklist",
+    "validation": "The submitted content is invalid; please check and retry",
+    "internalError": "Internal server error; please retry later",
+    "network": "Cannot reach the server; check your network and retry",
+    "generic": "Something went wrong; please retry"
+  },
+  "empty": {
+    "noSegments": "No segment results yet",
+    "noResult": "No result yet",
+    "noNodes": "Add a node to run diagnostics.",
+    "noOnline": "No online nodes on this page."
+  },
+  "network": "Infrastructure",
+  "subtitle": "Test a connection from a node and inspect the results.",
+  "resultTitle": "Test results",
+  "settings": "Test settings",
+  "chooseNode": "Choose an online node",
+  "loss": "{{rate}}% loss",
+  "hint": {
+    "segment": "Select a node and rule to measure latency and packet loss along the path.",
+    "throughput": "Choose the sender and receiver. The tunnel address and protocol are filled in automatically. The result appears after receipt confirmation.",
+    "reachability": "Check whether the selected node can connect to this host and port.",
+    "ruleUnavailable": "Cannot load rules. Copy the rule ID from rule details.",
+    "noRules": "No rules yet. Choose Host to check a host and port."
+  }
+}

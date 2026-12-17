@@ -1,0 +1,162 @@
+{
+  "title": "服务状态",
+  "announcements": "运维公告",
+  "nodeHealth": "节点状态",
+  "pollHint": "服务状态每 30 秒自动刷新。",
+  "summary": {
+    "lastUpdated": "最后更新 {{when}}",
+    "stale": "数据可能已过期",
+    "fresh": "数据为最新"
+  },
+  "health": {
+    "nodesTotal": "节点总数",
+    "nodesOnline": "在线",
+    "nodesOffline": "离线",
+    "nodesDrain": "排空",
+    "nodesPausedQuota": "配额暂停",
+    "routesTotal": "转发规则总数",
+    "routesActive": "启用中",
+    "routesSuspended": "已暂停",
+    "routesExpiredSuspended": "过期暂停",
+    "routesQuotaExceeded": "配额超限",
+    "routesSuspendedPro": "Pro 功能暂停",
+    "syncTotal": "同步记录总数",
+    "syncSynced": "已同步",
+    "syncPending": "同步中",
+    "syncFailed": "同步失败",
+    "noRecords": "暂无记录"
+  },
+  "nodeStatus": {
+    "online": "在线",
+    "offline": "离线",
+    "drain": "排空中",
+    "paused_quota": "配额暂停",
+    "unknown": "未知状态"
+  },
+  "nodesPanel": {
+    "empty": "暂无节点状态记录",
+    "updatedAt": "同步更新于 {{when}}",
+    "neverSynced": "暂无同步记录",
+    "search": "搜索节点名称",
+    "nonOnline": "只看未在线",
+    "noMatch": "没有符合条件的节点",
+    "showAll": "显示全部节点"
+  },
+  "announcementsPanel": {
+    "empty": "暂无公告",
+    "loadError": "公告加载失败（登录后可见）",
+    "pinned": "置顶",
+    "publishAt": "发布时间",
+    "expiresAt": "有效期至"
+  },
+  "syncSection": "同步状态",
+  "announcementManagement": {
+    "open": "管理公告",
+    "close": "退出公告管理",
+    "pageHint": "管理列表每页最多显示 50 条公告，需手动翻页，不定时刷新。时间状态按设备时钟判断。",
+    "pagination": "公告管理分页",
+    "currentPage": "第 {{page}} 页",
+    "previous": "上一页",
+    "next": "下一页",
+    "loadError": "暂时无法加载公告管理视图。",
+    "empty": "此管理页没有公告。",
+    "scheduled": "未生效（已预约）",
+    "effective": "生效时段内",
+    "expired": "已过期",
+    "unknown": "时间状态未知",
+    "unknownTime": "时间未知",
+    "publishAt": "生效时间",
+    "globalScope": "全局范围",
+    "workspaceScope": "限定工作区"
+  },
+  "severity": {
+    "info": "信息",
+    "warning": "警告",
+    "critical": "紧急"
+  },
+  "announcementForm": {
+    "new": "新建公告",
+    "edit": "编辑公告",
+    "titleField": "标题",
+    "bodyField": "内容",
+    "severityField": "级别",
+    "pinnedField": "置顶",
+    "publishAtField": "发布时间（留空为现在）",
+    "expiresAtField": "过期时间（留空为永不过期）",
+    "save": "保存公告",
+    "delete": "删除公告",
+    "deleteConfirm": "确定删除这条公告吗？删除后不可恢复。",
+    "globalHint": "所有工作区都能看到这条公告。默认立即发布，长期有效。",
+    "timing": "定时发布与过期时间",
+    "publishAtEdit": "发布时间（留空保持不变）"
+  },
+  "errors": {
+    "generic": "状态加载失败，请稍后再试。",
+    "rateLimited": "请求过于频繁，请稍后再试。",
+    "unauthorized": "登录后可查看运维公告。"
+  },
+  "validation": {
+    "titleRequired": "标题不能为空。",
+    "bodyRequired": "内容不能为空。",
+    "windowInvalid": "过期时间必须晚于发布时间。"
+  },
+  "batch": {
+    "title": "批量操作",
+    "selectedCount": "已选 {{count}} 条规则",
+    "clearSelection": "清除选择",
+    "modeLabel": "批量模式",
+    "resultsTitle": "逐项结果",
+    "receiptSummary": "{{op}} · {{mode}} · 成功 {{succeeded}} 条 · 失败 {{failed}} 条",
+    "receiptUnknown": "无法确认这批结果，请核对规则状态。",
+    "itemOk": "成功",
+    "itemFailed": "失败",
+    "atomicRollback": "原子模式失败：整批未应用任何更改。",
+    "copied": "已复制到剪贴板",
+    "noAddressesToCopy": "暂无可复制的转发地址",
+    "dismissResults": "关闭结果",
+    "confirmSummary": "{{op}} · {{count}} 条规则 · {{mode}}",
+    "selectionChanged": "所选规则已变更，请重新打开批量操作。",
+    "sortSelectionChanged": "所选规则已变更。请勾选要调整的规则，再打开「批量调整排序」。",
+    "op": {
+      "replaceTarget": "批量更换目标",
+      "switchIngress": "批量切换入口组",
+      "switchEgress": "批量切换出口节点",
+      "setTags": "批量设置标签",
+      "setRateLimit": "批量设置限速",
+      "setSortOrder": "批量调整排序",
+      "exportJson": "导出端口表（JSON）",
+      "exportCsv": "导出端口表（CSV）",
+      "copyAddresses": "复制转发地址"
+    },
+    "fields": {
+      "host": "目标主机",
+      "port": "目标端口",
+      "allowPrivateLan": "允许私有局域网目标",
+      "privateLanWarning": "开启后将可转发到私有局域网地址，请确认目标可信。",
+      "ingressGroup": "入口组",
+      "pinnedNode": "固定入口节点（留空保持不变）",
+      "egressNode": "出口节点",
+      "tags": "标签（逗号或换行分隔，留空将清除全部标签）",
+      "bandwidthUp": "上行限速（bps）",
+      "bandwidthDown": "下行限速（bps）",
+      "unchanged": "不修改",
+      "setValue": "设置数值",
+      "clearValue": "清除限速",
+      "sortOrder": "排序值",
+      "moveUp": "上移",
+      "moveDown": "下移",
+      "dragHint": "可拖拽排序，或用上移/下移按钮与排序值输入框调整。"
+    },
+    "validation": {
+      "hostRequired": "目标主机不能为空。",
+      "portInvalid": "目标端口须为 1–65535 的整数。",
+      "groupRequired": "请选择入口组。",
+      "nodeRequired": "请选择出口节点。",
+      "rateInvalid": "限速须为非负整数（bps）。",
+      "rateEmpty": "请至少设置或清除一项限速。",
+      "sortInvalid": "排序值须为整数，且同一规则不能重复。"
+    }
+  },
+  "dashboard": "返回面板",
+  "login": "登录"
+}

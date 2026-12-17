@@ -1,0 +1,94 @@
+.orbit.rv-shell { display: block; }
+.orbit .orbit-boundary.rv-content { padding: 0; }
+.orbit .orbit-header .orbit-logo { flex-shrink: 0; }
+.orbit .orbit-header .orbit-logo .rv-brand { width: 36px; height: 36px; object-fit: contain; }
+@media (min-width: 811px) {
+  .orbit .orbit-header nav:has(button:nth-child(7)) {
+    gap: clamp(12px, 5vw - 47px, 34px);
+  }
+  .orbit .orbit-header nav:lang(en):has(button:nth-child(7)) { gap: clamp(11px, 6vw - 66px, 28px); }
+  .orbit .orbit-header nav button { padding-inline: 1px; gap: 6px; }
+}
+@media (min-width: 811px) and (max-width: 1300px) {
+  .orbit .orbit-header nav:lang(en) button svg { display: none; }
+  .orbit .orbit-header nav:lang(en):has(button:nth-child(7)) { gap: clamp(11px, 6vw - 49px, 26px); }
+}
+@media (min-width: 811px) and (max-width: 1000px) {
+  .orbit .orbit-header .orbit-boundary:lang(en) { gap: 1vw; width: 96%; }
+  .orbit .orbit-header nav:lang(en) { font-size: 13px; }
+  .orbit .orbit-header nav:lang(en):has(button:nth-child(7)) { gap: 1vw; }
+  .orbit .orbit-tools:lang(en) :is(.orbit-divider, .orbit-profile svg) { display: none; }
+}
+@media (max-width: 810px) {
+  .orbit .orbit-header nav.is-open {
+    max-height: calc(100dvh - 78px);
+    overflow-y: auto;
+  }
+  .orbit .orbit-header nav button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+.orbit .orbit-heading span[data-online="false"] { color: var(--muted); }
+.orbit .orbit-heading { flex-wrap: wrap; row-gap: 8px; }
+.orbit .orbit-stats button strong[data-long] { font-size: clamp(23px, 2vw, 34px); }
+.orbit .orbit-stats button strong[data-long] small { font-size: 15px; }
+.orbit .orbit-globe { pointer-events: none; }
+.orbit .orbit-spark {
+  offset-anchor: 0 0;
+  animation: orbit-crossing linear infinite;
+}
+@keyframes orbit-crossing { to { offset-distance: 100%; } }
+.orbit .orbit-globe .orbit-place { pointer-events: auto; }
+.orbit .orbit-globe .orbit-place[data-side="left"] { translate: calc(-100% - 14px) -50%; }
+.orbit .orbit-globe .orbit-place bdi,
+.orbit .orbit-name,
+.orbit .orbit-code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orbit .orbit-globe .orbit-place bdi { max-width: 6rem; }
+.orbit .orbit-ranking button {
+  grid-template-columns: 26px minmax(46px, auto) minmax(27px, 35px) minmax(20px, 1fr) minmax(61px, auto);
+}
+.orbit .orbit-ranking button:not(:has(.orbit-code)) {
+  grid-template-columns: 26px minmax(96px, 35%) minmax(20px, 1fr) minmax(61px, auto);
+}
+.orbit .orbit-name { max-width: 125px; }
+.orbit .orbit-panel .orbit-empty {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  color: var(--muted);
+  min-height: 180px;
+}
+.orbit .orbit-panel .orbit-empty button {
+  color: var(--accent);
+  min-height: 38px;
+}
+.orbit .orbit-subpage { --accent: var(--success); }
+.orbit .orbit-legend { flex-wrap: wrap; row-gap: 6px; }
+.orbit .orbit-inspect aside { pointer-events: none; }
+@media (max-width: 990px) {
+  .orbit .orbit-globe .orbit-place[data-edge] { display: none; }
+  .orbit .orbit-actions button { padding-inline: 15px; }
+}
+@media (max-width: 680px) {
+  .orbit .orbit-header .orbit-logo .rv-brand { width: 30px; height: 30px; }
+  .orbit .orbit-heading h1:lang(en) { font-size: clamp(18px, 4.8vw, 25px); letter-spacing: 0; }
+  .orbit .orbit-stats:lang(en) { column-gap: 6vw; padding-inline: 1%; }
+  .orbit .orbit-stats button span { gap: 6px; }
+  .orbit .orbit-globe .orbit-place bdi { max-width: 4.5rem; }
+  .orbit .orbit-globe .orbit-place[data-side="left"] { translate: calc(-100% - 7px) -50%; }
+  .orbit .orbit-inspect aside { padding: 6px; }
+}
+@media (max-width: 400px) {
+  .orbit .orbit-ranking button { grid-template-columns: 20px minmax(42px, 26%) 28px 1fr max-content; }
+  .orbit .orbit-ranking button:not(:has(.orbit-code)) { grid-template-columns: 20px minmax(85px, 36%) 1fr max-content; }
+  .orbit .orbit-title h2:lang(en) { font-size: 14px; }
+  .orbit .orbit-title > button:lang(en) { gap: 4px; font-size: 12px; }
+  .orbit .orbit-stats button span:lang(en) { font-size: 12px; }
+  .orbit .orbit-heading:lang(en) { gap: 6px; }
+  .orbit .orbit-heading span:lang(en) { font-size: 10px; }
+  .orbit .orbit-heading h1:lang(en) { font-size: 17px; }
+}
