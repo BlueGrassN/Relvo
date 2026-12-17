@@ -139,7 +139,6 @@ fn listen_v6(addr: SocketAddr) -> io::Result<TcpListener> {
 }
 
 fn configure_v6_socket(socket: &TcpSocket) -> io::Result<()> {
-    #[cfg(not(windows))]
     socket.set_reuseaddr(true)?;
     SockRef::from(socket).set_only_v6(true)?;
     SockRef::from(socket).set_keepalive(true)

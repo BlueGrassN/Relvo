@@ -252,11 +252,10 @@ impl Peer {
                     target.scheme
                 ),
                 Err(err) => assert!(
-                    // Windows can report WSAECONNABORTED on a read after rejection.
                     matches!(
                         err.kind(),
                         ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
-                    ) || (cfg!(windows) && err.kind() == ErrorKind::ConnectionAborted),
+                    ),
                     "reading the rejected {} connection: {err}",
                     target.scheme
                 ),

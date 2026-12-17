@@ -320,7 +320,7 @@ def iter_repo_files():
         yield gitkeep
 
 text_exts = {
-    ".rs", ".toml", ".proto", ".sh", ".ps1", ".py",
+    ".rs", ".toml", ".proto", ".sh", ".py",
     ".ts", ".tsx", ".js", ".json", ".css", ".html",
     ".yml", ".yaml", ".md", ".txt", ".gitattributes", ".editorconfig", ".gitignore"
 }

@@ -52,13 +52,9 @@ jobs:
         run: git diff --exit-code -- src/api/generated.ts
 
   rust-ci:
-    name: Rust Check, Clippy & Test (${{ matrix.os }})
+    name: Rust Check, Clippy & Test (Linux)
     needs: [static-gate, web-ci]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -67,15 +63,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run workspace tests including Unix-only service and recovery scenarios
-        if: runner.os == 'Linux'
+      - name: Run workspace tests
         run: cargo test --workspace --locked
-      - name: Check all Windows targets
-        if: runner.os == 'Windows'
-        run: cargo check --workspace --all-targets --locked
-      - name: Run portable protocol, TLS and control-plane tests
-        if: runner.os == 'Windows'
-        run: cargo test --locked -p relvo-proto -p relvo-crypto -p relvo-transport -p relvo-public-identity-wire -p relvo-control-config -p relvo-control-inner-tls -p relvo-control-identity-material
 
   musl-check:
     name: Musl Cross-Check (${{ matrix.target }})

@@ -178,7 +178,6 @@ pub async fn run(file: &Path, profile: MemoryProfile) -> Result<()> {
         }
         rules.push(Arc::new(rule.compile(&mut rt, options).await?));
     }
-    #[cfg(unix)]
     let stopping = {
         use tokio::signal::unix::{SignalKind, signal};
         let mut interrupt = signal(SignalKind::interrupt())?;
@@ -187,10 +186,6 @@ pub async fn run(file: &Path, profile: MemoryProfile) -> Result<()> {
             tokio::select! { _ = interrupt.recv() => (), _ = terminate.recv() => () }
         }
     };
-    #[cfg(windows)]
-    let mut interrupt = tokio::signal::windows::ctrl_c()?;
-    #[cfg(windows)]
-    let stopping = interrupt.recv();
     let mut manager = RuleManager::new_with_socket_buffer(rt, budget.socket_buffer_bytes)
         .with_udp_mux_rules(mux)
         .with_automatic_udp_queues(config.udp_workers.is_none());

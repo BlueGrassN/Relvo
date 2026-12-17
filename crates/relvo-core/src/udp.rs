@@ -109,13 +109,7 @@ fn is_transient_os_udp_error(error: &io::Error) -> bool {
     )
 }
 
-#[cfg(windows)]
-fn is_transient_os_udp_error(error: &io::Error) -> bool {
-    // WSAECONNRESET, WSAEMSGSIZE, WSAENOBUFS.
-    matches!(error.raw_os_error(), Some(10_054 | 10_040 | 10_055))
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(target_os = "linux"))]
 fn is_transient_os_udp_error(_error: &io::Error) -> bool {
     false
 }
