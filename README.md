@@ -17,12 +17,10 @@ Relvo 是一款开源、自托管的 TCP / UDP 转发平台。你可以在一个
 
 ## 一键安装面板
 
-在 Linux **AMD64 或 ARM64** 主机上，以 root 身份复制执行下面整段命令。安装器会自动识别架构、下载最新正式版、校验文件并启动面板。
+在 Linux **AMD64 或 ARM64** 主机上，以 root 身份执行。安装器会自动识别架构、下载最新正式版、校验文件并启动面板。
 
 ```sh
-base=https://github.com/BlueGrassN/Relvo/releases/latest/download && \
-file=$(mktemp) && curl -fsSL --proto '=https' "$base/install.sh" -o "$file" && \
-sh "$file" --component panel --mirror "$base" && rm -- "$file"
+curl -fsSL https://github.com/BlueGrassN/Relvo/releases/latest/download/install.sh | sh
 ```
 
 安装后，按[首次登录与 HTTPS 配置](https://relvo.boot.im/docs/community/#install)获取初始账号并设置访问地址。之后在面板里[添加节点](https://relvo.boot.im/docs/community/#agent)，就可以[创建第一条转发规则](https://relvo.boot.im/docs/community/#rule)。

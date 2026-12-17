@@ -12,6 +12,8 @@
 # stdin enrollment CLI before registering the native service.
 # Tokens come from stdin or RELVO_INSTALL_TOKEN and are sent only to --panel.
 # tests/fixtures use --verify-only for artifact checks; never install on the host.
+# Parse the entire script before starting a piped installation.
+relvo_install() {
 set +x
 set -eu
 unset install_token
@@ -22,7 +24,8 @@ component=all; mirror=; panel_base=; offline_dir=; tls_listen=
 sysctl_flag=0; dry_run=0; verify_only=0; enroll=0; token_stdin=0; arch=unknown; init=unknown
 workdir=; header_file=; staged_bin=; _cfg=
 usage() { cat <<EOF
-Usage: sh install.sh --component <all|panel|agent|cli> (--mirror URL|--panel URL|--offline DIR) [--sysctl] [--dry-run|--verify-only] [--enroll] [--token-stdin] [--tunnel-tls-listen ADDR]
+Usage: sh install.sh [--dry-run|--verify-only]  (latest stable panel)
+       sh install.sh --component <all|panel|agent|cli> (--mirror URL|--panel URL|--offline DIR) [--sysctl] [--dry-run|--verify-only] [--enroll] [--token-stdin] [--tunnel-tls-listen ADDR]
   panel=relvo-panel service, agent=relvo-agent service, cli=relvo CLI only.
   --mirror URL   release layout <bin>-linux-<arch>.tar.gz + SHA256SUMS.txt (https; loopback http ok)
   --panel URL    panel cache base https://panel/<secret>; use --token-stdin or RELVO_INSTALL_TOKEN
@@ -46,6 +49,13 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 
+# Explicit component and source options must still form a complete request.
+case "$#:${1-}" in
+  0:|1:--dry-run|1:--verify-only)
+    component=panel
+    mirror=https://github.com/BlueGrassN/Relvo/releases/latest/download
+    ;;
+esac
 while [ $# -gt 0 ]; do case "$1" in
   --component) [ $# -ge 2 ] || die "--component needs a value"; component=$2; shift 2;;
   --component=*) component=${1#*=}; shift;;
@@ -454,3 +464,5 @@ if [ "$sysctl_flag" -eq 1 ]; then sh "$script_dir/sysctl-tuning.sh" apply || die
 log 'done. If selected, the panel service starts automatically (config: /etc/relvo/relvo-panel.toml). For a newly initialized panel, check relvo-panel service logs privately on the panel host for the generated admin password; change it on first login and do not share the logs. Manual init-token setup is only for an uninitialized database (https://relvo.boot.im/docs/community/#install).'
 if [ "$enroll" -eq 1 ]; then log "Agent identity enrolled; verify a connected control session in the panel (https://relvo.boot.im/docs/community/#agent)."
 else log "Agent enrollment and uninstall instructions: https://relvo.boot.im/docs/community/#agent and deploy/uninstall.sh."; fi
+}
+relvo_install "$@"

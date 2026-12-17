@@ -17,6 +17,37 @@ def section(start, end):
     return INSTALL[begin:INSTALL.index(end, begin)]
 
 
+class LatestRelease(unittest.TestCase):
+    def test_no_arguments_and_preview_use_only_latest_panel(self):
+        # Stop before any I/O and inspect the real argument parser's result.
+        probe = INSTALL[:INSTALL.index('detect_arch; detect_init')] + '''
+printf '%s\\n' "$component" "$mirror" "$dry_run" "$verify_only"
+}
+relvo_install "$@"
+'''
+        for flags, dry, verify in [([], '0', '0'), (['--dry-run'], '1', '0'),
+                                   (['--verify-only'], '0', '1')]:
+            with self.subTest(flags=flags):
+                result = subprocess.run(['/bin/sh', '-s', '--', *flags], input=probe,
+                                        text=True, capture_output=True, check=True)
+                self.assertEqual(result.stdout.splitlines(), [
+                    'panel', 'https://github.com/BlueGrassN/Relvo/releases/latest/download',
+                    dry, verify])
+
+    def test_missing_source_for_explicit_component_remains_an_error(self):
+        result = subprocess.run(['/bin/sh', '-s', '--', '--component', 'agent', '--dry-run'],
+                                input=INSTALL, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('exactly one source required', result.stderr)
+
+    def test_truncated_pipe_does_not_start_installation(self):
+        script = INSTALL[:INSTALL.index('# Require native lifecycle')]
+        result = subprocess.run(['/bin/sh', '-s', '--', '--dry-run'],
+                                input=script, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+
+
 class OfflineRelease(unittest.TestCase):
     """Exercise the complete verification path without curl or OpenSSL."""
 

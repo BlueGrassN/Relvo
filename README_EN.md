@@ -17,12 +17,10 @@ For example, you can reach a service on a private network through a public serve
 
 ## Install the panel
 
-Paste this block into a root shell on an **AMD64 or ARM64 Linux** host. The installer detects the architecture, downloads the latest stable release, verifies the files, and starts the panel.
+Run this command in a root shell on an **AMD64 or ARM64 Linux** host. The installer detects the architecture, downloads the latest stable release, verifies the files, and starts the panel.
 
 ```sh
-base=https://github.com/BlueGrassN/Relvo/releases/latest/download && \
-file=$(mktemp) && curl -fsSL --proto '=https' "$base/install.sh" -o "$file" && \
-sh "$file" --component panel --mirror "$base" && rm -- "$file"
+curl -fsSL https://github.com/BlueGrassN/Relvo/releases/latest/download/install.sh | sh
 ```
 
 Follow the [first login and HTTPS guide](https://relvo.boot.im/docs/community/#install) to find your initial credentials and configure the panel address. Then [add a node](https://relvo.boot.im/docs/community/#agent) and [create your first rule](https://relvo.boot.im/docs/community/#rule).
