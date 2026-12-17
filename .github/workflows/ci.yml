@@ -95,9 +95,13 @@ jobs:
       # C build scripts (ring) need a musl-capable C compiler; use
       # the same zig toolchain as release.yml (host gcc cannot
       # target musl/aarch64-musl).
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+          cache-key: ${{ matrix.target }}
       - uses: taiki-e/install-action@v2.90.16
         with:
-          tool: zig,cargo-zigbuild@0.24.1
+          tool: cargo-zigbuild@0.24.1
       - name: Cargo zigbuild check (${{ matrix.target }})
         run: cargo-zigbuild check --locked --workspace --all-targets --target ${{ matrix.target }}
 

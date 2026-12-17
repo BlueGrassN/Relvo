@@ -77,9 +77,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.17.1"
+          cache-key: ${{ matrix.target }}
       - uses: taiki-e/install-action@v2.90.16
         with:
-          tool: zig,cargo-zigbuild@0.24.1
+          tool: cargo-zigbuild@0.24.1
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: release-${{ matrix.target }}
