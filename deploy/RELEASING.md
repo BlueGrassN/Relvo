@@ -49,4 +49,4 @@ The lower-level `package` and `package-all` commands in `release-preflight.py` c
 
 Panel installation populates the default `pkg-cache` directory with the two Agent binaries and their `.sha256` files. If you override `pkg_cache_dir`, copy these four verified files to that location after each update. Node enrollment via `--panel` uses the authenticated panel and its download checksums.
 
-Manual package replacement follows the [upgrade and rollback guide](UPGRADING.md). Remote commands to replace a running Agent are separately authorized. They require a signed task and a build configured with the corresponding public key as described in [Section 5](../README_EN.md). A standard build without that optional key rejects remote upgrade tasks.
+Manual package replacement follows the [upgrade and rollback guide](UPGRADING.md). Remote commands to replace a running Agent are separately authorized. They require a signed task and a build configured with the corresponding public key as described in [Section 5 of the technical reference](../docs/reference_en.md). A standard build without that optional key rejects remote upgrade tasks.

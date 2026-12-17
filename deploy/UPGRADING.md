@@ -19,7 +19,7 @@
    ```
 
 2. 核对服务管理器中的程序路径、参数、工作目录及实际配置。面板默认读取 `/etc/relvo/relvo-panel.toml`，其中相对的 `database_path`、`secret_dir` 和 `pkg_cache_dir` 均以工作目录为准。首次初始化前确认目标数据库尚未创建或为空，且没有其他实例在写入。发现已有表、密钥或待激活的恢复任务时，先确认是否应恢复该实例。
-3. Agent 默认读取 `/etc/relvo/agent.toml`。首次注册前核对配置文件、工作目录和自定义的 `[identity].state_dir`。已有配置、身份或未完成的注册时，按[安装指南](../README.md)第 3.4 节核查。保留现场，避免重复注册同一节点。
+3. Agent 默认读取 `/etc/relvo/agent.toml`。首次注册前核对配置文件、工作目录和自定义的 `[identity].state_dir`。已有配置、身份或未完成的注册时，按[技术参考](../docs/reference.md)第 3.4 节核查。保留现场，避免重复注册同一节点。
 
 ## 服务隔离与持久存储
 

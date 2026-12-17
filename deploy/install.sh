@@ -141,7 +141,7 @@ if [ "$dry_run" -eq 1 ]; then
       printf 'dry-run: would stage bundled amd64 and arm64 Agents in %s/relvo-panel/pkg-cache\n' "$state_root"
     fi
     if [ "$_bin" = relvo-agent ] && [ "$enroll" -eq 0 ] && [ ! -f /etc/relvo/agent.toml ]; then
-      printf 'dry-run: would leave agent service unregistered until enrollment (README 3.4)\n'
+      printf 'dry-run: would leave agent service unregistered until enrollment (https://relvo.boot.im/docs/community/#agent)\n'
     else
       case "$_bin" in relvo-panel|relvo-agent) printf 'dry-run: would register service %s via <bin> service install\n' "$_bin";; esac
     fi
@@ -436,14 +436,14 @@ for _bin in relvo relvo-panel relvo-agent; do if selected "$_bin"; then
     if ! ln -- "$_cfg" /etc/relvo/agent.toml; then rm -f -- "$_cfg"; die 'cannot publish fresh agent config'; fi
     rm -f -- "$_cfg"; _cfg=
     if [ "$init" = procd ]; then
-      printf '%s\n' "$install_token" | /usr/local/bin/relvo-agent enroll --config /etc/relvo/agent.toml --token-stdin || die 'enrollment failed; service not started (see README 3.4 for recovery)'
+      printf '%s\n' "$install_token" | /usr/local/bin/relvo-agent enroll --config /etc/relvo/agent.toml --token-stdin || die 'enrollment failed; service not started (see https://relvo.boot.im/docs/community/#agent for recovery)'
     else
-      printf '%s\n' "$install_token" | su -s /bin/sh -c '/usr/local/bin/relvo-agent enroll --config /etc/relvo/agent.toml --token-stdin' relvo-agent || die 'enrollment failed; service not started (see README 3.4 for recovery)'
+      printf '%s\n' "$install_token" | su -s /bin/sh -c '/usr/local/bin/relvo-agent enroll --config /etc/relvo/agent.toml --token-stdin' relvo-agent || die 'enrollment failed; service not started (see https://relvo.boot.im/docs/community/#agent for recovery)'
     fi
     [ -s "$state_root/relvo-agent/agent_endpoints.txt" ] || die 'agent did not persist a control endpoint'
   fi
   if [ "$_bin" = relvo-agent ] && [ ! -f /etc/relvo/agent.toml ]; then
-    warn 'agent binary installed only: no /etc/relvo/agent.toml. Enroll before starting the service (README 3.4).'
+    warn 'agent binary installed only: no /etc/relvo/agent.toml. Enroll before starting the service (https://relvo.boot.im/docs/community/#agent).'
   else
     case "$_bin" in relvo-panel|relvo-agent)
       "/usr/local/bin/$_bin" service install || die "$_bin service install failed";;
@@ -451,6 +451,6 @@ for _bin in relvo relvo-panel relvo-agent; do if selected "$_bin"; then
   fi
 fi; done
 if [ "$sysctl_flag" -eq 1 ]; then sh "$script_dir/sysctl-tuning.sh" apply || die "sysctl tuning failed (base install ok; revert: sysctl-tuning.sh remove)"; fi
-log 'done. If selected, the panel service starts automatically (config: /etc/relvo/relvo-panel.toml). For a newly initialized panel, check relvo-panel service logs privately on the panel host for the generated admin password; change it on first login and do not share the logs. Manual init-token setup is only for an uninitialized database (README 3.3).'
-if [ "$enroll" -eq 1 ]; then log "Agent identity enrolled; verify a connected control session in the panel (README 3.4)."
-else log "Agent enrollment and uninstall instructions: README 3.4 and deploy/uninstall.sh."; fi
+log 'done. If selected, the panel service starts automatically (config: /etc/relvo/relvo-panel.toml). For a newly initialized panel, check relvo-panel service logs privately on the panel host for the generated admin password; change it on first login and do not share the logs. Manual init-token setup is only for an uninitialized database (https://relvo.boot.im/docs/community/#install).'
+if [ "$enroll" -eq 1 ]; then log "Agent identity enrolled; verify a connected control session in the panel (https://relvo.boot.im/docs/community/#agent)."
+else log "Agent enrollment and uninstall instructions: https://relvo.boot.im/docs/community/#agent and deploy/uninstall.sh."; fi
