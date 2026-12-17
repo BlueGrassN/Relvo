@@ -42,7 +42,7 @@ flowchart LR
 
 ### 3.1 下载与校验
 
-从 [Relvo v0.1.0 发布页](https://github.com/BlueGrassN/Relvo/releases/tag/v0.1.0) 下载[安装脚本](https://github.com/BlueGrassN/Relvo/releases/download/v0.1.0/install.sh)、面板主机对应架构的发行包及同批次的 `SHA256SUMS.txt`。每个面板包都包含两种架构的 Agent。安装器会逐一核对所选文件的 SHA-256 摘要。
+从 [Relvo 最新正式版发布页](https://github.com/BlueGrassN/Relvo/releases/latest) 下载[安装脚本](https://github.com/BlueGrassN/Relvo/releases/latest/download/install.sh)、面板主机对应架构的发行包及同批次的 `SHA256SUMS.txt`。每个面板包都包含两种架构的 Agent。安装器会逐一核对所选文件的 SHA-256 摘要。
 
 | 二进制 | 用途 | tarball |
 | :--- | :--- | :--- |
@@ -61,7 +61,7 @@ sha256sum -c SHA256SUMS.txt
 在下载了 `install.sh` 的目录下执行。若使用源码树中的[安装脚本](../deploy/install.sh)，将命令中的 `install.sh` 换为 `deploy/install.sh`。
 
 ```bash
-release=https://github.com/BlueGrassN/Relvo/releases/download/v0.1.0
+release=https://github.com/BlueGrassN/Relvo/releases/latest/download
 sh install.sh --dry-run --component panel --mirror "$release"
 sh install.sh --component panel --mirror "$release"
 ```

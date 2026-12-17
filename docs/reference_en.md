@@ -42,7 +42,7 @@ flowchart LR
 
 ### 3.1 Download and verify
 
-Download the [installer](https://github.com/BlueGrassN/Relvo/releases/download/v0.1.0/install.sh), the panel archive for the host CPU and the matching `SHA256SUMS.txt` from the [Relvo v0.1.0 release](https://github.com/BlueGrassN/Relvo/releases/tag/v0.1.0). Both panel archives include Agents for both architectures. The installer compares each selected archive with its SHA-256 entry.
+Download the [installer](https://github.com/BlueGrassN/Relvo/releases/latest/download/install.sh), the panel archive for the host CPU and the matching `SHA256SUMS.txt` from the [latest stable Relvo release](https://github.com/BlueGrassN/Relvo/releases/latest). Both panel archives include Agents for both architectures. The installer compares each selected archive with its SHA-256 entry.
 
 | Binary | Purpose | Tarball |
 | :--- | :--- | :--- |
@@ -61,7 +61,7 @@ sha256sum -c SHA256SUMS.txt
 Run these commands in the directory containing the downloaded `install.sh`. If using the [installer in the source tree](../deploy/install.sh), use `deploy/install.sh` in both commands.
 
 ```bash
-release=https://github.com/BlueGrassN/Relvo/releases/download/v0.1.0
+release=https://github.com/BlueGrassN/Relvo/releases/latest/download
 sh install.sh --dry-run --component panel --mirror "$release"
 sh install.sh --component panel --mirror "$release"
 ```
