@@ -42,7 +42,7 @@ flowchart LR
 
 ### 3.1 下载与校验
 
-从 [Relvo 最新正式版发布页](https://github.com/BlueGrassN/Relvo/releases/latest) 下载[安装脚本](https://github.com/BlueGrassN/Relvo/releases/latest/download/install.sh)、面板主机对应架构的发行包及同批次的 `SHA256SUMS.txt`。每个面板包都包含两种架构的 Agent。安装器会逐一核对所选文件的 SHA-256 摘要。
+从官网下载[安装脚本](https://relvo.boot.im/install.sh)，从 [Relvo 最新正式版发布页](https://github.com/BlueGrassN/Relvo/releases/latest) 下载面板主机对应架构的发行包及同批次的 `SHA256SUMS.txt`。每个面板包都包含两种架构的 Agent。安装器会逐一核对所选文件的 SHA-256 摘要。
 
 | 二进制 | 用途 | tarball |
 | :--- | :--- | :--- |
