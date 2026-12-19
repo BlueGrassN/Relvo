@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from Relvo/ with a dedicated CARGO_TARGET_DIR.
+# Run Rust suites from Relvo/ with a dedicated CARGO_TARGET_DIR.
 #   bash scripts/test-loopback-netns.sh udp    # established UDP suites
 #   bash scripts/test-loopback-netns.sh engine # rule-manager suite
 #   bash scripts/test-loopback-netns.sh cli    # standalone binary
@@ -43,13 +43,14 @@ case $suite in
   *) printf 'Usage: bash scripts/test-loopback-netns.sh {udp|engine|direct-targets|managed-transport|fed-grant|panel-transport|panel-failover|port-retry|mtls-chain|socket-budget|w4-tcp|w4-udp|w4-dual|cli|agent-retire|bench [options]}\n' >&2; exit 2 ;;
 esac
 shift
-if [[ -z ${CARGO_TARGET_DIR:-} || ! -f Cargo.lock || ! -f $crate_root/$package/Cargo.toml ]]; then
-  printf 'Run from Relvo/ with CARGO_TARGET_DIR set.\n' >&2
+if [[ ! -f Cargo.lock || ! -f $crate_root/$package/Cargo.toml ]]; then
+  printf 'Run from the Community repository root.\n' >&2
   exit 2
 fi
 if [[ $suite == bench ]]; then
   [[ -f bench/compare.py ]] || { printf 'Missing benchmark driver.\n' >&2; exit 2; }
 else
+  [[ -n ${CARGO_TARGET_DIR:-} ]] || { printf 'Set CARGO_TARGET_DIR for Rust tests.\n' >&2; exit 2; }
   (( $# == 0 )) || { printf 'Test suites take no additional arguments.\n' >&2; exit 2; }
   for target in "${targets[@]}"; do
     [[ -f $crate_root/$package/tests/$target.rs ]] || { printf 'Missing test target: %s\n' "$target" >&2; exit 2; }
@@ -175,6 +176,7 @@ if [[ $suite == cli || $suite == fed-grant ]]; then
 fi
 
 if [[ $suite == bench ]]; then
+  export PYTHONDONTWRITEBYTECODE=1
   exec python3 bench/compare.py "$@"
 fi
 # Run the dedicated W4 and mTLS suites in full, including namespace-only cases.

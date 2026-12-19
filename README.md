@@ -25,8 +25,6 @@
 
 ## 一键安装
 
-### 社区版
-
 在运行 **Linux AMD64 或 ARM64** 的面板主机上，以 root 身份执行以下命令。安装脚本会自动识别架构，下载并校验最新正式版，然后启动面板。
 
 ```sh
@@ -34,16 +32,6 @@ curl -fsSL https://relvo.boot.im/install.sh | sh
 ```
 
 > 第一次使用？从[查看初始账号](https://relvo.boot.im/docs/community/#install)开始，配置好 [HTTPS](https://relvo.boot.im/docs/community/#https) 后，就可以在面板里[添加节点](https://relvo.boot.im/docs/community/#agent)了。面板包已包含两种架构的节点程序。
-
-### Pro 版
-
-先[购买授权](https://license.boot.im/)，在 **Linux AMD64** 面板主机上准备好域名对应的 TLS 证书和私钥，按[安装教程](https://relvo.boot.im/docs/pro/#install)运行以下命令。
-
-```sh
-curl -fsSL https://relvo.boot.im/install-pro.sh | sudo sh
-```
-
-按提示输入面板 HTTPS 地址和授权 UUID。脚本会从授权服务器下载并校验客户包。手动安装或续费请[登录我的订单](https://license.boot.im/portal)。
 
 ---
 
@@ -69,12 +57,32 @@ curl -fsSL https://relvo.boot.im/install-pro.sh | sudo sh
 
 ## 面板预览
 
-社区版提供五套主题，每套都支持浅色与深色模式。下图是默认的「云境」主题。
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/3-dark.webp">
   <img src="web/src/assets/theme-previews/3-light.webp" alt="Relvo 社区版面板，展示在线节点、活跃连接、流量趋势和节点用量排名" width="100%">
 </picture>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/1-dark.webp">
+    <img src="web/src/assets/theme-previews/1-light.webp" alt="晴屿面板的带宽趋势和流量分布" width="49%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/2-dark.webp">
+    <img src="web/src/assets/theme-previews/2-light.webp" alt="星轨面板的节点分布与延迟" width="49%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/4-dark.webp">
+    <img src="web/src/assets/theme-previews/4-light.webp" alt="印刻面板的实时带宽与节点状态" width="49%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/5-dark.webp">
+    <img src="web/src/assets/theme-previews/5-light.webp" alt="脉流面板的实时流向与转发规则" width="49%">
+  </picture>
+</p>
 
 ## 帮助与支持
 

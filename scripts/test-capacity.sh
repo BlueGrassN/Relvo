@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run from Relvo/ after sourcing build-env.sh. This launcher holds both slots.
+# Run from the Community repository root with a static CLI binary.
 set -euo pipefail
-: "${CARGO_TARGET_DIR:?Set the task target directory first}"
-[[ -f bench/capacity.py && -f Cargo.lock ]] || { echo 'Run from Relvo/' >&2; exit 2; }
-locks=/root/relvo-builds/locks
+[[ -f bench/capacity.py && -f Cargo.lock ]] || { echo 'Run from the repository root' >&2; exit 2; }
+locks=${RELVO_LOCK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/relvo/locks}
+mkdir -p -- "$locks"
 exec 7>>"$locks/slot-0.lock" 8>>"$locks/slot-1.lock"
 flock -x 7
 flock -x 8

@@ -25,8 +25,6 @@
 
 ## Quick install
 
-### Community Edition
-
 Run this command as root on an **AMD64 or ARM64 Linux** host. The installer detects the architecture, downloads and verifies the latest stable release, and starts the panel.
 
 ```sh
@@ -34,16 +32,6 @@ curl -fsSL https://relvo.boot.im/install.sh | sh
 ```
 
 > New to Relvo? [Find your initial credentials](https://relvo.boot.im/docs/community/#install), [set up HTTPS](https://relvo.boot.im/docs/community/#https), and [add a node](https://relvo.boot.im/docs/community/#agent). The panel includes node software for both architectures.
-
-### Pro Edition
-
-[Get a license](https://license.boot.im/), prepare the TLS certificate and private key for your panel domain on an **AMD64 Linux** host, and follow the [installation guide](https://relvo.boot.im/docs/pro/#install).
-
-```sh
-curl -fsSL https://relvo.boot.im/install-pro.sh | sudo sh
-```
-
-Enter the panel HTTPS URL and license UUID when prompted. The installer downloads the package from the license server and verifies it. [Sign in to My Orders](https://license.boot.im/portal) to download the package manually or renew your license.
 
 ---
 
@@ -69,12 +57,32 @@ Start with one rule to put a website behind a new public server or reach a servi
 
 ## Dashboard preview
 
-Choose from five dashboard themes, each with light and dark modes. The preview shows Studio, the default theme.
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/3-dark.webp">
   <img src="web/src/assets/theme-previews/3-light.webp" alt="Community dashboard with online nodes, active connections, traffic trends, and usage by node" width="100%">
 </picture>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/1-dark.webp">
+    <img src="web/src/assets/theme-previews/1-light.webp" alt="Coast dashboard with bandwidth trends and traffic distribution" width="49%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/2-dark.webp">
+    <img src="web/src/assets/theme-previews/2-light.webp" alt="Orbit dashboard with node locations and latency" width="49%">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/4-dark.webp">
+    <img src="web/src/assets/theme-previews/4-light.webp" alt="Grid dashboard with live bandwidth and node status" width="49%">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="web/src/assets/theme-previews/5-dark.webp">
+    <img src="web/src/assets/theme-previews/5-light.webp" alt="Flux dashboard with live traffic flows and forwarding rules" width="49%">
+  </picture>
+</p>
 
 ## Help and support
 

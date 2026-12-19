@@ -2,9 +2,10 @@
 # E2E-12 on Linux. Run from Relvo/ with the normal build environment loaded.
 set -euo pipefail
 
-locks=${RELVO_LOCK_DIR:-/root/relvo-builds/locks}
+locks=${RELVO_LOCK_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/relvo/locks}
 slots=${RELVO_MAX_SLOTS:-2}
 [[ $slots =~ ^[1-9][0-9]*$ ]] || { echo "Expected a positive RELVO_MAX_SLOTS" >&2; exit 2; }
+mkdir -p -- "$locks"
 suite=(cargo test --locked -p relvo-core --test ratelimit_cutoff)
 
 # Compile under a single slot. Hold all slots in ascending order for timing.

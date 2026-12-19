@@ -1,5 +1,7 @@
 # 转发进程的容量边界
 
+要在自己的 Linux 主机上测量并发连接、内存和吞吐量，请参阅[社区版性能测试](../bench/USAGE.md)。
+
 ## 文件描述符
 
 独立 CLI、社区版 Agent 和 Pro Agent 在启动转发前，都会调用 `raise_nofile_limit(u64::MAX)`，将当前进程的 `RLIMIT_NOFILE` 软限制提高到继承的硬限制。该操作只在软限制较低时执行，保持硬限制和主机设置不变。若系统拒绝提额，实际值可能低于预期。启动日志的 `soft_limit`、`hard_limit` 和运行中进程的 `/proc/<pid>/limits` 可用于核对。
