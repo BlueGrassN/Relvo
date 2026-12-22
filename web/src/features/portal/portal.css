@@ -86,6 +86,9 @@
   .pt-search:has(.pt-clear:enabled) .rv-input-icon { flex-basis: 100%; }
   .pt-search .rv-btn { flex: 1 0 auto; white-space: nowrap; }
 }
+@container (max-width: 21rem) {
+  .pt-search .rv-input-icon { flex-basis: 100%; }
+}
 .pt-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: .625rem; padding: var(--pt-pad); }
 .pt-toolbar[hidden], .pt-rules nav[hidden], .pt-clear:disabled { display: none; }
 .pt-toolbar .pt-search { padding: 0; min-width: 0; flex: 1 1 18rem; }

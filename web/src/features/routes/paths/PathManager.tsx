@@ -23,7 +23,7 @@ export function PathManagerButton(props: ManagerProps) {
   const { t } = useTranslation('paths');
   const [opened, setOpened] = useState<string | null>(null);
   const scope = catalogScope(props.inventory.userId, props.workspaceId);
-  const catalog = useCatalog(scope).current;
+  const catalog = useCatalog(scope, props.inventory.maxHops).current;
   const routed = useInRouterContext();
   const label = t(!props.inline ? 'manage' : catalog.paths.length ? 'editList' : 'create');
   return (
@@ -57,7 +57,7 @@ function PathStart(props: ManagerProps & { scope: string }) {
 type Session = ManagerProps & { scope: string; close: () => void };
 
 function Manager(props: Session) {
-  const catalog = useCatalog(props.scope);
+  const catalog = useCatalog(props.scope, props.inventory.maxHops);
   const panel = usePanel(props.close);
   const { t } = useTranslation('paths');
   if (catalog.current.issue === 'loading') {

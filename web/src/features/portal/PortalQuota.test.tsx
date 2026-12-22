@@ -9,6 +9,7 @@ import { ShellContext, viewModeForRole, type ShellContextValue } from '../../app
 import { SessionProvider, ME_QUERY_KEY } from '../auth/useSession';
 import type { MeResponse } from '../auth/authApi';
 import { routesPlugin } from '../routes';
+import { RoutesPage } from '../routes/RoutesPage';
 import { QuotaJump } from '../routes/QuotaJump';
 import { grantPolicyActor } from '../routes/useGrantPolicyChoice';
 import { quotaPageKey } from '../routes/useQuotaPagination';
@@ -63,7 +64,7 @@ let client: QueryClient;
 
 function grant(id: string, change: Partial<QuotaGrantResponse> = {}): QuotaGrantResponse {
   return {
-    id, workspace_id: workspaceA, policy_id: 'test-policy',
+    id, workspace_id: workspaceA, read_only: false, policy_id: 'test-policy',
     total_bytes: 1_000, used_bytes: 250, reset_at: reset,
     ...change,
   };
@@ -100,7 +101,7 @@ function identity(tenant_id: string, role: string): MeResponse {
   return { user_id: userId, tenant_id, role, scopes: [], auth_method: 'session' };
 }
 
-function renderPath(path: '/portal' | '/routes', workspaceId = workspaceA, role = 'user'): string {
+function renderPath(path: '/portal' | '/routes', workspaceId = workspaceA, role = 'user', grantSetup = false): string {
   const entry = routesPlugin.routes?.find((route) => route.path === path);
   if (!entry) throw new Error(`Missing routes plugin entry: ${path}`);
   client.setQueryData(ME_QUERY_KEY, identity(workspaceId, role));
@@ -111,7 +112,9 @@ function renderPath(path: '/portal' | '/routes', workspaceId = workspaceA, role 
           <PanelEventsProvider>
             <ShellContext.Provider value={{ ...shell, viewMode: viewModeForRole(role) }}>
               <MemoryRouter initialEntries={[path]}>
-                <Routes><Route path={entry.path} element={entry.element} /></Routes>
+                <Routes><Route path={entry.path} element={grantSetup
+                  ? <RoutesPage setup={{ task: 'grant', banner: null, current: () => true }} />
+                  : entry.element} /></Routes>
               </MemoryRouter>
             </ShellContext.Provider>
           </PanelEventsProvider>
@@ -159,10 +162,13 @@ afterEach(() => {
 });
 
 describe('quota navigation under a panel base path', () => {
-  it('opens administrator quotas inline without a separate jump or losing the mounted workspace', () => {
+  it('defers quota data until expansion but opens it directly in grant setup', () => {
     const html = renderPath('/routes', workspaceA, 'super_admin');
     expect(html).not.toContain('href="#rule-quotas"');
-    expect(html).toMatch(/<details class="rv-card rt-quota-tools"><summary>[\s\S]*?<\/summary><section id="rule-quotas" tabindex="-1"/i);
+    expect(html).toMatch(/<details class="rv-card rt-quota-tools"><summary>[\s\S]*?<\/summary><\/details>/i);
+    expect(html).not.toContain('id="rule-quotas"');
+    expect(renderPath('/routes', workspaceA, 'super_admin', true))
+      .toMatch(/<details class="rv-card rt-quota-tools" open=""><summary>[\s\S]*?<\/summary><section id="rule-quotas" tabindex="-1"/i);
   });
 
   it('moves focus within /portal without resolving a fragment against <base>', () => {
@@ -184,21 +190,15 @@ describe('quota navigation under a panel base path', () => {
 });
 
 describe('ordinary user quota at /portal', () => {
-  it.each([0, null])('renders an issuer rule limit of %s without inferring it from numeric caps', (max_rules) => {
-    const cap = Number(9_223_372_036_854_775_807n);
-    const entry = grant('issuer', {
-      policy_id: 'issuer', external_ref: 'relvo:quota:v1:issuer', total_bytes: cap,
-      metadata: { max_rules, unlimited_traffic: true }, reset_at: null, expires_at: '2099-01-01T00:00:00Z',
-    });
+  it('renders a read-only allocation without interpreting application-specific metadata', () => {
+    const entry = grant('restricted', { read_only: true, metadata: { label: 'untrusted label' } });
     loadGrants([entry]);
     loadPolicies([]);
     const html = renderPath('/portal');
-    const copy = enBilling.quota;
-    expect(valuesFor(html, copy.maxRules)).toEqual([max_rules === null ? copy.unlimited : '0']);
-    expect(valuesFor(html, copy.limit)).toEqual([copy.unlimited]);
-    expect(html).toContain(copy.managed);
-    loadGrants([{ ...entry, external_ref: 'ordinary' }]);
-    expect(renderPath('/portal')).not.toContain(copy.unlimited);
+    expect(html).toContain(enBilling.quota.readOnly);
+    expect(html).not.toContain('untrusted label');
+    loadGrants([{ ...entry, read_only: false }]);
+    expect(renderPath('/portal')).not.toContain(enBilling.quota.readOnly);
   });
 
   it.each(['en', 'zh'] as const)('distinguishes each pending source from a confirmed empty response (%s)', async (locale) => {
@@ -334,12 +334,12 @@ describe('ordinary user quota at /portal', () => {
     expect(valuesFor(renderPath('/portal', workspaceB), enBilling.portalQuota.remaining)).toEqual(['66 B']);
   });
 
-  it.each(['user', 'super_admin'])('leaves /routes unchanged for %s', (role) => {
+  it.each(['user', 'super_admin'])('preserves /routes balance and permissions when shown for %s', (role) => {
     const row = grant('past', { expires_at: '2026-06-09T00:00:00Z' });
     loadGrants([row]);
     if (role === 'super_admin') {
       // A portal balance alone cannot populate an administrator's write controls.
-      const portalOnly = renderPath('/routes', workspaceA, role);
+      const portalOnly = renderPath('/routes', workspaceA, role, true);
       expect(portalOnly).not.toContain(enBilling.quota.write.adjust);
       const actor = grantPolicyActor(identity(workspaceA, role));
       if (!actor) throw new Error('Missing administrator');
@@ -351,7 +351,7 @@ describe('ordinary user quota at /portal', () => {
       expect(renderPath('/routes')).not.toContain(enBilling.quota.remaining);
       client.setQueryData(['quota-grants', workspaceA], { items: [row], total: 1, page: 1, per_page: 200 });
     }
-    const html = renderPath('/routes', workspaceA, role);
+    const html = renderPath('/routes', workspaceA, role, role === 'super_admin');
     expect(valuesFor(html, enBilling.quota.remaining)).toEqual(['750 B']);
     expect(html).not.toContain(enBilling.portalQuota.remaining);
     expect(html.includes(enBilling.quota.write.adjust)).toBe(role === 'super_admin');

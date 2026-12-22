@@ -1,10 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createInstance } from 'i18next';
-import { Children, isValidElement, useState, type ReactElement, type ReactNode } from 'react';
+import { useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { I18nextProvider } from 'react-i18next';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RelvoWizardSlotProps } from '../../app/plugins';
+import { click, change, controls, patchDraft, type Action } from './wizard/testActions';
 import enBilling from '../../locales/en/billing.json';
 import en from '../../locales/en/routes.json';
 import zhBilling from '../../locales/zh/billing.json';
@@ -18,10 +18,14 @@ import { catalogScope } from './paths/catalog';
 import { nodeLeg } from './paths/inventory';
 import { RouteWizard, type RouteWizardProps } from './RouteWizard';
 import { buildCreatePayload, emptyRouteForm, emptyTarget, routeFormFromResponse, type RouteFormState } from './routeForm';
-import { createRoute, updateRoute, type NodeGroupResponse, type RouteResponse } from './routesApi';
+import {
+  createRoute, previewCreateRoute, previewUpdateRoute, updateRoute, type NodeGroupResponse, type RouteResponse,
+} from './routesApi';
 vi.mock('@/components/shared/FormField', () => vi.importActual('../../components/shared/FormField'));
-vi.mock('../../api/client', () => ({ isApiClientError: () => false }));
-vi.mock('./routesApi', () => ({ createRoute: vi.fn(), updateRoute: vi.fn() }));
+vi.mock('../../api/client', () => ({ isApiClientError: (e: unknown) => !!e && typeof e === 'object' && 'code' in e }));
+vi.mock('./routesApi', () => ({
+  createRoute: vi.fn(), updateRoute: vi.fn(), previewCreateRoute: vi.fn(), previewUpdateRoute: vi.fn(),
+}));
 
 const workspaceId = '11111111-1111-4111-8111-111111111111';
 const freeGroup: NodeGroupResponse = {
@@ -48,50 +52,10 @@ beforeEach(async () => {
   await i18n.changeLanguage('zh');
   vi.mocked(createRoute).mockReset().mockResolvedValue(saved);
   vi.mocked(updateRoute).mockReset().mockResolvedValue(saved);
+  vi.mocked(previewCreateRoute).mockReset();
+  vi.mocked(previewUpdateRoute).mockReset();
   onSaved.mockClear();
 });
-
-type Control = ReactElement<{
-  children?: ReactNode;
-  id?: string;
-  disabled?: boolean;
-  onClick?: () => void;
-  onChange?: (event: { target: { value: string } }) => void;
-  onSelect?: (path: PathSelection | null, patch: Partial<RouteFormState>) => void;
-  onPatchDraft?: RelvoWizardSlotProps['onPatchDraft'];
-}>;
-type Action = (controls: Control[]) => void;
-
-function controls(tree: ReactNode): Control[] {
-  return Children.toArray(tree).flatMap((node): Control[] => {
-    if (!isValidElement<Control['props']>(node)) return [];
-    return [node, ...controls(node.props.children)];
-  });
-}
-
-function click(label: string): Action {
-  return (nodes) => {
-    const button = nodes.find((n) => n.type === 'button' && n.props.children === label);
-    if (!button?.props.onClick || button.props.disabled) throw new Error(`No enabled button: ${label}`);
-    button.props.onClick();
-  };
-}
-
-function change(id: string, value: string): Action {
-  return (nodes) => {
-    const field = nodes.find((n) => n.props.id === id && n.props.onChange);
-    if (!field?.props.onChange || field.props.disabled) throw new Error(`No editable field: ${id}`);
-    field.props.onChange({ target: { value } });
-  };
-}
-
-function patchDraft(patch: Partial<RouteFormState>): Action {
-  return (nodes) => {
-    const apply = nodes.find((n) => n.props.onPatchDraft)?.props.onPatchDraft;
-    if (!apply) throw new Error('Missing wizard slot');
-    apply(patch);
-  };
-}
 
 // Replay one JSX handler per render, then render fields and alerts through SSR.
 function render(overrides: Partial<RouteWizardProps>, ...actions: Action[]) {
@@ -124,6 +88,38 @@ function expectNoSave() {
   expect(updateRoute).not.toHaveBeenCalled();
   expect(onSaved).not.toHaveBeenCalled();
 }
+
+describe('optional route check', () => {
+  it.each(['admin', 'portal'] as const)('checks a %s draft without reserving ports or confirming a free rule', variant => {
+    const check = click(zh.check.action);
+    const props = { variant, startGroupId: freeGroup.id };
+    expectFieldError(render(props, check), 'target-0-port', zh.validation.port);
+    expect(previewCreateRoute).not.toHaveBeenCalled();
+    const html = render(props, patchDraft({ targets }), check);
+    expect(html).not.toContain('role="alertdialog"');
+    expect(html).toContain(zh.check.pending);
+    expect(previewCreateRoute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      ingress_group_id: freeGroup.id, targets: saved.targets, listen_port_start: 0,
+    }));
+    expectNoSave();
+  });
+
+  it('checks only the edit patch and the original revision', () => {
+    render({ initial: { ...saved, config_revision: 'v1' } }, change('wiz-remark', 'edited'), click(zh.check.action));
+    expect(previewUpdateRoute).toHaveBeenCalledExactlyOnceWith(saved.id, { remark: 'edited', expected_config_revision: 'v1' });
+    expectNoSave();
+  });
+
+  it('shows a localized rejection for this draft only', () => {
+    vi.mocked(previewCreateRoute).mockImplementation(() => {
+      throw { code: 'CONFLICT', params: { requested_ports: '1' }, requestId: 'request-1' };
+    });
+    const check = [patchDraft({ targets }), click(zh.check.action)];
+    expect(render({}, ...check)).toContain(zh.errors.NO_FREE_PORT + ' (request-1)');
+    expect(render({}, ...check, change('wiz-remark', 'edited'))).not.toContain(zh.errors.NO_FREE_PORT);
+    expectNoSave();
+  });
+});
 
 describe('single-page rule editor', () => {
   it.each([
@@ -175,19 +171,16 @@ describe('single-page rule editor', () => {
     expect(updateRoute).toHaveBeenCalledWith(saved.id, expect.objectContaining({ direction: 'forward' }));
   });
 
-  it.each(['udp', 'tcp_udp'] as const)('lets an admin repair an old %s hard cut explicitly', protocol => {
+  it.each(['udp', 'tcp_udp'] as const)('lets an admin choose either cutoff mode for %s', protocol => {
     const initial = {
       ...saved, protocol, cutoff_mode_override: 'hard_cut' as const,
       targets: [{ ...saved.targets[0], host: '192.0.2.1' }],
     };
-    const steps = [click(zh.wizard.save)];
-    const html = render({ initial }, ...steps);
-    expectFieldError(html, 'cutoff-override', zh.validation.udpHardCut);
-    expect(html).toMatch(/<option value="hard_cut" disabled="" selected=""/);
+    const html = render({ initial });
+    expect(html).toContain('<option value="hard_cut" selected="">');
     expect(html).toContain('<option value="graceful_drain">');
-    expect(html).toContain(zh.fields.bandwidthHint);
-    expectNoSave();
-    render({ initial }, ...steps, patchDraft({ cutoff_mode_override: 'graceful_drain' }), click(zh.wizard.save));
+    expect(html).toContain(zh.fields.hardCutHint);
+    render({ initial }, patchDraft({ cutoff_mode_override: 'graceful_drain' }), click(zh.wizard.save));
     expect(updateRoute).toHaveBeenCalledWith(initial.id, { cutoff_mode_override: 'graceful_drain' });
   });
 
@@ -209,6 +202,20 @@ describe('single-page rule editor', () => {
     expect(preview(uncapped, { default_rate_bps: '250000' })).not.toContain(zh.fields.rateReconnect);
     expect(preview(uncapped, { bandwidth_down_bps: '500000' })).toContain(zh.fields.rateReconnect);
     expect(preview({ ...saved, protocol: 'udp' }, { bandwidth_down_bps: '500000' })).not.toContain(zh.fields.rateReconnect);
+  });
+
+  it('does not open an edit or a reusable direct draft when the path was withheld', () => {
+    const rule: RouteResponse = { ...saved, management: 'unavailable', lifecycle_state: 'suspended', targets: [], hops: [] };
+    for (const props of [{ initial: rule }, { reuseRoute: rule }]) {
+      const html = render(props);
+      expect(html).toContain(zh.management.unavailable);
+      expect(html).not.toContain('wiz-remark');
+    }
+    expect(createRoute).not.toHaveBeenCalled();
+    expect(updateRoute).not.toHaveBeenCalled();
+    for (const management of ['managed', 'released'] as const) {
+      expect(render({ initial: { ...saved, management } })).toContain(zh.management[management]);
+    }
   });
 
   it('keeps per-direction rates on reuse, including an explicit unlimited override', () => {
@@ -354,7 +361,8 @@ describe('operator forwarding flow', () => {
   const egress = { ...standardGroup, id: '55555555-5555-4555-8555-555555555555', role: 'egress', name: 'Edge' };
   const [entry, exit, other] = ['Osaka', 'London', 'Madrid'].map((name, i) => ({
     name, id: '77777777-7777-4777-8777-77777777777' + i, origin: 'local' as const,
-    status: 'online', billing_timezone: 'UTC', tunnel_endpoint: { addr: 'tunnel-' + i + '.example', port: 8443 },
+    status: 'online', billing_timezone: 'UTC', tunnel_endpoint: { addr: 'tunnel-' + i + '.example', port: 8443,
+      tunnel_listens: [{ scheme: 'wss', addr: 'tunnel-' + i + '.example', port: 9443 }] },
   }));
   const nodes = [entry, exit, other];
   const inventory = {
@@ -392,19 +400,18 @@ describe('operator forwarding flow', () => {
   });
 
   it('marks the incompatible outbound option on a reverse UDP tunnel', () => {
-    const initial = { ...tunnel, direction: 'reverse' as const, protocol: 'udp' as const, outbound_proxy_protocol: 'auto' as const };
+    const initial = { ...tunnel, direction: 'reverse' as const, protocol: 'udp' as const, outbound_proxy_protocol: 'v1' as const };
     const html = render({ ...inventory, initial }, click(zh.wizard.save));
-    expect(html).toContain(zhPaths.errors.udpOptions);
-    expectFieldError(html, 'adv-outbound-pp', zh.validation.udpProxyOff);
+    expectFieldError(html, 'adv-outbound-pp', zh.validation.udpOutboundV2);
     expect(html).not.toContain(zh.validation.udpTunnel);
     expectNoSave();
   });
 
   it('marks the incompatible inbound and trusted proxy fields in a compact UDP tunnel', () => {
     const html = render({ ...inventory, startPath: selected }, patchDraft({ targets, protocol: 'udp',
-      inbound_proxy_protocol: 'auto_accept', trusted_proxies_text: '192.0.2.1' }), submit);
-    expectFieldError(html, 'adv-inbound-pp', zh.validation.udpProxyOff);
-    expectFieldError(html, 'adv-trusted-proxies', zh.validation.udpProxyClear);
+      inbound_proxy_protocol: 'v1', trusted_proxies_text: '192.0.2.1/75' }), submit);
+    expectFieldError(html, 'adv-inbound-pp', zh.validation.udpProxyV2);
+    expectFieldError(html, 'adv-trusted-proxies', zh.validation.cidrList);
     expectNoSave();
   });
 
@@ -437,7 +444,7 @@ describe('operator forwarding flow', () => {
     expect(details).toContain('10.000008 Mbps');
     render(inventory, ...draft, submit);
     expect(createRoute).toHaveBeenCalledWith(expect.objectContaining({
-      pinned_ingress_node_id: entry.id, hops: [expect.objectContaining({ node_id: other.id, scheme: 'wss' })],
+      pinned_ingress_node_id: entry.id, hops: [expect.objectContaining({ node_id: other.id, scheme: 'wss', endpoint: expect.stringMatching(/:9443$/) })],
       rate_limit: expect.objectContaining({ default_rate_bps: 10000008 }),
     }));
   });
@@ -490,8 +497,12 @@ describe('operator forwarding flow', () => {
     expectNoSave();
   });
 
+  it.each([{ origin: 'peer' as const }, { grant_id: 'managed' }, { proof: 'managed' }])('shows a read-only notice for managed paths %j', extra => {
+    expect(render({ ...inventory, initial: { ...tunnel, hops: [{ ...tunnel.hops[0], ...extra }] } })).toContain(zh.wizard.managed);
+    expectNoSave();
+  });
   it.each([false, true])('omits unchanged hop arrays on an edit (protected %s)', protectedHop => {
-    const initial = protectedHop ? { ...tunnel, hops: [{ ...tunnel.hops[0], grant_id: 'private' }] } : tunnel;
+    const initial = protectedHop ? { ...tunnel, hops: [{ ...tunnel.hops[0], pinned_spki_sha256: 'a'.repeat(64) }] } : tunnel;
     const props = { ...inventory, initial };
     if (!protectedHop) expect(render(props)).toContain('id="rule-exit"');
     render(props, patchDraft({ default_rate_bps: '0' }), click(zh.wizard.save));

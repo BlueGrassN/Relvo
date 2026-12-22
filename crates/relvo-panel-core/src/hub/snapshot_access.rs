@@ -4,15 +4,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sea_orm::{ConnectionTrait, EntityTrait, QuerySelect};
+use sea_orm::ConnectionTrait;
 use uuid::Uuid;
 
-use crate::entity::quota_policy;
 use crate::error::{ApiError, ErrorCode};
-use crate::services::quota::{QuotaService, map_db};
+use crate::services::quota::{QuotaService, access::PolicyUse};
 
 #[derive(Default)]
-pub(super) struct GroupAccess(BTreeMap<Uuid, Grant>);
+pub(super) struct GroupAccess {
+    purpose: PolicyUse,
+    cache: BTreeMap<Uuid, Grant>,
+}
 
 enum Grant {
     Unlimited,
@@ -24,6 +26,26 @@ enum Grant {
 }
 
 impl GroupAccess {
+    pub(super) fn continued_routes() -> Self {
+        Self {
+            purpose: PolicyUse::ContinuedRoute,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    async fn grant<C: ConnectionTrait>(
+        &mut self,
+        txn: &C,
+        workspace: Uuid,
+    ) -> Result<&Grant, ApiError> {
+        Ok(match self.cache.entry(workspace) {
+            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(Self::load(txn, workspace, self.purpose).await?)
+            }
+        })
+    }
+
     pub(super) async fn allows<C: ConnectionTrait>(
         &mut self,
         txn: &C,
@@ -31,13 +53,7 @@ impl GroupAccess {
         ingress_id: Uuid,
         egress_ids: &[Uuid],
     ) -> Result<bool, ApiError> {
-        let grant = match self.0.entry(workspace) {
-            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(Self::load(txn, workspace).await?)
-            }
-        };
-        Ok(match grant {
+        Ok(match self.grant(txn, workspace).await? {
             Grant::Unlimited => true,
             Grant::Denied => false,
             Grant::Restricted { ingress, egress } => {
@@ -54,13 +70,7 @@ impl GroupAccess {
         group: Uuid,
         entry: bool,
     ) -> Result<bool, ApiError> {
-        let grant = match self.0.entry(workspace) {
-            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-            std::collections::btree_map::Entry::Vacant(v) => {
-                v.insert(Self::load(txn, workspace).await?)
-            }
-        };
-        Ok(match grant {
+        Ok(match self.grant(txn, workspace).await? {
             Grant::Unlimited => true,
             Grant::Denied => false,
             Grant::Restricted { ingress, egress } => {
@@ -69,36 +79,31 @@ impl GroupAccess {
             }
         })
     }
-    async fn load<C: ConnectionTrait>(txn: &C, workspace: Uuid) -> Result<Grant, ApiError> {
-        // Reuse the product's active-grant ordering/no-grants semantics.
-        // This does not reapply max rule/port/byte quantities to old routes.
-        let policy = match QuotaService::resolve_policy(txn, workspace).await {
-            Ok(None) => return Ok(Grant::Unlimited),
-            Ok(Some(caps)) => caps.policy_id,
+
+    async fn load<C: ConnectionTrait>(
+        txn: &C,
+        workspace: Uuid,
+        purpose: PolicyUse,
+    ) -> Result<Grant, ApiError> {
+        // PolicyCaps strictly decodes both group lists. Do not turn a missing
+        // or revoked grant into unrestricted access for a retained route.
+        let caps = match QuotaService::policy_for(txn, workspace, purpose).await {
+            Ok(None) if purpose == PolicyUse::Admission => return Ok(Grant::Unlimited),
+            Ok(None) => return Ok(Grant::Denied),
+            Ok(Some(caps)) => caps,
             Err(err) if matches!(err.code, ErrorCode::QuotaExceeded | ErrorCode::NotFound) => {
                 return Ok(Grant::Denied);
             }
             Err(err) => return Err(err),
         };
-        // The generic quota reader defaults malformed JSON to an empty
-        // (=unlimited) list. Never issue new tunnel rights on that fallback.
-        let Some((ingress, egress)) = quota_policy::Entity::find_by_id(policy)
-            .select_only()
-            .column(quota_policy::Column::AllowedIngressGroupIds)
-            .column(quota_policy::Column::AllowedEgressGroupIds)
-            .into_tuple::<(serde_json::Value, serde_json::Value)>()
-            .one(txn)
-            .await
-            .map_err(map_db)?
-        else {
-            return Ok(Grant::Denied);
-        };
-        let (Ok(ingress), Ok(egress)) = (
-            serde_json::from_value::<BTreeSet<Uuid>>(ingress),
-            serde_json::from_value::<BTreeSet<Uuid>>(egress),
-        ) else {
-            return Ok(Grant::Denied);
-        };
+        let ingress = caps
+            .allowed_ingress_group_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let egress = caps
+            .allowed_egress_group_ids
+            .into_iter()
+            .collect::<BTreeSet<_>>();
         if ingress.contains(&Uuid::nil()) || egress.contains(&Uuid::nil()) {
             return Ok(Grant::Denied);
         }

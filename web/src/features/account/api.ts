@@ -108,6 +108,20 @@ export function revokeAllSessions(userId: string): Promise<RevokeAllResponse> {
   return apiRequest('POST', '/api/v1/auth/sessions/revoke-all', { body: { user_id: userId } });
 }
 
+export type AlertTestChannel = 'telegram' | 'webhook' | 'smtp';
+const alertStatuses = ['accepted', 'disabled', 'unavailable', 'failed'] as const;
+type AlertTestStatus = typeof alertStatuses[number];
+
+export async function testAlertChannel(channel: AlertTestChannel): Promise<AlertTestStatus> {
+  const data = await apiRequest<{ channel: AlertTestChannel; status: AlertTestStatus; audit_id: string }>(
+    'POST', '/api/v1/auth/alerts/test', { body: { channel } },
+  );
+  if (data?.channel !== channel || !alertStatuses.includes(data.status) || !data.audit_id) {
+    throw new Error('Invalid alert test response');
+  }
+  return data.status;
+}
+
 /** `GET /api/v1/auth/security-settings` (security-admin; server enforces). */
 export function getSecuritySettings(): Promise<SecuritySettings> {
   return apiRequest('GET', '/api/v1/auth/security-settings', undefined);

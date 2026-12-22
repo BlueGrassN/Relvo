@@ -6,14 +6,13 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use relvo_proto::v1::control_envelope::Payload;
-use relvo_proto::v1::{
-    NodeMetrics, QuotaBudgetHint, QuotaBudgetState, TrafficBatchAck, TrafficDeltaItem,
-};
+use relvo_proto::v1::{NodeMetrics, QuotaBudgetHint, QuotaBudgetState, TrafficBatchAck};
 
 use super::{
     AgentRuntime, FlushOutcome, MANAGER_SHUTDOWN_TIMEOUT, QuotaHintOutcome, RuntimeError, now_unix,
 };
 use crate::snapshot::Snapshot;
+use crate::telemetry::sampler::Drains;
 
 pub(super) mod cadence;
 pub(super) mod delivery;
@@ -75,7 +74,7 @@ impl AgentRuntime {
         if items.is_empty() {
             return Ok(deferred);
         }
-        self.append_traffic(items, now, Drain::Selected)
+        self.append_traffic(items.into(), now, Drain::Selected)
     }
 
     /// Drain the current snapshot. Forced drains always append; explicit
@@ -171,8 +170,8 @@ impl AgentRuntime {
         force: bool,
     ) -> Result<FlushOutcome, RuntimeError> {
         let _guard = self.flush_lock.lock().await;
-        let items = self.sampler.sample_snapshot(snapshot, now);
-        if items.is_empty() {
+        let samples = self.sampler.sample_drains(snapshot, now);
+        if samples.items.is_empty() {
             if force {
                 self.cadence().sampled = 0;
             }
@@ -181,40 +180,43 @@ impl AgentRuntime {
         // Consume the current hint, not another hint arriving during fsync.
         // A failed append restores it; an empty sample never consumes it.
         let early = self.early_flush.swap(false, Ordering::AcqRel);
-        if !force && !early && crate::telemetry::sample_bytes(items.iter()) < self.full_threshold()
+        if !force
+            && !early
+            && crate::telemetry::sample_bytes(samples.items.iter()) < self.full_threshold()
         {
-            self.sampler.retain_uncommitted(items);
+            self.sampler.retain_uncommitted(samples);
             return Ok(FlushOutcome {
                 deferred: true,
                 ..FlushOutcome::default()
             });
         }
-        self.append_traffic(items, now, Drain::Full { hint: early })
+        self.append_traffic(samples, now, Drain::Full { hint: early })
     }
 
     fn append_traffic(
         &self,
-        mut items: Vec<TrafficDeltaItem>,
+        mut samples: Drains,
         now: i64,
         drain: Drain,
     ) -> Result<FlushOutcome, RuntimeError> {
-        let (seq_id, durable) =
-            match self
-                .wal
-                .append_samples(&self.config.node_id.to_string(), &items, now)
-            {
-                Ok(appended) => appended,
-                Err(error) => {
-                    self.sampler.retain_uncommitted(items);
-                    if matches!(drain, Drain::Full { hint: true }) {
-                        self.early_flush.store(true, Ordering::Release);
-                    }
-                    return Err(RuntimeError::Wal(error));
+        let (seq_id, durable) = match self.wal.append_drains(
+            &self.config.node_id.to_string(),
+            &samples.items,
+            &samples.cuts,
+            now,
+        ) {
+            Ok(appended) => appended,
+            Err(error) => {
+                self.sampler.retain_uncommitted(samples);
+                if matches!(drain, Drain::Full { hint: true }) {
+                    self.early_flush.store(true, Ordering::Release);
                 }
-            };
-        if durable < items.len() {
-            items.drain(..durable);
-            self.sampler.retain_uncommitted(items);
+                return Err(RuntimeError::Wal(error));
+            }
+        };
+        if durable < samples.items.len() {
+            samples.discard_prefix(durable);
+            self.sampler.retain_uncommitted(samples);
             if matches!(drain, Drain::Full { hint: true }) {
                 self.early_flush.store(true, Ordering::Release);
             }
@@ -231,7 +233,7 @@ impl AgentRuntime {
             cadence.sampled = match drain {
                 Drain::Selected => cadence
                     .sampled
-                    .saturating_add(crate::telemetry::sample_bytes(items.iter())),
+                    .saturating_add(crate::telemetry::sample_bytes(samples.items.iter())),
                 Drain::Full { .. } => 0,
             };
         }
@@ -270,8 +272,14 @@ impl AgentRuntime {
     #[must_use]
     pub fn collect_metrics(&self, now: i64) -> NodeMetrics {
         let (tcp, udp) = self.registry.active_counts();
-        self.system
-            .collect_with_sessions(&self.config.node_id.to_string(), tcp, udp, now)
+        let mut sample =
+            self.system
+                .collect_with_sessions(&self.config.node_id.to_string(), tcp, udp, now);
+        if let Some(snapshot) = self.store.current() {
+            sample.config_version = snapshot.config_version;
+            sample.rule_rates = self.rates.collect(&snapshot.rules, &self.registry);
+        }
+        sample
     }
 
     pub fn send_metrics(&self, now: i64) -> NodeMetrics {

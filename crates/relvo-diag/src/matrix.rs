@@ -19,6 +19,9 @@ use crate::tcping::TcpingProbe;
 /// so this is a current-matrix view, not a per-leg history.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MatrixStats {
+    pub min_ms: f64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
     pub p95_ms: f64,
     pub jitter_ms: f64,
     pub samples: usize,
@@ -67,6 +70,9 @@ pub fn stats_over<'a>(
         successive.iter().sum::<f64>() / successive.len() as f64
     };
     MatrixStats {
+        min_ms: latencies.first().copied().unwrap_or_default(),
+        avg_ms: latencies.iter().sum::<f64>() / latencies.len().max(1) as f64,
+        max_ms: latencies.last().copied().unwrap_or_default(),
         p95_ms,
         jitter_ms,
         samples,
@@ -199,6 +205,9 @@ mod tests {
         // Reachable latencies in window {10,20,40}: p95 nearest-rank = 40;
         // jitter = mean(|20-10|, |40-20|) = 15; loss = 1/4.
         assert_eq!(stats.samples, 4);
+        assert_eq!(stats.min_ms, 10.0);
+        assert_eq!(stats.avg_ms, 70.0 / 3.0);
+        assert_eq!(stats.max_ms, 40.0);
         assert_eq!(stats.p95_ms, 40.0);
         assert_eq!(stats.jitter_ms, 15.0);
         assert_eq!(stats.loss_ratio, 0.25);
@@ -210,6 +219,9 @@ mod tests {
         assert_eq!(
             empty,
             MatrixStats {
+                min_ms: 0.0,
+                avg_ms: 0.0,
+                max_ms: 0.0,
                 p95_ms: 0.0,
                 jitter_ms: 0.0,
                 samples: 0,

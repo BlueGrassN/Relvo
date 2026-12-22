@@ -1,3 +1,4 @@
+import { useSiteIdentity } from './siteIdentity';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router';
@@ -31,6 +32,7 @@ export interface AppShellProps {
 export function AppShell({ navItems, baseNavIds }: AppShellProps) {
   const { t } = useTranslation('common');
   const { me } = useSession();
+  const identity = useSiteIdentity();
   const location = useLocation();
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
@@ -58,9 +60,9 @@ export function AppShell({ navItems, baseNavIds }: AppShellProps) {
     : path === '/account/security' ? t('nav.account') : t('app.notFoundTitle');
   useEffect(() => {
     const title = document.title;
-    document.title = label + ' · ' + (getBootConfig().siteTitle || 'Relvo');
+    document.title = label + ' · ' + (identity?.name || getBootConfig().siteTitle || 'Relvo');
     return () => { document.title = title; };
-  }, [label]);
+  }, [label, identity]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

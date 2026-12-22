@@ -55,6 +55,20 @@ pub(super) async fn handle_envelope(
     resume_local: &mut Option<super::ResumeState>,
     session_epoch: &mut String,
 ) -> Result<(), ConnError> {
+    if *phase == Phase::Steady
+        && envelope.payload.is_none()
+        && let Some(client) = control.identity.flow.get()
+        && crate::flow::dispatch(client.as_ref(), &envelope)
+    {
+        return Ok(());
+    }
+    if *phase == Phase::Steady
+        && envelope.payload.is_none()
+        && let Some(client) = control.identity.inspection.get()
+        && crate::inspection::dispatch(client.as_ref(), &envelope)
+    {
+        return Ok(());
+    }
     let payload = envelope.payload.clone().ok_or(ConnError::Transport)?;
     match payload {
         Payload::Challenge(challenge) => {
@@ -183,7 +197,12 @@ pub(super) async fn handle_envelope(
             control.identity.receive_extension(&envelope);
             let local = control.resume.resume_state();
             let session = control.probes.as_ref().map(|probes| probes.begin());
-            let envelope = resume_envelope(&local, session);
+            let mut envelope = resume_envelope(&local, session);
+            if let (Some(target), Some(Payload::ResumeCheck(check))) =
+                (control.crl_target(), envelope.payload.as_mut())
+            {
+                target.bind_resume(check);
+            }
             *resume_local = Some(local);
             send_envelope(ws, &envelope).await?;
             *phase = Phase::AwaitingResume;
@@ -193,20 +212,28 @@ pub(super) async fn handle_envelope(
             control.identity.receive_extension(&envelope);
             Ok(())
         }
+        Payload::ErrorDetail(error)
+            if *phase == Phase::AwaitingResume && error.code == "snapshot_unavailable" =>
+        {
+            // The hub leaves the socket open. Neither heartbeats nor the
+            // steady-state snapshot retry can run before the initial resume.
+            // Reconnect with backoff and leave queued reports untouched.
+            tracing::warn!("initial snapshot unavailable, retrying control connection");
+            Err(ConnError::Transport)
+        }
         Payload::UpToDate(up_to_date) => {
-            if *phase == Phase::AwaitingResume {
-                let decision = decide_up_to_date(
-                    resume_local.as_ref().ok_or(ConnError::Transport)?,
-                    &up_to_date,
-                );
-                control.handler.on_envelope(envelope).await;
-                if decision == ResumeDecision::Mismatch {
-                    return Err(ConnError::Auth("up-to-date version mismatch"));
-                }
-                *phase = Phase::Steady;
-            } else {
-                control.handler.on_envelope(envelope).await;
+            if *phase != Phase::AwaitingResume {
+                tracing::warn!("ignoring unsolicited up-to-date reply");
+                return Ok(());
             }
+            let local = resume_local.as_ref().ok_or(ConnError::Transport)?;
+            if decide_up_to_date(local, &up_to_date) == ResumeDecision::Mismatch
+                || !local.cluster_epoch.is_empty() && local.cluster_epoch != *session_epoch
+            {
+                return Err(ConnError::Auth("up-to-date version mismatch"));
+            }
+            sync(control, envelope, session_epoch).await?;
+            *phase = Phase::Steady;
             Ok(())
         }
         Payload::EndpointsUpdate(update) => {
@@ -300,10 +327,11 @@ pub(super) async fn handle_envelope(
             "diagnostic before snapshot synchronization",
         )),
         Payload::SignedDeltaBatch(_) | Payload::FullSnapshot(_) => {
-            if *phase == Phase::AwaitingResume {
-                *phase = Phase::Steady;
+            if !matches!(phase, Phase::AwaitingResume | Phase::Steady) {
+                return Err(ConnError::Auth("snapshot before authentication"));
             }
-            control.handler.on_envelope(envelope).await;
+            sync(control, envelope, session_epoch).await?;
+            *phase = Phase::Steady;
             Ok(())
         }
         _ => {
@@ -311,6 +339,18 @@ pub(super) async fn handle_envelope(
             Ok(())
         }
     }
+}
+
+async fn sync(
+    control: &ControlLoop,
+    envelope: ControlEnvelope,
+    epoch: &str,
+) -> Result<(), ConnError> {
+    let ticket = control.reports.begin(epoch);
+    if !control.handler.on_sync(envelope, ticket).await {
+        return Err(ConnError::Transport);
+    }
+    Ok(())
 }
 
 fn parse_panel_key(hex_text: &str) -> Result<VerifyingKey, ConnError> {

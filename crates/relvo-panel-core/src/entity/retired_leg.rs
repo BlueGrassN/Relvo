@@ -1,4 +1,4 @@
-//! Only the most recent withdrawal of each local ingress, relay or egress position.
+//! Latest withdrawal and still billable former group assignments per local position.
 //! No live route FK, so a later hard delete cannot erase pending attribution.
 use sea_orm::entity::prelude::*;
 
@@ -12,6 +12,8 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub leg_role: String,
     pub workspace_id: Uuid,
+    pub group_id: Option<Uuid>,
+    pub previous_groups: Option<Json>,
     pub replaced_at: DateTimeUtc,
 }
 

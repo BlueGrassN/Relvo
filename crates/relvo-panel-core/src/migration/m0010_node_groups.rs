@@ -7,7 +7,7 @@ use relvo_schema::{integer, integer_null};
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::schema::{
     big_integer, big_integer_null, boolean, json, json_null, pk_uuid, string, string_null,
-    timestamp_with_time_zone_null, uuid_null,
+    timestamp_with_time_zone_null, uuid, uuid_null,
 };
 
 pub struct M0010NodeGroups;
@@ -43,6 +43,7 @@ impl MigrationTrait for M0010NodeGroups {
                             .take(),
                     )
                     .col(boolean("allow_private_targets"))
+                    .col(json_null("source_policy"))
                     .to_owned(),
             )
             .await?;
@@ -86,10 +87,47 @@ impl MigrationTrait for M0010NodeGroups {
             )
             .await?;
 
+        manager
+            .create_table(
+                Table::create()
+                    .table("node_user_rate")
+                    .col(uuid("node_id"))
+                    .col(uuid("user_id"))
+                    .col(big_integer("upload_bps"))
+                    .col(big_integer("download_bps"))
+                    .primary_key(
+                        Index::create()
+                            .name("pk_node_user_rate")
+                            .table("node_user_rate")
+                            .col(Alias::new("node_id"))
+                            .col(Alias::new("user_id")),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_user_rate_node")
+                            .from("node_user_rate", Alias::new("node_id"))
+                            .to("node", Alias::new("id"))
+                            .on_update(ForeignKeyAction::Cascade)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .foreign_key(
+                        ForeignKey::create()
+                            .name("fk_user_rate_user")
+                            .from("node_user_rate", Alias::new("user_id"))
+                            .to("user", Alias::new("id"))
+                            .on_update(ForeignKeyAction::Cascade)
+                            .on_delete(ForeignKeyAction::Cascade),
+                    )
+                    .to_owned(),
+            )
+            .await?;
         Ok(())
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(Table::drop().table("node_user_rate").if_exists().to_owned())
+            .await?;
         manager
             .drop_table(Table::drop().table("node").if_exists().to_owned())
             .await?;

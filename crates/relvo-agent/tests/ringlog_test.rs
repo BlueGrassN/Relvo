@@ -11,6 +11,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 fn record(ts: i64, level: Level, message: &str) -> RingLogRecord {
     RingLogRecord {
         timestamp_unix: ts,
+        route_id: None,
         level,
         target: "ringlog_test".to_owned(),
         message: message.to_owned(),
@@ -124,4 +125,24 @@ fn global_buffer_is_shared_and_bounded() {
     assert!(global.len() > before || global.len() == 512);
     let hits = global.entries_since(Some(1), Some(Level::INFO), 0);
     assert!(hits.iter().any(|r| r.message == "global-probe"));
+}
+
+#[test]
+fn structured_route_filter_precedes_tail_and_ignores_forged_message() {
+    let buffer = Arc::new(RingBuffer::default());
+    let subscriber = tracing_subscriber::registry().with(RingLogLayer::with_buffer(buffer.clone()));
+    let route = uuid::Uuid::new_v4();
+    let other = uuid::Uuid::new_v4();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::warn!(route_id = %route, "earlier");
+        tracing::error!(rule_id = %route, "latest");
+        tracing::error!("forged rule_id={route}");
+        tracing::error!(rule_id = %route, route_id = %other, "ambiguous");
+        tracing::warn!(rule_id = %other, "different");
+    });
+    let entries = buffer.filtered_entries(None, Some(Level::WARN), 1, Some(route));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].route_id, Some(route));
+    assert!(entries[0].message.starts_with("latest"));
+    assert_eq!(buffer.filtered_entries(None, None, 0, Some(other)).len(), 1);
 }

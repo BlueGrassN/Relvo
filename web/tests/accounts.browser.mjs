@@ -96,7 +96,7 @@ test('invite-only creation and session lookup, with no retained code, public ent
   await shortcut();
   await wait('document.querySelector(".rv-palette input:focus")');
   await send('Input.insertText', { text: '新建邀请' });
-  await wait('document.querySelectorAll("[cmdk-item]").length === 1');
+  await wait('document.querySelectorAll("[cmdk-list][aria-busy=false] [cmdk-item]").length === 1');
   await press('Enter');
   await wait('document.querySelector("dialog .rv-panel-foot .rv-primary")');
   assert.equal(await evaluate('window.issued'), 1);

@@ -23,7 +23,7 @@ import { canOpenPage } from './pageAccess';
 import { LoadingRedirect, PageLoading } from './PageLoading';
 import { RouteBoundary } from './RouteBoundary';
 import { FEATURE_PLUGINS } from './featurePlugins';
-import { dedupePluginsById, mergePlugins, RouteTransportContext, RouteTargetContext, RouteWizardSlotsContext, type RelvoNavItem, type RelvoPlugin } from './plugins';
+import { dedupePluginsById, mergePlugins, RoutePathContext, RouteTransportContext, RouteTargetContext, RouteWizardSlotsContext, type RelvoNavItem, type RelvoPlugin } from './plugins';
 import { ThemeContext, useThemePreference } from './theme';
 
 initI18n();
@@ -53,7 +53,7 @@ export interface RelvoAppProps {
   plugins?: RelvoPlugin[];
   /**
    * Capabilities granted by the host. When provided, it wins verbatim
-   * (web-pro/tests embed); when omitted, the shell fetches
+   * (embedded applications and tests); when omitted, the shell fetches
    * `GET /capabilities` after sign-in and fails closed to `[]` on
    * error/absence. Plugin nav items and routes declaring a
    * `requiredCapability` outside the effective list are not rendered.
@@ -71,6 +71,7 @@ function PanelsHost({ panels }: { panels: ComponentType[] }) {
 function ShellRoutes({ plugins }: { plugins: RelvoPlugin[] }) {
   const { capabilities, me, status } = useSession();
   const merged = useMemo(() => mergePlugins(plugins, capabilities), [plugins, capabilities]);
+  const pathOptions = useMemo(() => ({ pathEditor: merged.routePathEditor, maxHops: merged.routeHopLimit }), [merged]);
   const allNavItems = useMemo(() => {
     const pages = new Set(['/dashboard', '/settings', '/users', ...merged.routes.map(r => r.path)]);
     return [...BASE_NAV_ITEMS, ...merged.navItems].filter(item =>
@@ -85,6 +86,7 @@ function ShellRoutes({ plugins }: { plugins: RelvoPlugin[] }) {
 
   return (
     <RouteTransportContext.Provider value={merged.routeTransports}>
+    <RoutePathContext.Provider value={pathOptions}>
     <RouteTargetContext.Provider value={merged.routeTargetEditor}>
     <RouteWizardSlotsContext.Provider value={merged.routeWizardSlots}>
       <Routes>
@@ -119,6 +121,7 @@ function ShellRoutes({ plugins }: { plugins: RelvoPlugin[] }) {
       </Routes>
     </RouteWizardSlotsContext.Provider>
     </RouteTargetContext.Provider>
+    </RoutePathContext.Provider>
     </RouteTransportContext.Provider>
   );
 }

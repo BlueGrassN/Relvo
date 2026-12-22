@@ -66,14 +66,18 @@ async fn periodic_low_flow_keeps_adjacent_hours_across_compact_restart_replay_an
     let wal = before.runtime.wal();
     assert_eq!(wal.pending_count(), 2);
     let compact = before.runtime.compact_wal(H + 4201).await.unwrap();
-    assert_eq!(compact.merged_batches, 2);
-    let seq = compact.new_seq_id.unwrap();
-    let [report]: [_; 1] = wal.pending().try_into().unwrap();
-    assert_eq!(report.seq_id, seq);
-    assert_eq!(report.items.len(), 2);
+    assert_eq!(compact.packed_slots, 1);
+    assert_eq!(wal.pending_count(), 1);
+    let reports = wal.pending();
+    assert_eq!(reports.len(), 2);
+    let seq = reports[0].seq_id;
+    assert_eq!(reports[1].seq_id, seq + 1);
+    assert_eq!(reports[0].reported_at_unix, H + 3599);
+    assert_eq!(reports[1].reported_at_unix, H + 3600);
+    assert!(reports.iter().all(|r| r.items.len() == 1));
     for (item, hour, inbound, outbound) in [
-        (&report.items[0], H + 3599, 65_536, 13),
-        (&report.items[1], H + 3600, 98_304, 17),
+        (&reports[0].items[0], H + 3599, 65_536, 13),
+        (&reports[1].items[0], H + 3600, 98_304, 17),
     ] {
         assert_eq!(
             (&*item.rule_id, &*item.user_id, item.leg_role),
@@ -95,12 +99,12 @@ async fn periodic_low_flow_keeps_adjacent_hours_across_compact_restart_replay_an
     drop(before);
 
     let after = reopen(&dir, &signing, 8);
-    assert_eq!(after.runtime.wal().pending(), vec![report.clone()]);
+    assert_eq!(after.runtime.wal().pending(), reports);
     after.link.set_connected(true, H + 7200);
     assert_eq!(after.runtime.resend_pending().await.unwrap(), 1);
     assert!(after.runtime.wal().is_sent(seq));
     assert!(after.sink.lock().unwrap().iter().any(
-        |env| matches!(&env.payload, Some(Payload::TrafficBatchReport(sent)) if sent == &report)
+        |env| matches!(&env.payload, Some(Payload::TrafficPageFrame(sent)) if sent.unpack().unwrap().reports == reports)
     ));
     let ack = |n| TrafficBatchAck {
         seq_id: seq,
@@ -108,13 +112,13 @@ async fn periodic_low_flow_keeps_adjacent_hours_across_compact_restart_replay_an
         ..Default::default()
     };
     assert!(!after.runtime.on_traffic_ack(&ack(1)).unwrap());
-    assert_eq!(after.runtime.wal().pending(), vec![report]);
+    assert_eq!(after.runtime.wal().pending(), reports);
     assert!(after.runtime.on_traffic_ack(&ack(2)).unwrap());
     assert!(!after.runtime.on_traffic_ack(&ack(2)).unwrap());
     drop(after);
     let wal = TrafficWal::open(dir.join("traffic.wal"), WalConfig::default()).unwrap();
     assert_eq!(wal.pending_count(), 0);
-    assert!(wal.next_seq_id() > seq);
+    assert_eq!(wal.next_seq_id(), seq + 2);
 }
 
 #[tokio::test]
@@ -214,15 +218,17 @@ fn compaction_preserves_sample_time_independently_of_report_time() {
         let item = super::wal_item(RULE_A, ingress, bytes, time);
         wal.append_batch(LOCAL, vec![item], H + 7300).unwrap();
     }
-    assert_eq!(wal.compact(H + 10_000).unwrap().merged_batches, 3);
+    assert_eq!(wal.compact(H + 10_000).unwrap().packed_slots, 2);
     drop(wal);
     let wal = TrafficWal::open(path, WalConfig::default()).unwrap();
-    let [report]: [_; 1] = wal.pending().try_into().unwrap();
-    assert_eq!(report.reported_at_unix, H + 10_000);
+    assert_eq!(wal.pending_count(), 1);
+    let reports = wal.pending();
+    assert_eq!(reports.len(), 3);
+    assert!(reports.iter().all(|r| r.reported_at_unix == H + 7300));
     assert_eq!(
-        report
-            .items
-            .iter()
+        reports
+            .into_iter()
+            .flat_map(|r| r.items)
             .map(|item| (item.period_hour_unix, item.raw_in))
             .collect::<Vec<_>>(),
         vec![(H + 3500, 7), (H + 3601, 11), (H + 7201, 13)]
@@ -255,9 +261,10 @@ fn oversized_hourly_merge_keeps_original_sequences_and_can_reopen() {
     let original = wal.pending();
     let next = wal.next_seq_id();
     let old_file = std::fs::read(&path).unwrap();
-    // Both eligible single-item frames fit separately, but not as one
-    // report. A failed rewrite could otherwise poison the next startup.
-    assert_eq!(wal.compact(H + 10_000).unwrap().merged_batches, 0);
+    // Both eligible single-item frames fit separately. Their total
+    // encoded size exceeds the configured short-run packing limit.
+    // An invalid rewrite could otherwise poison the next startup.
+    assert_eq!(wal.compact(H + 10_000).unwrap().packed_slots, 0);
     assert_eq!(std::fs::read(&path).unwrap(), old_file);
     assert_eq!(wal.pending(), original);
     assert_eq!(wal.next_seq_id(), next);
@@ -347,6 +354,8 @@ async fn acknowledged_quota_reports_only_the_selected_rule_and_preserves_the_sha
         accepted_items,
         accelerated_rule_ids: vec![RULE_A.to_owned()],
         quota_near_limit: true,
+        remaining_bytes: None,
+        cumulative_accounting: false,
     };
     a.raw_in.add(7);
     b.raw_in.add(9);
@@ -433,6 +442,8 @@ async fn only_active_metered_rules_can_trigger_the_lower_payload_threshold() {
             accepted_items: 1,
             accelerated_rule_ids: vec![RULE_A.to_owned()],
             quota_near_limit: false,
+            remaining_bytes: None,
+            cumulative_accounting: false,
         })
         .unwrap()
     );

@@ -59,23 +59,30 @@ pub(super) fn intersect(left: &Intervals, right: &Intervals) -> Intervals {
     normalize(out)
 }
 
-pub(super) fn subtract(base: &Intervals, subs: &Intervals) -> Intervals {
-    let mut out = base.clone();
-    for &(ss, se) in subs {
-        let mut next: Intervals = Vec::new();
-        for &(s, e) in &out {
-            if se < s || ss > e {
-                next.push((s, e));
-                continue;
+/// Both operands are normalized port ranges. Advance each cut at most
+/// once, even when the pool is fragmented by thousands of individual binds.
+pub(super) fn subtract(base: &[(u32, u32)], subs: &[(u32, u32)]) -> Intervals {
+    let mut out = Vec::new();
+    let mut next = 0;
+    for &(start, end) in base {
+        let mut cursor = start;
+        while let Some(&(lo, hi)) = subs.get(next) {
+            if lo > end {
+                break;
             }
-            if s < ss {
-                next.push((s, ss - 1));
+            if lo > cursor {
+                out.push((cursor, lo - 1));
             }
-            if se < e {
-                next.push((se + 1, e));
+            cursor = cursor.max(hi.saturating_add(1));
+            if hi >= end {
+                // A single exclusion can also cover the following block.
+                break;
             }
+            next += 1;
         }
-        out = normalize(next);
+        if cursor <= end {
+            out.push((cursor, end));
+        }
     }
     out
 }
@@ -95,4 +102,27 @@ pub(super) fn contains_range(pool: &Intervals, start: u32, end: u32) -> bool {
         }
     }
     cursor > end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Intervals, normalize, subtract};
+
+    #[test]
+    fn fragmented_port_sets_match_individual_membership() {
+        let ports = |mask: u8| -> Intervals {
+            normalize(
+                (0..8)
+                    .filter(|i| mask & (1 << i) != 0)
+                    .map(|i| (65_528 + i, 65_528 + i))
+                    .collect(),
+            )
+        };
+        let sets: Vec<_> = (0..=u8::MAX).map(ports).collect();
+        for (base, pool) in sets.iter().enumerate() {
+            for (excluded, cuts) in sets.iter().enumerate() {
+                assert_eq!(subtract(pool, cuts), sets[base & !excluded]);
+            }
+        }
+    }
 }

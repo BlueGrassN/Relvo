@@ -1,6 +1,8 @@
 import { inventoryPages, MAX_NODES, membershipRows } from './console/inventory';
 import { apiRequest, getWithQuery, type PageQuery, type PageResponse } from '../../api/request';
+import type { components } from '../../api/generated';
 import type { JsonValue, NodeGroupMemberDto, NodeGroupMultiplierMode, NodeOrigin } from '../nodes/dto';
+import type { ProxyProtoMode, OutboundProxyProto } from './proxyProtocol';
 import type { ApiErrorBody } from '../../api/client';
 
 /**
@@ -11,8 +13,8 @@ import type { ApiErrorBody } from '../../api/client';
  * `dto/route_parts.rs`, `dto/enums.rs`, `dto/quota.rs`, `dto/billing.rs`,
  * `dto/envelope.rs`, `dto/node.rs`; handlers in `routes/routes.rs`,
  * `routes/routes/batch.rs`, `routes/traffic/query.rs`, `routes/quotas.rs`.
- * `src/api/generated.ts` types the paths but leaves every body
- * `content?: never`. The shared request adapter handles the wire cast.
+ * Use generated response types where available. The shared request adapter
+ * handles operations whose OpenAPI definitions omit the request body.
  *
  * Lifecycle action disposition (verified against generated paths AND
  * landed handlers): suspend/resume (`POST .../suspend|resume`, empty
@@ -29,17 +31,14 @@ export type TunnelDirection = 'forward' | 'reverse';
 export type DnsPolicy = 'prefer_v4' | 'prefer_v6' | 'v4_only' | 'v6_only';
 export type CutoffMode = 'hard_cut' | 'graceful_drain';
 export type ResetCycle = 'none' | 'monthly' | 'rolling_30d';
-/** Inbound PROXY protocol (`dto/enums.rs` ProxyProtoMode) — disjoint from outbound values by design. */
-export type ProxyProtoMode = 'off' | 'auto_accept' | 'v1_only' | 'v2_only';
-/** Outbound PROXY protocol (`dto/enums.rs` OutboundProxyProto). */
-export type OutboundProxyProto = 'off' | 'tcp_stream' | 'udp_dgram' | 'auto';
-export type RouteLifecycleState = 'active' | 'suspended' | 'expired_suspended' | 'quota_exceeded' | 'suspended_pro';
-export type SyncState = 'synced' | 'pending' | 'failed';
+export type { ProxyProtoMode, OutboundProxyProto } from './proxyProtocol';
+export type RouteLifecycleState = 'active' | 'suspended' | 'expired_suspended' | 'quota_exceeded' | 'suspended_extension';
+export type SyncState = 'pending' | 'received' | 'bound' | 'synced' | 'failed';
 export type BatchMode = 'atomic' | 'best_effort';
 export type BucketType = 'minute' | 'hour' | 'day';
 export type { NodeGroupMemberDto, NodeGroupMultiplierMode, NodeOrigin } from '../nodes/dto';
 
-/** Mirror of backend `HopDto` (`dto/route_parts.rs`); secrets are input-only. */
+/** Read model. An existing assignment may be visible without being writable. */
 export interface HopDto {
   hop_index: number;
   node_id: string;
@@ -48,11 +47,12 @@ export interface HopDto {
   via_endpoint: string;
   server_name: string;
   pinned_spki_sha256: string;
-  tunnel_credential?: string;
   origin: NodeOrigin;
   grant_id?: string;
-  proof?: string;
 }
+
+export type HopView = HopDto;
+export type HopWrite = Omit<HopDto, 'origin' | 'grant_id'> & { origin: 'local' };
 
 /** Mirror of backend `TargetDto`. */
 export interface TargetDto {
@@ -71,6 +71,8 @@ export interface GuardDto {
   src_deny_cidrs: string[];
   require_tls: boolean;
   block_plain_http: boolean;
+  reject_empty_sni?: boolean;
+  allow_http_websocket?: boolean;
   peek_timeout_ms: number;
   max_concurrent_conns: number;
   max_concurrent_per_ip: number;
@@ -101,7 +103,7 @@ export interface RouteCreateRequest {
   matcher_value: string;
   port_map_mode: PortMapMode;
   direction: TunnelDirection;
-  hops: HopDto[];
+  hops: HopWrite[];
   targets: TargetDto[];
   dns_policy: DnsPolicy;
   listen_ip_override?: string;
@@ -115,6 +117,7 @@ export interface RouteCreateRequest {
   rate_limit: RateLimitDto;
   cutoff_mode_override?: CutoffMode;
   multiplier_override_bps?: number;
+  confirm_free_rate?: boolean;
   traffic_limit_bytes?: number;
   traffic_reset_cycle: ResetCycle;
   traffic_alert_pct?: number;
@@ -137,14 +140,18 @@ export type RouteUpdateRequest = {
   expected_config_revision?: string;
 };
 
+export type RouteManagement = components['schemas']['RouteResponse']['management'];
+
 /** Mirror of backend `RouteResponse`. */
-export interface RouteResponse extends RouteCreateRequest {
+export interface RouteResponse extends Omit<RouteCreateRequest, 'confirm_free_rate' | 'hops'> {
+  readonly management?: RouteManagement;
+  ingress_public_addrs?: string[];
   id: string;
   config_revision?: string;
   lifecycle_state: RouteLifecycleState;
   traffic_used_bytes: number;
   traffic_reset_at?: string | null;
-  hops: HopDto[];
+  hops: HopView[];
 }
 
 /** Mirror of backend `RouteNodeStatusResponse`. */
@@ -154,6 +161,9 @@ export interface RouteNodeStatusResponse {
   state: SyncState;
   last_error?: string | null;
   applied_version: number;
+  reported_version?: number;
+  desired_version?: number;
+  config_revision?: string;
   updated_at: string;
   actual_listen_port?: number | null;
 }
@@ -189,7 +199,8 @@ export interface BatchRoutesResponse {
 export type { PageQuery, PageResponse } from '../../api/request';
 
 /** Route list query: landed `RouteListQuery` = PageQuery + optional workspace filter. */
-export interface RouteListQuery extends PageQuery {
+export type RouteFilters = { protocol?: Protocol; lifecycle_state?: RouteLifecycleState };
+export interface RouteListQuery extends PageQuery, RouteFilters {
   workspace_id?: string;
 }
 
@@ -222,6 +233,7 @@ export interface NodeResponse {
   id: string;
   name: string;
   status: string;
+  expires_at?: string | null;
   origin?: NodeOrigin;
   peer_grant_id?: string | null;
   tunnel_endpoint?: JsonValue;
@@ -235,6 +247,14 @@ export function listRoutes(query: RouteListQuery, signal?: AbortSignal): Promise
 }
 export function getRoute(id: string): Promise<RouteResponse> {
   return apiRequest('GET', `/api/v1/routes/${id}`, undefined);
+}
+export type RoutePreviewResponse = components['schemas']['RoutePreviewResponse'];
+
+export function previewCreateRoute(body: RouteCreateRequest): Promise<RoutePreviewResponse> {
+  return apiRequest('POST', '/api/v1/routes/preview', { body });
+}
+export function previewUpdateRoute(id: string, body: RouteUpdateRequest): Promise<RoutePreviewResponse> {
+  return apiRequest('POST', `/api/v1/routes/${encodeURIComponent(id)}/preview`, { body });
 }
 export function createRoute(body: RouteCreateRequest): Promise<RouteResponse> {
   return apiRequest('POST', '/api/v1/routes', { body });

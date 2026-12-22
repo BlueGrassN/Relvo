@@ -102,8 +102,7 @@ impl Fixture {
             let hops = if scheme.is_empty() {
                 json!([])
             } else {
-                json!([{"hop_index":0, "node_id":egress, "scheme":scheme, "endpoint":"exit.example:9242",
-                     "grant_id":Uuid::new_v4(), "proof": "a0".repeat(64)}])
+                json!([{"hop_index":0, "node_id":egress, "scheme":scheme, "endpoint":"exit.example:9242"}])
             };
             let request = serde_json::from_value(json!({
                 "workspace_id":ws, "ingress_group_id":inng, "protocol":"tcp",
@@ -111,7 +110,29 @@ impl Fixture {
                 "targets":[{"host":"target.example","port":443}]
             }))
             .unwrap();
-            ids.push(service.create(&request, None).await.unwrap().id);
+            // The local route and its authority-owned credential become
+            // visible together. Ordinary route input never supplies a lease.
+            let tx = relvo_panel_core::services::route::peer::begin(&db)
+                .await
+                .unwrap();
+            let pending = service.create_in(&tx, &request).await.unwrap();
+            let saved = pending.model();
+            ids.push(saved.id);
+            if !scheme.is_empty() {
+                let mut hops = saved.hops_json.clone();
+                hops[0]["grant_id"] = json!(Uuid::new_v4());
+                hops[0]["proof"] = json!("a0".repeat(64));
+                route::ActiveModel {
+                    id: Set(saved.id),
+                    hops_json: Set(hops),
+                    ..Default::default()
+                }
+                .update(&tx)
+                .await
+                .unwrap();
+            }
+            tx.commit().await.unwrap();
+            service.publish_operation(pending, None).await;
         }
         Self {
             db,

@@ -13,6 +13,9 @@ export function RuleName({ rule }: { rule: RouteResponse }) {
       <span className="min-w-0">
         <span className="block font-semibold">{rule.remark || t('list.portName', { port: rule.listen_port_start })}</span>
         <span className="block text-xs text-muted-foreground">{t(`protocol.${rule.protocol}`)}</span>
+        {!!rule.tags?.length && <bdi title={rule.tags.join(' · ')} className="max-w-28 truncate text-xs text-accent">
+          #{rule.tags[0]}{rule.tags.length > 1 ? ' +' + (rule.tags.length - 1) : ''}
+        </bdi>}
       </span>
     </span>
   );
@@ -23,6 +26,7 @@ export function RuleState({ rule }: { rule: RouteResponse }) {
   return (
     <span className="rv-badge rt-state" data-state={rule.lifecycle_state}>
       {t(`lifecycle.${rule.lifecycle_state}`)}
+      {rule.multiplier_override_bps === 0 && <> · {t('billingPreview.free')}</>}
     </span>
   );
 }

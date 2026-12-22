@@ -78,10 +78,18 @@ impl MigrationTrait for M0031Rollups {
             )
             .await?;
 
-        Ok(())
+        create_interface_rollups(manager).await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .drop_table(
+                Table::drop()
+                    .table("node_interface_rollup")
+                    .if_exists()
+                    .to_owned(),
+            )
+            .await?;
         manager
             .drop_table(
                 Table::drop()
@@ -95,4 +103,53 @@ impl MigrationTrait for M0031Rollups {
             .await?;
         Ok(())
     }
+}
+
+async fn create_interface_rollups(manager: &SchemaManager<'_>) -> Result<(), DbErr> {
+    // OS counters have no billing or workspace semantics. Keep them
+    // separate even when the node has no forwarding rules at all.
+    manager
+        .create_table(
+            Table::create()
+                .table("node_interface_rollup")
+                .if_not_exists()
+                .col(uuid("node_id"))
+                .col(string("bucket_type"))
+                .col(timestamp_with_time_zone("bucket_start"))
+                .primary_key(
+                    Index::create()
+                        .name("pk_node_interface_rollup")
+                        .table("node_interface_rollup")
+                        .col(Alias::new("node_id"))
+                        .col(Alias::new("bucket_type"))
+                        .col(Alias::new("bucket_start")),
+                )
+                .col(big_integer("rx_bytes"))
+                .col(big_integer("tx_bytes"))
+                .col(big_integer("observed_seconds"))
+                .col(big_integer("first_sample"))
+                .col(big_integer("last_sample"))
+                .foreign_key(
+                    ForeignKey::create()
+                        .name("fk_node_interface_rollup_node_id")
+                        .from("node_interface_rollup", Alias::new("node_id"))
+                        .to("node", Alias::new("id"))
+                        .on_update(ForeignKeyAction::Cascade)
+                        .on_delete(ForeignKeyAction::Cascade),
+                )
+                .to_owned(),
+        )
+        .await?;
+    manager
+        .create_index(
+            Index::create()
+                .if_not_exists()
+                .name("idx_node_interface_retention")
+                .table("node_interface_rollup")
+                .col(Alias::new("bucket_type"))
+                .col(Alias::new("bucket_start"))
+                .to_owned(),
+        )
+        .await?;
+    Ok(())
 }

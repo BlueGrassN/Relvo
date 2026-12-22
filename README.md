@@ -25,7 +25,11 @@
 
 ## 一键安装
 
-在运行 **Linux AMD64 或 ARM64** 的面板主机上，以 root 身份执行以下命令。安装脚本会自动识别架构，下载并校验最新正式版，然后启动面板。
+[v0.2.0 更新说明](docs/releases/v0.2.0.md)
+
+> **正在使用 v0.1.0？** v0.2.0 的控制协议从 2 升至 5，两个版本的面板和 Agent 不能混用。请先验证完整备份，再用空数据库和独立目录全新部署，重新注册节点。请勿在旧实例上直接运行下方命令。详见[切换与回滚指南](deploy/UPGRADING.md)。
+
+在全新的 **Linux AMD64 或 ARM64** 主机上以 root 身份执行以下命令。安装器需要 systemd、OpenRC 或 procd，会自动识别架构，下载最新稳定版面板，校验 SHA-256 后启动服务。也可以[从源码构建](https://relvo.boot.im/docs/community/#build)。
 
 ```sh
 curl -fsSL https://relvo.boot.im/install.sh | sh
@@ -42,15 +46,15 @@ curl -fsSL https://relvo.boot.im/install.sh | sh
 ### 连接你的服务
 
 - **端口转发**　将入口的 TCP 或 UDP 端口转发到指定服务。例如，将入口的 `23001` 端口转到网站的 `443` 端口。[创建第一条规则](https://relvo.boot.im/docs/community/#rule)
-- **域名分流**　多个 HTTPS 网站可以共用一个入口端口。Relvo 根据 TLS 握手中的域名选择目标，证书留在各自的源站。[配置同端口分流](https://relvo.boot.im/docs/community/#sni)
-- **加密隧道**　通过 TLS 或 WSS 串联入口、中转和出口节点，最多支持三跳。[选择转发路径](https://relvo.boot.im/docs/community/#routes)
-- **反向连接**　内网出口可以主动连接公网入口，无需在内网侧开放隧道监听端口。[接入内网服务](https://relvo.boot.im/docs/community/#reverse)
+- **按域名分流**　同一工作区内，多个单目标 TCP 直连规则可以共用一个入口地址和端口。Relvo 根据 TLS 握手中的精确域名选择目标，证书留在各自的源站。[配置同端口 SNI 分流](https://relvo.boot.im/docs/community/#sni)
+- **加密隧道**　通过 TLS、WSS 或 CDN-WSS 串联入口、中转和出口节点，最多支持三跳。[选择转发路径](https://relvo.boot.im/docs/community/#routes)
+- **反向连接**　内网出口可以通过单跳 TLS 主动连接公网入口，无需在内网侧开放隧道监听端口。[接入内网服务](https://relvo.boot.im/docs/community/#reverse)
 
 ### 管理节点与流量
 
-- **节点管理**　按用途分组，查看节点在线状态、规则同步进度和活跃连接。
+- **节点管理**　按用途分组，查看节点在线状态、规则同步进度和活跃连接。[检查入口和逐段延迟，测量隧道速度](docs/diagnostics.md)。
 - **限速与配额**　分别限制每条规则的上传、下载速率，按周期分配流量并查看用量趋势。
-- **规则迁移**　导入支持的 realm、gost 直连规则或 JSON、CSV 文件，预览确认后再保存。
+- **规则迁移**　支持 realm、GOST v3、Flux / FLVX、极光、NyanPass 和通用 JSON / CSV 的[部分直连规则格式](docs/import-examples.md)。预览确认后再保存。
 - **加密备份**　定时将备份发送至 S3、WebDAV 或 Telegram，支持恢复前校验。
 
 ---

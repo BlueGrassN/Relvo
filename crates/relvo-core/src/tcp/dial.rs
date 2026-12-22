@@ -7,7 +7,7 @@ use crate::guard::validate_resolved_endpoint;
 use crate::sockopt::connect_tcp;
 use crate::{CoreError, TargetEndpoint};
 use bytes::Bytes;
-use relvo_transport::proxy_proto::{ProxyProtoMode, encode_ppv1, encode_ppv2};
+use relvo_transport::proxy_proto::{ProxyProtoMode, encode_ppv1, encode_ppv2, wire_endpoints};
 use std::io;
 use std::net::SocketAddr;
 use tokio::io::AsyncWriteExt;
@@ -94,11 +94,14 @@ impl TcpModule {
         source: SocketAddr,
     ) -> Result<TcpStream, CoreError> {
         if self.config.outbound_proxy_mode != ProxyProtoMode::Off {
-            let destination = stream.peer_addr()?;
+            let (source, destination) = wire_endpoints(source, stream.peer_addr()?);
             let prefix = match self.config.outbound_proxy_mode {
                 ProxyProtoMode::V1Only => encode_ppv1(source, destination),
-                ProxyProtoMode::V2Only | ProxyProtoMode::AutoAccept => {
-                    encode_ppv2(source, destination)
+                ProxyProtoMode::V2Only => encode_ppv2(source, destination),
+                ProxyProtoMode::AutoAccept => {
+                    return Err(CoreError::PolicyDenied(
+                        "invalid outbound proxy mode".into(),
+                    ));
                 }
                 ProxyProtoMode::Off => Ok(Bytes::new()),
             }

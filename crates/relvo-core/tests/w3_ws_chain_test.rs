@@ -11,9 +11,7 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use relvo_core::dns::{DnsPolicy, DnsResolver};
 use relvo_core::guard::GuardModule;
 use relvo_core::tcp::{TcpConfig, TcpModule};
-use relvo_core::tunnel_server::{
-    EgressSocket, TunnelListener, TunnelPolicy, TunnelServerModule, TunnelStream, forward_connected,
-};
+use relvo_core::tunnel_server::{EgressSocket, TunnelStream, forward_connected};
 use relvo_core::{
     ConnectionContext, CoreError, ListenerConfig, ResolvedHop, RouteDecision, SessionAcceptor,
     TargetEndpoint, TargetSelector, TransportFactory, TunnelEndpoint,
@@ -194,33 +192,13 @@ fn hop_node(scheme: &str, node: Uuid) -> Uuid {
     }
 }
 
-struct RelayPolicy {
-    next: TunnelEndpoint,
-    port: u16,
-}
-
-impl TunnelPolicy for RelayPolicy {
-    fn relay(
-        &self,
-        peer: SocketAddr,
-        _peer_node_id: Option<Uuid>,
-        frame: &RvFrameHeader,
-    ) -> Option<(Uuid, &TunnelEndpoint)> {
-        assert!(peer.ip().is_loopback());
-        assert_eq!(frame.rule_id, RULE);
-        assert_eq!(frame.cmd, FrameCmd::TcpConnect);
-        assert_eq!(frame.target, format!("{HOST}:{}", self.port));
-        Some((hop_node(&self.next.scheme, FINAL_NODE), &self.next))
-    }
-}
-
 fn header(cmd: FrameCmd, port: u16, ttl: u8) -> RvFrameHeader {
     RvFrameHeader {
         flags: 0,
         rule_id: RULE,
         cmd,
         target: format!("{HOST}:{port}"),
-        remaining_hops: Vec::new(),
+        plan: None,
         hop_ttl: ttl,
         grant: None,
     }
@@ -241,36 +219,14 @@ async fn serve_final(
         .unwrap();
 }
 
-async fn tcp_chain(first: Link, last: Link) {
+async fn tcp_leg(link: Link) {
     let dns = UdpSocket::bind(BIND).await.unwrap();
     let dns_addr = dns.local_addr().unwrap();
     let (connected, mut origin) = tcp_pair().await;
     let port = origin.local_addr().unwrap().port();
-    let final_listener = last.listen.listen(&last.config()).await.unwrap();
-    let next = last.endpoint(final_listener.local_addr().unwrap());
-    let last_hop = hop(1, hop_node(&next.scheme, FINAL_NODE), &next);
-    let mut relay_registry = TransportRegistry::new();
-    relay_registry.register(first.listen.clone());
-    match &last.private_dial {
-        Some((tls, wss)) => relay_registry.register_private(tls.clone(), wss.clone()),
-        None => relay_registry.register(last.dial.clone()),
-    }
-    let relay = TunnelServerModule::new(
-        relay_registry,
-        resolver(dns_addr),
-        Arc::new(RelayPolicy { next, port }),
-        None,
-    );
-    let relay_listener = relay.listen(&first.config()).await.unwrap();
-    let TunnelListener::Transport(listener) = &relay_listener else {
-        panic!("expected a registered WebSocket listener");
-    };
-    let entry = first.endpoint(listener.local_addr().unwrap());
-    let first_hop = hop(
-        0,
-        hop_node(&entry.scheme, Uuid::from_bytes([2; 16])),
-        &entry,
-    );
+    let final_listener = link.listen.listen(&link.config()).await.unwrap();
+    let entry = link.endpoint(final_listener.local_addr().unwrap());
+    let first_hop = hop(0, hop_node(&entry.scheme, FINAL_NODE), &entry);
     let ingress = TcpModule {
         config: TcpConfig {
             rule_id: RULE,
@@ -279,7 +235,7 @@ async fn tcp_chain(first: Link, last: Link) {
         interceptor: Arc::new(GuardModule::default()),
         selector: Arc::new(Route(RouteDecision {
             rule_id: RULE,
-            hops: vec![first_hop, last_hop],
+            hops: vec![first_hop],
             target: Some(TargetEndpoint {
                 host: HOST.into(),
                 port,
@@ -289,7 +245,7 @@ async fn tcp_chain(first: Link, last: Link) {
             }),
             pro_extensions: HashMap::new(),
         })),
-        transports: Arc::new(dial_registry(&first)),
+        transports: Arc::new(dial_registry(&link)),
         dns: Arc::new(resolver(dns_addr)),
         pipes: Arc::new(PipePool::new(1, 4096)),
         matcher: None,
@@ -311,7 +267,7 @@ async fn tcp_chain(first: Link, last: Link) {
         origin.shutdown().await.unwrap();
     };
     let cancel = CancellationToken::new();
-    let expected = header(FrameCmd::TcpConnect, port, DEFAULT_HOP_TTL - 1);
+    let expected = header(FrameCmd::TcpConnect, port, DEFAULT_HOP_TTL);
     let egress = serve_final(
         final_listener.as_ref(),
         EgressSocket::Tcp(connected),
@@ -320,15 +276,6 @@ async fn tcp_chain(first: Link, last: Link) {
     let chain = async {
         tokio::join!(
             async { Box::pin(ingress.forward(accepted, &cancel)).await.unwrap() },
-            async {
-                match relay.accept(&relay_listener).await {
-                    Ok(handle) => handle
-                        .await
-                        .expect("relay task panicked")
-                        .expect("relay handle failed"),
-                    Err(error) => panic!("relay accept failed: {error}"),
-                }
-            },
             egress,
             respond,
             exchange,
@@ -343,15 +290,15 @@ async fn tcp_chain(first: Link, last: Link) {
 }
 
 #[tokio::test]
-async fn private_wss_ingress_relays_over_cdn_wss_after_eof() {
-    timeout(WAIT, tcp_chain(private_wss(), cdn_wss()))
+async fn private_wss_returns_delayed_reply_after_eof() {
+    timeout(WAIT, tcp_leg(private_wss()))
         .await
         .expect("private WSS ingress chain timed out");
 }
 
 #[tokio::test]
-async fn cdn_wss_ingress_relays_over_private_wss_after_eof() {
-    timeout(WAIT, tcp_chain(cdn_wss(), private_wss()))
+async fn cdn_wss_returns_delayed_reply_after_eof() {
+    timeout(WAIT, tcp_leg(cdn_wss()))
         .await
         .expect("CDN-WSS ingress chain timed out");
 }

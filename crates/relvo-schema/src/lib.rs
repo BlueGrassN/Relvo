@@ -83,8 +83,8 @@ impl Schema {
         self.parts.iter().flat_map(|part| part.names()).collect()
     }
 
-    /// Decide once for the entire database. A crash cannot leave a committed
-    /// Community half of an otherwise empty Pro installation.
+    /// Check or create all schema parts in one transaction. A crash must
+    /// leave either the full schema or an empty database.
     pub async fn open(&self, db: &DatabaseConnection) -> Result<(), DbErr> {
         let tx = db.begin().await?;
         if catalog::is_empty(&tx).await? {

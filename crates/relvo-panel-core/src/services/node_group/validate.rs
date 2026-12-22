@@ -5,15 +5,17 @@ use serde_json::Value;
 
 use crate::error::ApiError;
 use crate::services::node::validate::validation_failed;
-/// Both basis-point fields must be strictly positive. A zero
-/// multiplier would make usage free and requires confirmation,
-/// which the request DTO cannot collect. Reject zero and negative
-/// values for both fields.
-pub fn validate_bps(multiplier_bps: i32, overhead_factor_bps: i32) -> Result<(), ApiError> {
-    if multiplier_bps <= 0 {
+/// Overhead is strictly positive. A zero traffic multiplier needs a
+/// separate affirmative field on creation and on explicit rate changes.
+pub fn validate_bps(
+    multiplier_bps: i32,
+    overhead_factor_bps: i32,
+    confirm_free_rate: bool,
+) -> Result<(), ApiError> {
+    if multiplier_bps < 0 || (multiplier_bps == 0 && !confirm_free_rate) {
         return Err(validation_failed(
             "multiplier_bps",
-            "multiplier_bps must be > 0 (0 requires confirmation, which this API cannot collect)",
+            "Multiplier must be nonnegative and FREE 0x requires confirmation",
         ));
     }
     if overhead_factor_bps <= 0 {

@@ -61,7 +61,9 @@ const aurora = shape({ data: shape({ port: shape({
   id: number, serverId: number, num: number, externalNum: nullable(number), isActive: flag,
   config: limits, forwardRule: rule,
 }) }) });
-const nyanpass = shape({ name: string, listen_port: number, dest: list(address) });
+const integer: Check = Number.isSafeInteger;
+const nyanpass = shape({ name: string, listen_port: integer, dest: list(address) });
+const legacy = shape({ name: string, listen_port: integer, target_host: address, target_port: integer });
 
 // JSON.parse collapses duplicate members. Count source keys outside quoted
 // strings so a later duplicate cannot obscure a private nested section.
@@ -115,6 +117,14 @@ export function inspectImportSource(format: ImportFormatId, filename: string, co
   const text = content.replace(/^\uFEFF/, '');
   if (/^[^\S\n\r]*--[^\S\n\r]+PostgreSQL database dump/im.test(text)) throw new ImportSourceError('templates.backup');
   if (format === 'aurora') return auroraProtocol(text);
+  if ((format === 'nyanpass_legacy' && filename.toLowerCase().endsWith('.json'))
+      || (format === 'nyanpass' && text.trimStart().startsWith('['))) {
+    const input = inspectJson(text, 'templates.invalidNyanpass');
+    if (!Array.isArray(input) || !input.length || !list(format === 'nyanpass' ? nyanpass : legacy)(input)) {
+      throw new ImportSourceError('templates.invalidNyanpass');
+    }
+    return;
+  }
   if (format === 'nyanpass') {
     const lines = text.split(/\r?\n/);
     if (lines.at(-1) === '') lines.pop();

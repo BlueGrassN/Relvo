@@ -98,6 +98,8 @@ def observe(f, ingress, env):
         isolated_launcher(root, f.options.launcher, env)
     if native:
         env["RELVO_FIXTURE_NATIVE"] = "1"
+    if f.options.case == "disconnected":
+        env["RELVO_FIXTURE_DISCONNECTED"] = "1"
     assert f.echo.probe(f.user_port)
     before = time.monotonic()
     with (root / "upgrade.log").open("wb") as log:
@@ -134,9 +136,22 @@ def observe(f, ingress, env):
         assert os.getsid(watchdog) == session, "watchdog did not survive installer"
         if native:
             pid = int((root / "candidate.pid").read_text())
-            if f.options.case == "healthy":
+            if f.options.case in {"healthy", "disconnected"}:
                 wait_until("new agent's own listener", lambda: f.user_port in owned_listeners(Restored(pid)))
                 wait_until("new agent TCP traffic", lambda: f.echo.probe(f.user_port))
+                # A working data plane alone must not clear the backup.
+                time.sleep(4)
+                assert digest(snapshot) == identity[1] and f.echo.probe(f.user_port)
+                assert not ack.exists() and backup.exists()
+                if f.options.case == "healthy":
+                    f.panel_process.send_signal(signal.SIGCONT)
+                else:
+                    wait_until("disconnected candidate rollback",
+                               lambda: agent.stat().st_ino == identity[2], seconds=25)
+                    assert not ack.exists() and f.echo.probe(f.user_port)
+                    os.kill(pid, signal.SIGTERM)
+                    wait_child(pid, 4)
+                    (root / "candidate.stopped").touch()
             else:
                 # Keep the failure observable past the normal 3 second
                 # stability interval, with both binary probes still usable.
@@ -165,8 +180,8 @@ def observe(f, ingress, env):
     if f.options.case == "healthy":
         assert decision == "Healthy" and ack.exists() and not backup.exists()
         assert os.path.samefile(f"/proc/{pid}/exe", agent) and agent.stat().st_ino != identity[2]
-        assert digest(snapshot) == identity[1] and f.echo.probe(f.user_port)
-        print(f"PASS healthy replacement ack_ms={decision_ms}, panel paused, signed route serving", flush=True)
+        assert snapshot.stat().st_size > 0 and f.echo.probe(f.user_port)
+        print(f"PASS healthy replacement ack_ms={decision_ms}, authenticated reconnect, signed route serving", flush=True)
         os.kill(pid, signal.SIGTERM)
         wait_child(pid, 8)
         return 0
@@ -201,7 +216,7 @@ def run(options, root):
     ingress = root / "ingress"
     ingress.mkdir()
     community = options.agent
-    shutil.copyfile(options.pro_ingress or community, ingress / "relvo-agent")
+    shutil.copyfile(options.ingress_agent or community, ingress / "relvo-agent")
     options.agent = ingress / "relvo-agent"
     options.agent.chmod(0o700)
     if options.case not in {"panic", "service-only"}:
@@ -239,10 +254,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("agent", "panel", "helper"):
         parser.add_argument("--" + name, type=lambda s: Path(s).resolve(strict=True), required=True)
-    parser.add_argument("--pro-ingress", type=lambda s: Path(s).resolve(strict=True),
+    parser.add_argument("--ingress-agent", type=lambda s: Path(s).resolve(strict=True),
                         help="use this native agent for the ingress and its healthy replacement")
     parser.add_argument("--case", default="service-only",
-                        choices=["panic", "service-only", "healthy", "bind-failure", "wal-failure",
+                        choices=["panic", "service-only", "healthy", "disconnected", "bind-failure", "wal-failure",
                                  "wal-empty", "wal-lost"])
     parser.add_argument("--launcher", choices=["systemd", "openrc", "procd"],
                         help="run the actual staged watchdog with isolated launcher stand-ins")

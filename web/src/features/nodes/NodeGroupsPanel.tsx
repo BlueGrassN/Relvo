@@ -1,6 +1,7 @@
 import { Link } from 'react-router';
 import { NetworkSection, useFormIssue } from './NetworkSection';
-import { Gauge, FolderTree, Pencil, Trash2, Users } from 'lucide-react';
+import { useEditorSubmit } from './useEditorSubmit';
+import { EthernetPort, Gauge, FolderTree, ListFilter, Pencil, Trash2, Users } from 'lucide-react';
 import { NetworkActions, NetworkEmpty, NetworkTools, NodeTool } from './NetworkTools';
 import { Panel, usePanel } from '../../components/shared/Panel';
 import { zodResolver } from '@hookform/resolvers/zod';
@@ -24,7 +25,9 @@ import {
   type NodeResponse,
 } from './api';
 import { ConfirmDialog } from './ConfirmDialog';
+import { GroupSourceEditor } from './GroupSourceEditor';
 import { GroupMembersEditor } from './GroupMembersEditor';
+import { GroupPortsPanel } from './GroupPortsPanel';
 import {
   GROUP_BILLING_DIRECTIONS,
   GROUP_MULTIPLIER_MODES,
@@ -84,6 +87,8 @@ export function NodeGroupsPanel({ joining, clearJoining, start, dismissStart }: 
   const [sort, setSort] = useState('name');
   const [searchInput, setSearchInput] = useState('');
   const [queryText, setQueryText] = useState('');
+  const [sourceGroup, setSourceGroup] = useState<NodeGroupResponse | null>(null);
+  const [portsGroup, setPortsGroup] = useState<NodeGroupResponse | null>(null);
   const [editing, setEditing] = useState<NodeGroupResponse | 'create' | null>(null);
   const [membersOpening, setMembersOpening] = useState<{ group: NodeGroupResponse; id: number } | null>(null);
   const [created, setCreated] = useState<NodeGroupResponse | null>(null);
@@ -153,7 +158,9 @@ export function NodeGroupsPanel({ joining, clearJoining, start, dismissStart }: 
           <span className="net-cell-label">{t('groups.billing')}</span>
           {t(`groups.billingDirection.${group.billing_direction}`)}
           <p className="text-xs text-muted-foreground">
-            {t(`groups.multiplier.${group.multiplier_mode}`)} ×{group.multiplier_bps / 10000}
+            {t(`groups.multiplier.${group.multiplier_mode}`)} {group.multiplier_bps === 0
+              ? <strong className="text-warning">{t('groups.free')}</strong>
+              : '×' + group.multiplier_bps / 10000}
           </p>
         </>
       ),
@@ -167,6 +174,10 @@ export function NodeGroupsPanel({ joining, clearJoining, start, dismissStart }: 
             <Users aria-hidden />{t('actions.manageMembers')}
           </button>
           <NetworkActions name={group.name}>
+            {(group.role === 'ingress' || group.role === 'hybrid') &&
+              <NodeTool label={t('sources.title')} icon={ListFilter} action={() => setSourceGroup(group)} />}
+            {(group.role === 'ingress' || group.role === 'hybrid') &&
+              <NodeTool label={t('ports.title')} icon={EthernetPort} action={() => setPortsGroup(group)} />}
             <NodeTool label={t('actions.editGroup')} icon={Pencil} action={() => setEditing(group)} />
             <NodeTool label={t('actions.deleteGroup')} icon={Trash2} danger disabled={deleteMutation.isPending}
               action={() => { setActionError(null); setDeleteTarget(group); }} />
@@ -187,6 +198,9 @@ export function NodeGroupsPanel({ joining, clearJoining, start, dismissStart }: 
       ) : configured ? (
         <div className="net-step" role="status">
           <p>{t('groups.ready', { name: configured.name })}</p>
+          <button type="button" className="rv-btn" onClick={() => setPortsGroup(configured)}>
+            <EthernetPort aria-hidden />{t('ports.title')}
+          </button>
           <Link to="/routes?create=1" state={{ ingressGroupId: configured.id }} className="rv-btn">{t('actions.createRoute')}</Link>
         </div>
       ) : joining ? (
@@ -215,6 +229,8 @@ export function NodeGroupsPanel({ joining, clearJoining, start, dismissStart }: 
         onSortChange={(value) => { setSort(value); setPage(1); }}
       />}
 
+      {sourceGroup && <GroupSourceEditor group={sourceGroup} onClose={() => setSourceGroup(null)} />}
+      {portsGroup && <GroupPortsPanel group={portsGroup} onClose={() => setPortsGroup(null)} />}
       {editing !== null || start ? (
         <GroupForm
           group={editing === 'create' ? null : editing}
@@ -287,8 +303,11 @@ function GroupForm({
   const { register, handleSubmit, setError, formState: { errors } } = form;
 
   const mutation = useMutation({
-    mutationFn: (values: GroupFormValues) =>
-      group ? updateGroup(group.id, buildGroupUpdate(values)) : createGroup(buildGroupCreate(values)),
+    mutationFn: ({ values, confirmed }: { values: GroupFormValues; confirmed: boolean }) => {
+      const confirmation = confirmed ? { confirm_free_rate: true } : {};
+      return group ? updateGroup(group.id, { ...buildGroupUpdate(values), ...confirmation })
+        : createGroup({ ...buildGroupCreate(values), ...confirmation });
+    },
     onSuccess: (saved) => panel.finish(() => onSaved(saved)),
     onError: (error) => {
       reveal();
@@ -298,33 +317,37 @@ function GroupForm({
     },
   });
 
-  const submit = handleSubmit((values) => mutation.mutate(values), reveal);
+  const { submit, busy } = useEditorSubmit(handleSubmit, (values) => {
+    const free = Number(values.multiplierBps.trim()) === 0;
+    if (free && !window.confirm(t('groups.confirmFree'))) return;
+    return mutation.mutateAsync({ values, confirmed: free });
+  }, reveal);
 
   return (
     <Panel panel={panel} title={group ? t('groups.editTitle') : t('groups.createTitle')}
-      subtitle={group?.name} icon={FolderTree} busy={mutation.isPending}>
+      subtitle={group?.name} icon={FolderTree} busy={busy}>
       <form ref={formRef} id="group-editor" onSubmit={(event) => void submit(event)} noValidate className="rv-panel-body space-y-5">
         <FormField id="group-name" label={t('groups.name')} error={errors.name?.message}>
-          <input id="group-name" placeholder={t('groups.sample')} data-initial-focus {...register('name')} disabled={mutation.isPending} className={inputClass} aria-invalid={errors.name ? true : undefined} />
+          <input id="group-name" placeholder={t('groups.sample')} data-initial-focus {...register('name')} disabled={busy} className={inputClass} aria-invalid={errors.name ? true : undefined} />
         </FormField>
         <FormField id="group-role" hint={t('groups.roleHint')} label={t('fields.role')} error={errors.role?.message}>
-          <select id="group-role" {...register('role')} disabled={mutation.isPending} className={inputClass}>
+          <select id="group-role" {...register('role')} disabled={busy} className={inputClass}>
             {GROUP_ROLES.map((value) => (
               <option key={value} value={value}>{t(`groups.role.${value}`)}</option>
             ))}
           </select>
         </FormField>
         <FormField id="group-geodns" hint={t('groups.geoHint')} label={t('groups.geoDns')} error={errors.publicAddrs?.message}>
-          <textarea id="group-geodns" {...register('publicAddrs')} rows={1} placeholder="edge.example.com" disabled={mutation.isPending} className={`${inputClass} font-mono`} />
+          <textarea id="group-geodns" {...register('publicAddrs')} rows={1} placeholder="edge.example.com" disabled={busy} className={`${inputClass} font-mono`} />
         </FormField>
-        {suggested && <button type="button" className="rv-btn max-w-full" disabled={mutation.isPending}
+        {suggested && <button type="button" className="rv-btn max-w-full" disabled={busy}
           onClick={() => {
             const current = splitLines(form.getValues('publicAddrs'));
             form.setValue('publicAddrs', [...new Set([...current, suggested])].join('\n'), { shouldDirty: true });
           }}>{t('groups.addPublic', { address: suggested })}</button>}
         <NetworkSection icon={Gauge} title={t('groups.advanced')}>
           <FormField id="group-billing" label={t('groups.billing')} error={errors.billingDirection?.message}>
-            <select id="group-billing" {...register('billingDirection')} disabled={mutation.isPending} className={inputClass}>
+            <select id="group-billing" {...register('billingDirection')} disabled={busy} className={inputClass}>
               {GROUP_BILLING_DIRECTIONS.map((value) => (
                 <option key={value} value={value}>{t(`groups.billingDirection.${value}`)}</option>
               ))}
@@ -332,22 +355,22 @@ function GroupForm({
           </FormField>
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField id="group-mode" label={t('fields.multiplierMode')} error={errors.multiplierMode?.message}>
-              <select id="group-mode" {...register('multiplierMode')} disabled={mutation.isPending} className={inputClass}>
+              <select id="group-mode" {...register('multiplierMode')} disabled={busy} className={inputClass}>
                 {GROUP_MULTIPLIER_MODES.map((value) => (
                   <option key={value} value={value}>{t(`groups.multiplier.${value}`)}</option>
                 ))}
               </select>
             </FormField>
             <FormField id="group-mult-bps" label={t('fields.multiplierBps')} error={errors.multiplierBps?.message}>
-              <input id="group-mult-bps" {...register('multiplierBps')} inputMode="numeric" disabled={mutation.isPending} className={inputClass} aria-invalid={errors.multiplierBps ? true : undefined} />
+              <input id="group-mult-bps" {...register('multiplierBps')} inputMode="numeric" disabled={busy} className={inputClass} aria-invalid={errors.multiplierBps ? true : undefined} />
             </FormField>
           </div>
           <div className="grid gap-4 sm:grid-cols-2">
             <FormField id="group-overhead" label={t('fields.overheadBps')} error={errors.overheadBps?.message}>
-              <input id="group-overhead" {...register('overheadBps')} inputMode="numeric" disabled={mutation.isPending} className={inputClass} aria-invalid={errors.overheadBps ? true : undefined} />
+              <input id="group-overhead" {...register('overheadBps')} inputMode="numeric" disabled={busy} className={inputClass} aria-invalid={errors.overheadBps ? true : undefined} />
             </FormField>
             <label className="flex items-center gap-2 pt-6 text-sm">
-              <input type="checkbox" {...register('allowPrivateTargets')} disabled={mutation.isPending} className="h-4 w-4 accent-primary" />
+              <input type="checkbox" {...register('allowPrivateTargets')} disabled={busy} className="h-4 w-4 accent-primary" />
               {t('fields.allowPrivate')}
             </label>
           </div>
@@ -357,10 +380,10 @@ function GroupForm({
         ) : null}
       </form>
       <footer className="rv-panel-foot">
-        <button type="button" onClick={panel.close} disabled={mutation.isPending} className="rv-btn">
+        <button type="button" onClick={panel.close} disabled={busy} className="rv-btn">
           {tCommon('actions.cancel')}
         </button>
-        <button form="group-editor" type="submit" disabled={mutation.isPending} className="rv-btn rv-primary">
+        <button form="group-editor" type="submit" disabled={busy} className="rv-btn rv-primary">
           {t(group ? 'actions.save' : 'actions.createGroup')}
         </button>
       </footer>

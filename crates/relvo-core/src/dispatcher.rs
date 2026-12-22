@@ -37,6 +37,7 @@ pub(crate) type Log = Arc<Mutex<RuleErrorLog>>;
 
 pub(crate) struct Handler {
     pub tcp: TcpModule,
+    pub udp_proxy: crate::udp::UdpProxyConfig,
     pub udp_idle_override: Option<Duration>,
     pub sessions: Arc<CancellationToken>,
     pub log: Log,
@@ -99,16 +100,7 @@ fn error_kind(error: &CoreError) -> Option<io::ErrorKind> {
 }
 
 fn record_forward(log: &Log, error: &CoreError) {
-    let label = match error {
-        CoreError::Io(inner) => match inner.kind() {
-            io::ErrorKind::ConnectionReset => "TCP forwarding failed: connection reset",
-            io::ErrorKind::ConnectionAborted => "TCP forwarding failed: connection aborted",
-            io::ErrorKind::BrokenPipe => "TCP forwarding failed: broken pipe",
-            io::ErrorKind::TimedOut => "TCP forwarding failed: timed out",
-            _ => "TCP forwarding failed",
-        },
-        _ => "TCP forwarding failed",
-    };
+    let label = crate::ringlog::failure_label(error, "TCP forwarding failed");
     record(log, label);
 }
 
@@ -141,6 +133,10 @@ impl PortDispatcher {
         !self.task.is_finished()
     }
 
+    pub(crate) fn stop_token(&self) -> Option<CancellationToken> {
+        self.binding.as_ref().map(|binding| binding.stop.clone())
+    }
+
     pub(crate) fn retire(self) -> JoinHandle<()> {
         self.retire.cancel();
         self.task
@@ -162,9 +158,16 @@ impl Drop for UdpExit {
 
 /// Stage both runtime prerequisites before publishing a new accept loop. TCP
 /// forwarding uses timers for dialing, and even the listener's accept retry needs one.
-fn prepare_tcp(addr: SocketAddr, options: &SocketOptions) -> io::Result<TcpListener> {
+fn prepare_tcp(
+    addr: SocketAddr,
+    options: &SocketOptions,
+    adapter: Option<&dyn crate::guard::ListenerAdapter>,
+) -> io::Result<TcpListener> {
     tokio::runtime::Handle::try_current().map_err(io::Error::other)?;
     let socket = bind_tcp_listener(addr, options)?;
+    if let Some(adapter) = adapter {
+        adapter.configure_tcp(&socket)?;
+    }
     // Tokio signals a missing driver by panicking during registration/construction.
     // Keep this boundary narrow; an ordinary socket error is returned unchanged.
     std::panic::catch_unwind(|| {
@@ -237,11 +240,11 @@ fn start(
 }
 
 impl RuleManager {
-    pub(crate) fn bind(&self, key: ListenerKey, plan: Plan) -> io::Result<Change> {
+    pub(crate) fn bind(&self, key: ListenerKey, plan: Plan, force: bool) -> io::Result<Change> {
         let old = self
             .listeners
             .get(&key)
-            .filter(|listener| listener.is_serving())
+            .filter(|listener| !force && listener.is_serving())
             .map(|p| &p.slot);
         let listener_options = SocketOptions {
             recv_buffer_size: self.socket_buffer,
@@ -249,7 +252,9 @@ impl RuleManager {
             ..Default::default()
         };
         match (plan, old) {
-            (Plan::Tcp(next), _) => Ok(self.bind_tcp(key)?(TcpRoutes::Single(next))),
+            (Plan::Tcp(next), _) => Ok(self.bind_tcp(key, next.tcp.interceptor.listener())?(
+                TcpRoutes::Single(next),
+            )),
             (Plan::UdpMux(next), Some(Publication::UdpMux(slot))) => {
                 let slot = slot.clone();
                 Ok(Change::Update(Box::new(move || {
@@ -263,6 +268,11 @@ impl RuleManager {
                 })))
             }
             (Plan::Udp(route, _), Some(Publication::Udp(slot))) => {
+                if slot.snapshot().guard.listener.is_some() != route.guard.listener.is_some() {
+                    return Err(io::Error::other(
+                        "listener backend change requires withdrawal",
+                    ));
+                }
                 let slot = slot.clone();
                 // Validate now, at bind time, so publication cannot fail midway.
                 let route = route.validated()?;
@@ -301,6 +311,7 @@ impl RuleManager {
                 socket,
                 changed,
                 stop.clone(),
+                hard_stop,
                 Duration::from_secs(self.rt.udp_idle_secs.get()),
                 self.rt.udp_capacity.get(),
             );

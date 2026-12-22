@@ -1,14 +1,13 @@
 import { useId, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FormField } from '../RuleField';
-import { emptyHop, type RouteFormState } from '../routeForm';
+import { emptyHop, hopLimit, type RouteFormState } from '../routeForm';
 import type { RouteResponse } from '../routesApi';
 import { catalogScope } from './catalog';
 import { useCatalog } from './useCatalog';
 import { inventoryIssue, type NamedPath, type PathInventory } from './inventory';
 import { LegFields, Preview, SetupHint } from './PathFields';
 import { RulePathFields } from './RulePathFields';
-import { WeightedFields, WeightedToggle } from './WeightedFields';
 import { PathManagerButton } from './PathManager';
 import { effectivePath, existingSelection, pathIssue, pathPatch, protectedPath, samePath, type PathSelection } from './selection';
 
@@ -26,7 +25,7 @@ export function PathPicker({ inventory, form, initial, selection, onSelect, batc
   const { t } = useTranslation('paths');
   const id = useId();
   const scope = catalogScope(inventory.userId, form.workspace_id);
-  const catalog = useCatalog(scope);
+  const catalog = useCatalog(scope, inventory.maxHops);
   const { paths, issue: catalogIssue } = catalog.current;
   const [message, setMessage] = useState<string | null>(null);
   const locked = protectedPath(form, initial);
@@ -36,7 +35,8 @@ export function PathPicker({ inventory, form, initial, selection, onSelect, batc
   const displayed = selected ?? current;
   const path = displayed && effectivePath(displayed);
   const original = displayed?.path.legs.at(-1);
-  const weighted = form.hops[0]?.scheme === 'weighted_tls';
+  const editor = inventory.pathEditor;
+  const custom = editor && form.hops.some(hop => hop.scheme === editor.scheme);
   const pin = initial?.pinned_ingress_node_id || (!selection && !inlineRule && form.pinned_ingress_node_id) || undefined;
   const issue = pathIssue(form, selection, inventory, initial);
   const apply = (next: PathSelection) => {
@@ -86,19 +86,21 @@ export function PathPicker({ inventory, form, initial, selection, onSelect, batc
                 </option>;
               })}
             </optgroup>}
-            {!batch && !inlineRule && !weighted && <option value="manual">{t('manual')}</option>}
+            {!batch && !inlineRule && !custom && <option value="manual">{t('manual')}</option>}
           </select>
         </FormField>
         {!inlineRule && <PathManagerButton inline inventory={inventory} workspaceId={form.workspace_id} onUse={locked ? undefined : apply} pin={pin} />}
       </div>}
       {inlineRule && scope && <RulePathFields inventory={inventory} scope={scope} form={form} catalog={catalog}
         selection={selected} entry={inlineRule.entry} onSaving={inlineRule.onSaving} onSelect={onSelect} />}
+      {editor?.hop && !batch && !custom && (!form.hops.length || selection) && <editor.hop.Launch form={form}
+        onChange={hops => onSelect(null, { hops, link_mode: hops.length === 1 ? 'single' : 'multi' })} />}
       {!inventory.pending && inventory.retry && <SetupHint issue="errors.inventory" retry={inventory.retry} />}
-      {!inlineRule && !batch && scope && !locked && <>
-        {weighted && path && <WeightedFields inventory={inventory} path={path} onChange={changeExits} />}
-        <WeightedToggle inventory={inventory} form={form} onChange={changeExits} />
+      {!inlineRule && !batch && scope && !locked && editor && !form.hops.some(h => h.extension !== undefined) && <>
+        {custom && path && <editor.Fields inventory={inventory} path={path} onChange={changeExits} />}
+        <editor.Toggle inventory={inventory} form={form} onChange={changeExits} />
       </>}
-      {!inlineRule && !weighted && path && displayed && original && <>
+      {!inlineRule && !custom && path && displayed && original && <>
         {batch && <Preview inventory={inventory} path={path} />}
         <LegFields inventory={inventory} path={path} index={path.legs.length - 1} batch={batch}
           original={original} onChange={exit => apply({ ...displayed, exit })} />
@@ -106,7 +108,7 @@ export function PathPicker({ inventory, form, initial, selection, onSelect, batc
       </>}
       {locked && <p className="text-xs text-muted-foreground">{t('errors.protected')}</p>}
       {catalogIssue && <p className="text-xs text-muted-foreground">{t(catalogIssue)}</p>}
-      {!pendingChoice && (issue || message) && <p role="alert" tabIndex={-1} className="rt-error">{t(issue || message || '')}</p>}
+      {!pendingChoice && (issue || message) && <p role="alert" tabIndex={-1} className="rt-error">{issue === 'errors.count' ? t('routes:validation.maxHops', { max: hopLimit(form, inventory.maxHops, initial) }) : t(issue || message || '')}</p>}
     </div>
   );
 }

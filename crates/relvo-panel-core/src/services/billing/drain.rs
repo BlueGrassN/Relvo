@@ -1,13 +1,13 @@
-//! Cooperative shutdown for periodic, HTTP and shutdown flushes.
+//! Cooperative shutdown for periodic, hub and shutdown flushes.
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 
-use super::{BillingService, flush};
+use super::BillingService;
 use crate::error::ApiError;
 
-/// The owned lock moves with the write. Cancellation of an HTTP request
+/// The owned lock moves with the write. Cancellation of a hub task
 /// or timeout of a shutdown waiter cannot drop the transaction or replies.
 /// There is at most one spawned writer per service. Even a drain finding
 /// an empty queue must wait for that writer before reporting completion.
@@ -21,7 +21,7 @@ pub(super) async fn run_flush(service: &BillingService) -> Result<usize, ApiErro
     tokio::spawn(async move {
         let _guard = guard;
         let mut batch = FlushGuard(Some(&writer));
-        let outcome = flush::settle(&writer, pending).await;
+        let outcome = super::replay::settle(&writer, pending).await;
         if let Err(error) = &outcome {
             tracing::error!(%error, "billing transaction failed");
         } else {
@@ -38,7 +38,7 @@ pub(super) async fn run_flush(service: &BillingService) -> Result<usize, ApiErro
 }
 
 // Record errors (including an unwinding writer) before releasing the
-// lock. This also covers a writer whose HTTP waiter already went away.
+// lock. This also covers a writer whose caller already went away.
 struct FlushGuard<'a>(Option<&'a BillingService>);
 
 impl Drop for FlushGuard<'_> {

@@ -16,6 +16,9 @@
 //!                                            must never merge these)
 //!   kind 4 (Ack):       u64be seq_id        (panel-confirmed; batch is
 //!                                            deleted from the live set)
+//!   kind 5 (Page):      bounded zlib columns for whole, unsplit reports.
+//!                       The first seq is the sent/ack frame key. Every
+//!                       member retains its original identifier.
 //! ```
 //!
 //! Recovery walks complete frames before the first defect:
@@ -45,6 +48,7 @@ pub const KIND_BATCH: u8 = 1;
 pub const KIND_WATERMARK: u8 = 2;
 pub const KIND_SENT: u8 = 3;
 pub const KIND_ACK: u8 = 4;
+pub const KIND_PAGE: u8 = 5;
 pub const FRAME_HASH_LEN: usize = 16;
 /// Length prefix, frame kind, and checksum surrounding the protobuf payload.
 pub(super) const FRAME_OVERHEAD: usize =
@@ -54,7 +58,7 @@ pub(super) const FRAME_OVERHEAD: usize =
 pub struct WalConfig {
     /// Refuse appends once the file would exceed this size.
     pub max_file_bytes: u64,
-    /// Refuse appends once this many batches are pending.
+    /// Bound the number of delivery units (reports or sealed pages).
     pub max_pending_batches: usize,
     /// Reject a single frame larger than this.
     pub max_frame_len: usize,
@@ -221,12 +225,16 @@ pub fn parse_frames(
     Ok((frames, offset))
 }
 
-pub fn sync_dir(path: &Path) {
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = std::fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
+/// Flush the metadata of the directory containing a new or renamed WAL.
+pub fn sync_dir(path: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)?.sync_all()?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

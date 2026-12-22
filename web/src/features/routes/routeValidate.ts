@@ -1,3 +1,5 @@
+import type { PathInventory } from './paths/inventory';
+import { INBOUND_PP, OUTBOUND_PP } from './proxyProtocol';
 import { multiplierBpsFromText } from './billing';
 import type { RouteResponse } from './routesApi';
 import { isValidIpv4, isValidIpv6 } from './ipLiteral';
@@ -121,39 +123,59 @@ export function requiresUdpIp(form: RouteFormState) {
   return !form.hops.length && (form.protocol === 'udp' || form.protocol === 'tcp_udp');
 }
 
-export function hardCutIssue(protocol: RouteFormState['protocol'], previous?: RouteFormState['protocol']) {
-  if (protocol !== 'tcp') return 'udpHardCut';
-  if (previous && previous !== 'tcp') return 'udpHardCutTransition';
-  return null;
-}
+export const NATIVE_TRANSPORTS = ['tls', 'wss', 'cdn_wss'] as const;
 
-export const NATIVE_TRANSPORTS = ['tls', 'wss'] as const;
+/** A WebSocket endpoint can have an HTTP path and query after the authority.
+ * Never interpret another scheme, a fragment or user info as a dial target. */
+export function hopAuthority(value: string, scheme: string): string {
+  if (scheme !== 'wss' && scheme !== 'cdn_wss') return value;
+  if (value.length > 512 || /[^!-~]|[#|]/.test(value)) return '';
+  const [authority] = value.split('/', 1);
+  if (!isValidEndpoint(authority)) return '';
+  const host = authority.slice(0, authority.lastIndexOf(':'));
+  return (!host.includes(':') || host.startsWith('[')) && isValidHost(host) ? authority : '';
+}
 export function nativeTransport(transport: string) {
   return NATIVE_TRANSPORTS.some(name => name === transport);
 }
 
-export function udpHopsSupported(form: RouteFormState, initial?: RouteResponse | null) {
+export function hopLimit(form: RouteFormState, configured?: number, initial?: RouteResponse | null) {
+  if (!configured || !Number.isSafeInteger(configured) || configured < 1) return MAX_HOPS;
+  const fixed = form.direction === 'forward' && form.matcher_type === 'port'
+    && (form.protocol === 'tcp' || form.protocol === 'udp') && form.targets.length === 1
+    && localHops(form, initial);
+  return fixed ? configured : MAX_HOPS;
+}
+
+export function localHops(form: RouteFormState, initial?: RouteResponse | null) {
   return form.hops.every(h => nativeTransport(h.scheme) && h.origin === 'local')
-    && !initial?.hops?.some(h => h.grant_id || h.proof || h.tunnel_credential);
+    && !initial?.hops?.some(h => h.grant_id || 'proof' in h || 'tunnel_credential' in h);
 }
 
 // Mirror services/route/streams.rs. A direct rule has its own address and
 // protocol requirements. Never change a listener protocol on the user's behalf.
-function reverseShape(form: RouteFormState) {
+function reverseShape(form: RouteFormState, transports: readonly RegisteredTransport[]) {
   const [exit] = form.hops;
   return !!form.ingress_group_id && !!form.pinned_ingress_node_id && form.hops.length === 1
     && isUuid(exit.node_id) && exit.node_id !== NIL_UUID && exit.node_id !== form.pinned_ingress_node_id && exit.origin === 'local'
-    && exit.scheme === 'tls' && !exit.via_endpoint && !exit.pinned_spki_sha256
+    && (exit.scheme === 'tls' || transports.some(t => t.scheme === exit.scheme && t.supportsReverse))
+    && !exit.via_endpoint && !exit.pinned_spki_sha256
     && form.matcher_type === 'port' && form.protocol !== 'tcp_udp' && form.targets.length === 1;
 }
 
-export function udpTunnelIssue(form: RouteFormState, initial?: RouteResponse | null) {
+type RegisteredTransport = { scheme: string; supportsUdp?: boolean; supportsReverse?: boolean };
+
+export function udpTunnelIssue(
+  form: RouteFormState, initial?: RouteResponse | null, transports: readonly RegisteredTransport[] = [],
+) {
   if (!form.hops.length || form.protocol === 'tcp') return null;
-  if (form.protocol !== 'udp' || form.matcher_type !== 'port' || (form.direction !== 'forward' && !reverseShape(form))
-    || !udpHopsSupported(form, initial)) return 'errors.mode';
-  if (form.targets.length !== 1 || form.inbound_proxy_protocol !== 'off'
-    || form.outbound_proxy_protocol !== 'off' || form.trusted_proxies_text.trim()
-    || form.cutoff_mode_override === 'hard_cut') return 'errors.udpOptions';
+  const [leg] = form.hops;
+  const registered = form.hops.length === 1 && leg.origin === 'local' && !leg.via_endpoint
+    && !initial?.hops?.some(h => h.grant_id || 'proof' in h || 'tunnel_credential' in h)
+    && transports.some(t => t.scheme === leg.scheme && t.supportsUdp);
+  if (form.protocol !== 'udp' || form.matcher_type !== 'port' || (form.direction !== 'forward' && !reverseShape(form, transports))
+    || (!localHops(form, initial) && !registered)) return 'errors.mode';
+  if (form.targets.length !== 1) return 'errors.udpOptions';
   return null;
 }
 
@@ -163,8 +185,9 @@ export function validateRouteForm(
   form: RouteFormState, variant: 'admin' | 'portal',
   validateMultiple?: (form: RouteFormState) => Record<string, string>,
   initial?: RouteResponse | null,
-  transports: readonly { scheme: string }[] = [],
-  weightedExits = false,
+  transports: readonly RegisteredTransport[] = [],
+  inventory?: Pick<PathInventory, 'pathEditor' | 'maxHops'>,
+  portSpanLimit = MAX_PORT_SPAN,
 ): Record<string, string> {
   const errors: Record<string, string> = {};
   const set = (field: string, code: string) => { errors[field] = code; };
@@ -173,44 +196,47 @@ export function validateRouteForm(
   if (form.pinned_ingress_node_id && !isUuid(form.pinned_ingress_node_id)) set('pinned_ingress_node_id', 'uuid');
   if (!isStrictInt(form.sort_order)) set('sort_order', 'integer');
 
-  if (form.direction !== 'forward' && !reverseShape(form)) set('direction', 'forwardOnly');
+  if (form.direction !== 'forward' && !reverseShape(form, transports)) set('direction', 'forwardOnly');
   if (form.matcher_type === 'tls_sni') {
-    if (form.protocol !== 'tcp' || form.hops.length || form.targets.length !== 1) set('matcher_type', 'sniMode');
+    if (form.protocol !== 'tcp' || form.direction !== 'forward' || form.hops.length || form.targets.length !== 1) {
+      set('matcher_type', 'sniMode');
+    }
     if (!form.matcher_value.trim()) set('matcher_value', 'required');
     else if (!isSniName(form.matcher_value.trim())) set('matcher_value', 'sniName');
-  }
+  } else if (form.matcher_type !== 'port') set('matcher_type', 'checkValue');
   if (form.port_mode === 'custom') {
     const s = parseUint(form.listen_port_start);
     const e = form.listen_port_end.trim() ? parseUint(form.listen_port_end) : s;
     if (s == null || s < 1 || s > 65535) set('listen_port_start', 'portRange');
     else if (e == null || e < 1 || e > 65535) set('listen_port_end', 'portRange');
     else if (e < s) set('listen_port_end', 'portOrder');
-    else if (e - s + 1 > MAX_PORT_SPAN) set('listen_port_end', 'portSpan');
+    else if (e - s + 1 > (variant === 'admin' ? portSpanLimit : MAX_PORT_SPAN)) set('listen_port_end', 'portSpan');
     // Explicit matcher text must parse as port/range (B3); empty derives from the range.
     if (form.matcher_type === 'port' && form.matcher_value.trim() && !isValidPortRangeText(form.matcher_value)) set('matcher_value', 'matcherRange');
   }
   // port + auto: matcher_value sent empty — allocation happens server-side only on empty (B3).
 
-  if (udpTunnelIssue(form, initial)) set('protocol', 'udpTunnel');
-  const cutoffIssue = hardCutIssue(form.protocol, initial?.protocol);
-  if (cutoffIssue && form.cutoff_mode_override === 'hard_cut')
-    set('cutoff_mode_override', cutoffIssue);
-  if (form.hops.length > MAX_HOPS) set('hops', 'maxHops');
-  const weighted = weightedExits && variant === 'admin' && form.direction === 'forward' && form.protocol === 'tcp'
-    && form.matcher_type === 'port' && form.targets.length === 1 && !form.egress_bind_ip_override.trim()
-    && form.hops.length === 2 && form.hops.every(h => h.scheme === 'weighted_tls' && h.origin === 'local'
-      && !h.via_endpoint && !h.pinned_spki_sha256);
+  if (udpTunnelIssue(form, initial, transports)) set('protocol', 'udpTunnel');
+  const pathEditor = inventory?.pathEditor;
+  const limit = variant === 'admin' ? hopLimit(form, inventory?.maxHops, initial) : MAX_HOPS;
+  if (form.hops.length > limit) set('hops', 'maxHops');
+  const custom = pathEditor && variant === 'admin' && form.hops.some(h => h.scheme === pathEditor.scheme)
+    && !pathEditor.formIssue(form);
   form.hops.forEach((hop, i) => {
     if (form.direction === 'reverse') return;
-    if (!weighted && !nativeTransport(hop.scheme) && !transports.some(t => t.scheme === hop.scheme)) set(`hops.${i}.scheme`, 'hopScheme');
+    if (hop.extension !== undefined) {
+      if (variant !== 'admin' || !pathEditor?.hop) set(`hops.${i}.scheme`, 'hopScheme');
+      return;
+    }
+    if (!(custom && hop.scheme === pathEditor.scheme) && !nativeTransport(hop.scheme) && !transports.some(t => t.scheme === hop.scheme)) set(`hops.${i}.scheme`, 'hopScheme');
     if (!hop.endpoint.trim()) set(`hops.${i}.endpoint`, 'required');
-    else if (!isValidEndpoint(hop.endpoint)) set(`hops.${i}.endpoint`, 'endpoint');
+    else if (!isValidEndpoint(hopAuthority(hop.endpoint, hop.scheme))) set(`hops.${i}.endpoint`, 'endpoint');
     if (hop.via_endpoint.trim().length > MAX_VIA_ENDPOINT_LEN) set(`hops.${i}.via_endpoint`, 'viaTooLong');
     if (!hop.node_id.trim() || hop.node_id.trim() === NIL_UUID) set(`hops.${i}.node_id`, 'required');
     else if (!isUuid(hop.node_id)) set(`hops.${i}.node_id`, 'uuid');
     if (hop.pinned_spki_sha256.trim() && !isSpkiPin(hop.pinned_spki_sha256)) set(`hops.${i}.pinned_spki_sha256`, 'spki');
   });
-  const nodeIds = form.hops.map((h) => h.node_id.trim()).filter(Boolean);
+  const nodeIds = form.hops.filter(h => h.extension === undefined).map((h) => h.node_id.trim()).filter(Boolean);
   if (new Set(nodeIds).size !== nodeIds.length && !errors.hops) set('hops', 'duplicateNode');
 
   if (form.targets.length === 0) set('targets', 'required');
@@ -227,35 +253,30 @@ export function validateRouteForm(
     if (w == null || w < 1) set(`targets.${i}.weight`, 'positiveInt');
   });
 
-  if (form.protocol === 'udp' && form.hops.length) {
-    if (form.inbound_proxy_protocol !== 'off') set('inbound_proxy_protocol', 'udpProxyOff');
-    if (form.outbound_proxy_protocol !== 'off') set('outbound_proxy_protocol', 'udpProxyOff');
-    if (form.trusted_proxies_text.trim()) set('trusted_proxies_text', 'udpProxyClear');
-  } else {
-    const trusted = parseCidrList(form.trusted_proxies_text);
-    if (trusted.invalidIndexes.length) set('trusted_proxies_text', 'cidrList');
-    else if (form.inbound_proxy_protocol !== 'off' && !trusted.values.length) set('trusted_proxies_text', 'proxySource');
-    if (form.protocol !== 'tcp' && form.inbound_proxy_protocol === 'v1_only') {
-      set('inbound_proxy_protocol', 'udpProxyV2');
-    }
-    if ((form.outbound_proxy_protocol === 'tcp_stream' && form.protocol === 'udp')
-      || (form.outbound_proxy_protocol === 'udp_dgram' && form.protocol !== 'udp')) {
-      set('outbound_proxy_protocol', 'proxyTransport');
-    }
+  const trusted = parseCidrList(form.trusted_proxies_text);
+  if (trusted.invalidIndexes.length) set('trusted_proxies_text', 'cidrList');
+  else if (form.inbound_proxy_protocol !== 'off' && !trusted.values.length) set('trusted_proxies_text', 'proxySource');
+  if (!INBOUND_PP.includes(form.inbound_proxy_protocol)) set('inbound_proxy_protocol', 'checkValue');
+  if (!OUTBOUND_PP.includes(form.outbound_proxy_protocol)) set('outbound_proxy_protocol', 'checkValue');
+  // Keep the selected version visible when switching protocol, so the user resolves conflicts explicitly.
+  if (form.protocol !== 'tcp') {
+    if (form.inbound_proxy_protocol === 'v1') set('inbound_proxy_protocol', 'udpProxyV2');
+    if (form.outbound_proxy_protocol === 'v1') set('outbound_proxy_protocol', 'udpOutboundV2');
   }
   if (parseCidrList(form.guard_src_allow_text).invalidIndexes.length) set('guard_src_allow_text', 'cidrList');
   if (parseCidrList(form.guard_src_deny_text).invalidIndexes.length) set('guard_src_deny_text', 'cidrList');
   const allow = parseHostnameList(form.guard_sni_whitelist_text);
   const deny = parseHostnameList(form.guard_sni_blacklist_text);
-  const name = form.matcher_type === 'tls_sni' ? normalizeHostname(form.matcher_value) : '';
   for (const [field, list] of [['guard_sni_whitelist_text', allow], ['guard_sni_blacklist_text', deny]] as const) {
     if (list.invalidIndexes.length) set(field, 'sniName');
     else if (list.values.length && (form.protocol !== 'tcp' || form.targets.length !== 1)) set(field, 'sniGuardMode');
   }
-  if (name && allow.values.length && !allow.values.includes(name) && !errors.guard_sni_whitelist_text)
-    set('guard_sni_whitelist_text', 'sniNotAllowed');
-  if (!errors.guard_sni_blacklist_text && ((name && deny.values.includes(name))
-    || (allow.values.length && allow.values.every(host => deny.values.includes(host)))))
+  if (form.matcher_type === 'tls_sni' && !errors.matcher_value) {
+    const name = normalizeHostname(form.matcher_value);
+    if (deny.values.includes(name)) set('matcher_value', 'sniBlocked');
+    else if (allow.values.length && !allow.values.includes(name)) set('matcher_value', 'sniNotAllowed');
+  }
+  if (!errors.guard_sni_blacklist_text && allow.values.length && allow.values.every(host => deny.values.includes(host)))
     set('guard_sni_blacklist_text', 'sniDenied');
   for (const [field, v] of [
     ['guard_peek_timeout_ms', form.guard_peek_timeout_ms], ['guard_max_concurrent_conns', form.guard_max_concurrent_conns],
@@ -276,8 +297,6 @@ export function validateRouteForm(
   }
   const mult = multiplierBpsFromText(form.multiplier_override_text);
   if (mult != null && mult < 0) set('multiplier_override_text', 'multiplier');
-  // B1: server rejects override 0 unconditionally (scalars.rs); FREE comes only from a combined group 0.
-  else if (mult === 0) set('multiplier_override_text', 'multiplierZero');
   if (form.traffic_limit_bytes.trim() && parseUint(form.traffic_limit_bytes) == null) set('traffic_limit_bytes', 'unsignedInt');
   if (form.traffic_alert_pct.trim()) {
     const n = parseUint(form.traffic_alert_pct);

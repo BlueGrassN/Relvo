@@ -28,9 +28,16 @@ export function moveSortDraftItem(
   index: number,
   direction: -1 | 1,
 ): readonly SortOrderItem[] | null {
-  const target = index + direction;
-  if (!items || index < 0 || index >= items.length || target < 0 || target >= items.length) return items;
+  return reorderSortDraft(items, index, index + direction);
+}
+
+export function reorderSortDraft(
+  items: readonly SortOrderItem[] | null,
+  index: number,
+  target: number,
+): readonly SortOrderItem[] | null {
+  if (!items || index === target || !Number.isInteger(index) || !Number.isInteger(target) || index < 0 || index >= items.length || target < 0 || target >= items.length) return items;
   const next = [...items];
-  [next[index], next[target]] = [next[target], next[index]];
+  next.splice(target, 0, ...next.splice(index, 1));
   return next.map((item, i) => ({ ...item, sort_order: i }));
 }

@@ -6,7 +6,8 @@ use crate::entity::{node_group_member, route, route_node_status};
 use crate::{error::ApiError, services::quota::map_db, state::AssignedStreams};
 use async_trait::async_trait;
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, sea_query::Expr,
+    ColumnTrait, DatabaseTransaction, EntityTrait, ExprTrait, QueryFilter, QuerySelect,
+    sea_query::Expr,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -20,16 +21,21 @@ pub(super) async fn record_unsupported(
     ids: &[Uuid],
 ) -> Result<(), ApiError> {
     use route_node_status::Column as C;
+    const UNSUPPORTED: &str = "agent did not negotiate relvo.udp-mux.v1";
     for batch in ids.chunks(256) {
         route_node_status::Entity::update_many()
+            .col_expr(C::ActualListenPort, Expr::val(None::<i32>))
             .col_expr(C::State, Expr::val("failed"))
-            .col_expr(
-                C::LastError,
-                Expr::val("agent did not negotiate relvo.udp-mux.v1"),
-            )
+            .col_expr(C::LastError, Expr::val(UNSUPPORTED))
             .col_expr(C::UpdatedAt, Expr::val(chrono::Utc::now()))
             .filter(C::NodeId.eq(node))
             .filter(C::RouteId.is_in(batch.iter().copied()))
+            .filter(
+                C::State
+                    .ne("failed")
+                    .or(C::LastError.ne(UNSUPPORTED))
+                    .or(C::ActualListenPort.is_not_null()),
+            )
             .exec(db)
             .await
             .map_err(map_db)?;
@@ -68,7 +74,6 @@ impl DbSnapshotSource {
             .select_only()
             .column(Member::GroupId)
             .filter(Member::NodeId.eq(node))
-            .filter(Member::GroupId.is_in(routes.iter().map(|row| row.2)))
             .into_tuple::<Uuid>()
             .all(txn)
             .await
@@ -77,7 +82,11 @@ impl DbSnapshotSource {
             .into_iter()
             .filter_map(|(id, pin, group, hops)| {
                 let ingress = pin.map_or_else(|| groups.contains(&group), |pinned| pinned == node);
-                (ingress || hops_of(hops).iter().any(|hop| hop.node_id == node)).then_some(id)
+                (ingress
+                    || hops_of(hops)
+                        .iter()
+                        .any(|hop| hop.includes(node, |g| groups.contains(&g))))
+                .then_some(id)
             })
             .collect())
     }
@@ -85,6 +94,61 @@ impl DbSnapshotSource {
 
 #[async_trait]
 impl SnapshotSource for DbSnapshotSource {
+    async fn acknowledge_withdrawals(
+        &self,
+        tx: &DatabaseTransaction,
+        node: Uuid,
+        version: i64,
+        ids: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ApiError> {
+        match self.flow.get() {
+            Some(provider) => {
+                provider
+                    .acknowledge_withdrawals(tx, node, version, ids)
+                    .await
+            }
+            None => Ok(HashSet::new()),
+        }
+    }
+
+    async fn rate_owners(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Uuid>, ApiError> {
+        let mut owners = std::collections::HashMap::new();
+        for chunk in ids.chunks(512) {
+            owners.extend(
+                route::Entity::find()
+                    .select_only()
+                    .columns([route::Column::Id, route::Column::WorkspaceId])
+                    .filter(route::Column::Id.is_in(chunk.iter().copied()))
+                    .into_tuple::<(Uuid, Uuid)>()
+                    .all(&self.db)
+                    .await
+                    .map_err(map_db)?,
+            );
+        }
+        Ok(owners)
+    }
+
+    fn set_inspection_source(
+        &self,
+        source: Arc<dyn crate::hub::inspection::InspectionSource>,
+    ) -> Result<(), &'static str> {
+        self.inspection
+            .set(source)
+            .map_err(|_| "inspection source already installed")
+    }
+
+    fn set_flow_coordinator(
+        &self,
+        source: Arc<dyn crate::hub::flow::FlowCoordinator>,
+    ) -> Result<(), &'static str> {
+        self.flow
+            .set(source)
+            .map_err(|_| "flow coordinator already installed")
+    }
+
     fn set_assigned_streams(&self, streams: AssignedStreams) -> Result<(), &'static str> {
         self.streams
             .set(streams)
@@ -97,6 +161,9 @@ impl SnapshotSource for DbSnapshotSource {
             .map_err(|_| "grant source already installed")
     }
 
+    fn assigned_streams(&self) -> AssignedStreams {
+        self.streams.get().copied().unwrap_or_default()
+    }
     fn grants_enabled(&self) -> bool {
         self.grants.get().is_some()
     }
@@ -114,7 +181,33 @@ impl SnapshotSource for DbSnapshotSource {
         if epoch != self.epoch() {
             return Err(ApiError::internal("snapshot source epoch mismatch"));
         }
-        self.build(node_id, Audience::Session { udp_mux }).await
+        self.build(
+            node_id,
+            Audience::Session {
+                udp_mux,
+                live: None,
+            },
+        )
+        .await
+    }
+
+    async fn project_live(
+        &self,
+        node_id: Uuid,
+        hub: &crate::hub::Hub,
+        udp_mux: bool,
+    ) -> Result<Projection, ApiError> {
+        if hub.cluster_epoch != self.epoch() {
+            return Err(ApiError::internal("snapshot source epoch mismatch"));
+        }
+        self.build(
+            node_id,
+            Audience::Session {
+                udp_mux,
+                live: Some(hub),
+            },
+        )
+        .await
     }
 
     async fn nodes_for_route(&self, route_id: Uuid) -> Result<Vec<Uuid>, ApiError> {
@@ -143,9 +236,12 @@ impl SnapshotSource for DbSnapshotSource {
                 push(member.node_id, &mut nodes);
             }
         }
-        for hop in hops_of(model.hops_json) {
-            push(hop.node_id, &mut nodes);
-        }
+        crate::services::route::helpers::extend_members(
+            &self.db,
+            &hops_of(model.hops_json),
+            &mut nodes,
+        )
+        .await?;
         Ok(nodes)
     }
 }

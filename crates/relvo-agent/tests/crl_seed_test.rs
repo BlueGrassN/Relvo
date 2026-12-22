@@ -29,6 +29,7 @@ use relvo_agent::enroll::EnrolledIdentity;
 use relvo_agent::proxy_dial::{
     ControlDialer, Endpoint, TcpControlDialer, WssControlDialer, hex_encode,
 };
+use relvo_agent::snapshot::canonical::full_snapshot_hash;
 use relvo_agent::supervisor::{BridgeHandler, SupervisorConfig, run};
 use relvo_core::dns::DnsResolver;
 use relvo_crypto::ca::{MtlsPeerPolicy, NodeCertificate, RootCa};
@@ -41,7 +42,6 @@ use relvo_crypto::pinning::spki_sha256;
 use relvo_proto::v1::control_envelope::Payload;
 use relvo_proto::v1::{
     AuthResult, Challenge, ControlEnvelope, CrlUpdate, FullSnapshot, Heartbeat, ResumeCheck,
-    UpToDate,
 };
 use relvo_sys_io::PipePool;
 use relvo_transport::registry::TransportRegistry;
@@ -94,7 +94,15 @@ fn wire_update(panel_key: &SigningKey, version: u64, issued: i64, serials: &[Str
 }
 
 fn agent_identity(root: &RootCa, loopback: IpAddr) -> Arc<EnrolledIdentity> {
-    let now = std::time::SystemTime::now().into();
+    agent_identity_at(root, loopback, std::time::SystemTime::now())
+}
+
+fn agent_identity_at(
+    root: &RootCa,
+    loopback: IpAddr,
+    at: std::time::SystemTime,
+) -> Arc<EnrolledIdentity> {
+    let now = at.into();
     let signing_key = private_key_from_pem(KEY_PEM).unwrap();
     let issued = root
         .issue_node_for_key(
@@ -413,6 +421,8 @@ async fn bridge_handler_counts_drops_on_both_paths() {
         ))
         .await;
     assert_eq!(handler.dropped_count(), 2, "non-snapshot drop must count");
+    assert!(!handler.on_sync(snapshot_env(), 9).await);
+    assert_eq!(handler.dropped_count(), 3, "a full bridge must fail sync");
     let queued = rx.recv().await.unwrap();
     assert!(matches!(
         queued,
@@ -443,7 +453,34 @@ async fn supervisor_wss_seeded_boot_dials_and_authenticates() {
             .server_config(&root.certificate_pem(), &server)
             .unwrap(),
     );
-    let identity = agent_identity(&root, loopback);
+    let identity = agent_identity_at(
+        &root,
+        loopback,
+        std::time::SystemTime::now() - Duration::from_hours(48),
+    );
+    let old_serial = identity.serial_hex();
+    let renewed = || {
+        root.issue_node_for_key(
+            *NODE_ID.as_bytes(),
+            &[],
+            &[loopback],
+            now,
+            &identity.signing_key.verifying_key(),
+        )
+        .unwrap()
+    };
+    let fresh = renewed();
+    let expected_serial = certificate_serial_hex(fresh.der().as_ref()).unwrap();
+    let current = identity.clone();
+    let reply = |cert_pem| {
+        Payload::CertRenewResponse(relvo_proto::v1::CertRenewResponse {
+            cert_pem,
+            ca_bundle_pem: root.certificate_pem(),
+            ..Default::default()
+        })
+    };
+    let unrequested = reply(renewed().pem());
+    let requested = reply(fresh.pem());
 
     // Persisted wire CRL (v7, revoking an unrelated dummy leaf) —
     // written through the production persist path.
@@ -459,6 +496,17 @@ async fn supervisor_wss_seeded_boot_dials_and_authenticates() {
             &wire_update(&panel_key, 7, now_unix(), &[dummy_serial]),
         )
         .unwrap();
+
+    // A seeded CRL is not a signed routing baseline. Even a panel with no
+    // rules must send a signed full view on the first authenticated session.
+    let mut initial = FullSnapshot {
+        cluster_epoch: EPOCH.into(),
+        config_version: 1,
+        issued_at_unix: now_unix(),
+        ..Default::default()
+    };
+    initial.snapshot_hash = full_snapshot_hash(&initial).to_vec();
+    initial.panel_signature = sign(&panel_key, &initial.snapshot_hash).to_vec();
 
     // Fake panel over real TLS.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -535,25 +583,38 @@ async fn supervisor_wss_seeded_boot_dials_and_authenticates() {
         else {
             return;
         };
-        let resume = match ControlEnvelope::decode(bytes.as_slice())
-            .ok()
-            .and_then(|env| env.payload)
-        {
-            Some(Payload::ResumeCheck(resume)) => resume,
-            _ => ResumeCheck::default(),
+        let check = ControlEnvelope::decode(bytes.as_slice()).unwrap();
+        let Some(Payload::ResumeCheck(resume)) = check.payload else {
+            panic!("expected initial resume check");
         };
-        let (resume_version, crl_version) = (resume.config_version, resume.crl_version);
+        assert_eq!(resume.config_version, 0);
+        assert!(resume.cluster_epoch.is_empty() && resume.snapshot_hash.is_empty());
+        assert_eq!(resume.crl_version, 7);
         panel_outcome.lock().unwrap().1 = Some(resume);
-        let up_to_date = make_envelope(
-            Payload::UpToDate(UpToDate {
-                config_version: resume_version,
-                crl_version,
-            }),
-            "",
-            "",
+        let full = make_envelope(
+            Payload::FullSnapshot(initial),
+            &check.correlation_id,
+            &check.msg_id,
             now_unix(),
         );
-        let _ = ws.send_message(&up_to_date.encode_to_vec()).await;
+        ws.send_message(&full.encode_to_vec()).await.unwrap();
+        let request = ws.recv_message().await.unwrap();
+        let request = ControlEnvelope::decode(request.as_slice()).unwrap();
+        assert!(matches!(request.payload, Some(Payload::CertRenewRequest(r))
+            if r.current_serial_hex == old_serial));
+        // An unrelated error cannot cancel the pending request. A late
+        // response bearing a valid, distinct leaf must not displace it.
+        for (payload, reply_to) in [
+            (
+                Payload::ErrorDetail(relvo_proto::v1::ErrorDetail::default()),
+                "other",
+            ),
+            (unrequested, "previous-request"),
+            (requested, request.msg_id.as_str()),
+        ] {
+            let msg = make_envelope(payload, "", reply_to, now_unix());
+            ws.send_message(&msg.encode_to_vec()).await.unwrap();
+        }
         loop {
             if let Ok(Err(_)) =
                 tokio::time::timeout(Duration::from_millis(200), ws.recv_message()).await
@@ -580,6 +641,8 @@ async fn supervisor_wss_seeded_boot_dials_and_authenticates() {
         },
         control_proxy: None,
         max_offline_secs: None,
+        websockets: relvo_agent::config::WebSockets::default(),
+        source_audit: None,
         tunnel_listens: Vec::new(),
         agent_version: Some("crl-seed-test".into()),
     };
@@ -611,6 +674,14 @@ async fn supervisor_wss_seeded_boot_dials_and_authenticates() {
         7,
         "boot seeding must install the persisted wire snapshot before the first dial"
     );
+    wait_until("signed initial view persisted", || {
+        std::fs::metadata(dir.join("snapshot.wal")).is_ok_and(|file| file.len() > 0)
+    })
+    .await;
+    wait_until("current WSS certificate renewal", || {
+        current.serial_hex() == expected_serial
+    })
+    .await;
     supervisor_handle.abort();
     panel_handle.abort();
     let _ = std::fs::remove_dir_all(&dir);

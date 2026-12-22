@@ -11,6 +11,9 @@ pub struct Model {
     pub end_unix: i64,
     pub total_bytes: i64,
     pub used_bytes: i64,
+    /// Expiry and allocation priority as they stood at the close of this
+    /// interval. A later change to the live grant must not rewrite them.
+    pub expires_at: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

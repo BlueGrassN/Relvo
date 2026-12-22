@@ -23,6 +23,7 @@ export const MAX_PORT_SPAN = 256;
 export const NIL_UUID = '00000000-0000-0000-0000-000000000000';
 
 export interface HopForm {
+  extension?: unknown;
   node_id: string;
   // Form selection. Extension names only use the string on the wire.
   scheme: string;
@@ -57,7 +58,7 @@ export interface RouteFormState {
   listen_port_start: string;
   listen_port_end: string;
   port_map_mode: PortMapMode;
-  /** UI-only link choice: direct = 0 hops, single = 1, multi = 2..3. */
+  /** UI-only link choice: direct = 0 hops, single = 1, multi = 2 or more. */
   link_mode: 'direct' | 'single' | 'multi';
   direction: TunnelDirection;
   hops: HopForm[];
@@ -76,6 +77,8 @@ export interface RouteFormState {
   guard_src_deny_text: string;
   guard_require_tls: boolean;
   guard_block_plain_http: boolean;
+  guard_reject_empty_sni: boolean;
+  guard_allow_http_websocket: boolean;
   guard_peek_timeout_ms: string;
   guard_max_concurrent_conns: string;
   guard_max_concurrent_per_ip: string;
@@ -114,6 +117,7 @@ export function emptyRouteForm(workspaceId = ''): RouteFormState {
     tcp_idle_timeout_secs: '', udp_idle_timeout_secs: '', inbound_proxy_protocol: 'off',
     outbound_proxy_protocol: 'off', trusted_proxies_text: '',
     guard_block_port_25: false, guard_block_ssrf_private: false, guard_src_allow_text: '', guard_src_deny_text: '',
+    guard_reject_empty_sni: false, guard_allow_http_websocket: false,
     guard_require_tls: false, guard_block_plain_http: false, guard_peek_timeout_ms: '0',
     guard_max_concurrent_conns: '0', guard_max_concurrent_per_ip: '0', guard_sni_whitelist_text: '', guard_sni_blacklist_text: '',
     guard_block_http_bittorrent: false, default_rate_bps: '0', rate_burst_bytes: '0', rate_max_conns: '0',
@@ -136,9 +140,10 @@ function lines(values: string[] | undefined): string {
 }
 
 /** Project the editable hop fields explicitly. */
-export function routeFormFromResponse(r: RouteResponse): RouteFormState {
+export function routeFormFromResponse(r: RouteResponse, editor?: import('../../app/plugins').RouteHopEditor): RouteFormState {
   const base = emptyRouteForm(r.workspace_id);
   const hops: HopForm[] = (r.hops ?? []).map((h) => ({
+    ...(editor && { extension: editor.read(h) }),
     node_id: h.node_id ?? '', scheme: h.scheme,
     endpoint: h.endpoint ?? '', via_endpoint: h.via_endpoint ?? '', server_name: h.server_name ?? '',
     pinned_spki_sha256: h.pinned_spki_sha256 ?? '', origin: h.origin ?? 'local',
@@ -160,6 +165,7 @@ export function routeFormFromResponse(r: RouteResponse): RouteFormState {
     trusted_proxies_text: lines(r.trusted_proxies),
     guard_block_port_25: !!r.guard?.block_port_25, guard_block_ssrf_private: !!r.guard?.block_ssrf_private,
     guard_src_allow_text: lines(r.guard?.src_allow_cidrs), guard_src_deny_text: lines(r.guard?.src_deny_cidrs),
+    guard_reject_empty_sni: !!r.guard?.reject_empty_sni, guard_allow_http_websocket: !!r.guard?.allow_http_websocket,
     guard_require_tls: !!r.guard?.require_tls, guard_block_plain_http: !!r.guard?.block_plain_http,
     guard_peek_timeout_ms: String(r.guard?.peek_timeout_ms ?? 0), guard_max_concurrent_conns: String(r.guard?.max_concurrent_conns ?? 0),
     guard_max_concurrent_per_ip: String(r.guard?.max_concurrent_per_ip ?? 0), guard_sni_whitelist_text: lines(r.guard?.sni_whitelist),

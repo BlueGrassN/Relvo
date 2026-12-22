@@ -39,7 +39,7 @@ enum RouteLifecycleState {
   ROUTE_LIFECYCLE_STATE_PAUSED = 2;
   ROUTE_LIFECYCLE_STATE_SUSPENDED_QUOTA = 3;
   ROUTE_LIFECYCLE_STATE_SUSPENDED_EXPIRED = 4;
-  ROUTE_LIFECYCLE_STATE_SUSPENDED_PRO_FEATURE = 5;
+  ROUTE_LIFECYCLE_STATE_SUSPENDED_EXTENSION = 5;
   ROUTE_LIFECYCLE_STATE_APPLYING = 6;
   ROUTE_LIFECYCLE_STATE_ERROR = 7;
 }
@@ -67,25 +67,24 @@ enum CutoffMode {
 }
 
 enum ProxyProtoMode {
+  reserved 2 to 4;
   PROXY_PROTO_MODE_UNSPECIFIED = 0;
   PROXY_PROTO_MODE_OFF = 1;
-  PROXY_PROTO_MODE_AUTO_ACCEPT = 2;
-  PROXY_PROTO_MODE_V1_ONLY = 3;
-  PROXY_PROTO_MODE_V2_ONLY = 4;
+  PROXY_PROTO_MODE_V1 = 5;
+  PROXY_PROTO_MODE_V2 = 6;
+  // TCP accepts either version. UDP accepts v2 only.
+  PROXY_PROTO_MODE_AUTO = 7;
 }
 
 // Egress only. The inbound accept modes cannot select an outbound format.
 enum OutboundProxyProto {
-  reserved 2 to 4;
+  reserved 2 to 12;
   OUTBOUND_PROXY_PROTO_UNSPECIFIED = 0;
   OUTBOUND_PROXY_PROTO_OFF = 1;
-  // PROXY protocol over a TCP stream (v2 STREAM transport).
-  OUTBOUND_PROXY_PROTO_TCP_STREAM = 10;
-  // PROXY protocol over a UDP datagram (v2 DGRAM transport).
-  OUTBOUND_PROXY_PROTO_UDP_DGRAM = 11;
-  // Infer from the connection command: TcpConnect -> TCP_STREAM,
-  // UdpStream -> UDP_DGRAM.
-  OUTBOUND_PROXY_PROTO_AUTO = 12;
+  // A v1 text header can only precede a TCP stream.
+  OUTBOUND_PROXY_PROTO_V1 = 13;
+  // STREAM for TCP, DGRAM on the first datagram of each UDP session.
+  OUTBOUND_PROXY_PROTO_V2 = 14;
 }
 
 // Exactly one budget state per versioned quota hint.
@@ -101,6 +100,10 @@ enum SyncState {
   SYNC_STATE_PENDING = 1;
   SYNC_STATE_APPLIED = 2;
   SYNC_STATE_FAILED = 3;
+  // Authenticated and verified locally, before reconciliation.
+  SYNC_STATE_RECEIVED = 4;
+  // Socket or downstream receiver bound, before activation acknowledgement.
+  SYNC_STATE_BOUND = 5;
 }
 
 enum MatcherType {

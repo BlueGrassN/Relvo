@@ -239,7 +239,7 @@ impl DiagState {
             .map_err(|_| denied("diagnostic metrics state unavailable"))?;
         Ok(map
             .entry(rule_id)
-            .or_insert_with(|| Arc::new(RuleMetrics::default()))
+            .or_insert_with(|| Arc::new(RuleMetrics::sampled()))
             .clone())
     }
 

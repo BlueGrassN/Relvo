@@ -32,22 +32,68 @@ pub struct NodeRollupAgg {
     pub counted_quota_bytes: i64,
 }
 
-fn placeholders(backend: DbBackend, rows: usize, cols: usize) -> String {
+// Number parameters across tuples when binding multi-row statements.
+#[must_use]
+pub fn placeholders(backend: DbBackend, rows: usize, cols: usize) -> String {
     if backend == DbBackend::Postgres {
+        use std::fmt::Write as _;
         // Raw Statements preserve SQL verbatim. PostgreSQL parameters must
         // be numbered across (not within) tuples in the flat value vector.
-        return (0..rows)
-            .map(|row| {
-                let args = (1..=cols)
-                    .map(|col| format!("${}", row * cols + col))
-                    .collect::<Vec<_>>();
-                format!("({})", args.join(","))
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let mut sql = String::with_capacity(rows * (cols * 6 + 2));
+        for row in 0..rows {
+            if row != 0 {
+                sql.push(',');
+            }
+            sql.push('(');
+            for col in 1..=cols {
+                if col != 1 {
+                    sql.push(',');
+                }
+                // Writing formatted integers to String is infallible.
+                let _ = write!(sql, "${}", row * cols + col);
+            }
+            sql.push(')');
+        }
+        return sql;
     }
     let tuple = format!("({})", vec!["?"; cols].join(","));
     vec![tuple; rows].join(",")
+}
+
+/// Bind identical, fixed-width rows on either backend. PostgreSQL can
+/// plan a large insert once per column shape, independent of the page
+/// length. The array binding requires homogeneous non-null values.
+/// A partial or mixed column falls back to ordinary positional tuples.
+pub(crate) fn insert_source<T, const N: usize>(
+    backend: DbBackend,
+    rows: &[T],
+    bind: impl Fn(&T) -> [Value; N],
+) -> (String, Vec<Value>) {
+    let values: Vec<_> = rows.iter().flat_map(bind).collect();
+    #[cfg(feature = "postgres")]
+    if backend == DbBackend::Postgres
+        && rows.len() >= 32
+        && values.as_chunks::<N>().0.iter().all(|row| {
+            row.iter()
+                .zip(&values[..N])
+                .all(|(v, first)| v.is_some() && v.array_type() == first.array_type())
+        })
+    {
+        let mut columns: [Vec<Value>; N] = std::array::from_fn(|_| Vec::with_capacity(rows.len()));
+        for (idx, value) in values.into_iter().enumerate() {
+            columns[idx % N].push(value);
+        }
+        let params = columns
+            .into_iter()
+            .map(|column| Value::Array(column[0].array_type(), Some(Box::new(column))))
+            .collect();
+        let args = placeholders(backend, 1, N);
+        return (format!("SELECT * FROM unnest{args}"), params);
+    }
+    (
+        format!("VALUES {}", placeholders(backend, rows.len(), N)),
+        values,
+    )
 }
 
 pub async fn upsert_route_rollups<C: ConnectionTrait>(
@@ -55,30 +101,27 @@ pub async fn upsert_route_rollups<C: ConnectionTrait>(
     aggs: &[RouteRollupAgg],
 ) -> Result<(), DbErr> {
     for chunk in aggs.chunks(MAX_ROWS_PER_STMT) {
-        if chunk.is_empty() {
-            continue;
-        }
+        let (source, vals) = insert_source(db.get_database_backend(), chunk, |agg| {
+            [
+                agg.route_id.into(),
+                agg.bucket_type.clone().into(),
+                agg.bucket_start.into(),
+                agg.raw_in_bytes.into(),
+                agg.raw_out_bytes.into(),
+                agg.wire_bytes.into(),
+                agg.billed_bytes.into(),
+            ]
+        });
         let sql = format!(
             "INSERT INTO traffic_rollup \
              (route_id, bucket_type, bucket_start, raw_in_bytes, raw_out_bytes, wire_bytes, billed_bytes) \
-             VALUES {} \
+             {source} \
              ON CONFLICT(route_id, bucket_type, bucket_start) DO UPDATE SET \
              raw_in_bytes = traffic_rollup.raw_in_bytes + excluded.raw_in_bytes, \
              raw_out_bytes = traffic_rollup.raw_out_bytes + excluded.raw_out_bytes, \
              wire_bytes = traffic_rollup.wire_bytes + excluded.wire_bytes, \
              billed_bytes = traffic_rollup.billed_bytes + excluded.billed_bytes",
-            placeholders(db.get_database_backend(), chunk.len(), 7)
         );
-        let mut vals = Vec::with_capacity(chunk.len() * 7);
-        for agg in chunk {
-            vals.push(Value::Uuid(Some(agg.route_id)));
-            vals.push(Value::String(Some(agg.bucket_type.clone())));
-            vals.push(Value::ChronoDateTimeUtc(Some(agg.bucket_start)));
-            vals.push(Value::BigInt(Some(agg.raw_in_bytes)));
-            vals.push(Value::BigInt(Some(agg.raw_out_bytes)));
-            vals.push(Value::BigInt(Some(agg.wire_bytes)));
-            vals.push(Value::BigInt(Some(agg.billed_bytes)));
-        }
         db.execute_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             sql,
@@ -94,28 +137,25 @@ pub async fn upsert_node_rollups<C: ConnectionTrait>(
     aggs: &[NodeRollupAgg],
 ) -> Result<(), DbErr> {
     for chunk in aggs.chunks(MAX_ROWS_PER_STMT) {
-        if chunk.is_empty() {
-            continue;
-        }
+        let (source, vals) = insert_source(db.get_database_backend(), chunk, |agg| {
+            [
+                agg.node_id.into(),
+                agg.bucket_type.clone().into(),
+                agg.bucket_start.into(),
+                agg.nic_rx_bytes.into(),
+                agg.nic_tx_bytes.into(),
+                agg.counted_quota_bytes.into(),
+            ]
+        });
         let sql = format!(
             "INSERT INTO node_traffic_rollup \
              (node_id, bucket_type, bucket_start, nic_rx_bytes, nic_tx_bytes, counted_quota_bytes) \
-             VALUES {} \
+             {source} \
              ON CONFLICT(node_id, bucket_type, bucket_start) DO UPDATE SET \
              nic_rx_bytes = node_traffic_rollup.nic_rx_bytes + excluded.nic_rx_bytes, \
              nic_tx_bytes = node_traffic_rollup.nic_tx_bytes + excluded.nic_tx_bytes, \
              counted_quota_bytes = node_traffic_rollup.counted_quota_bytes + excluded.counted_quota_bytes",
-            placeholders(db.get_database_backend(), chunk.len(), 6)
         );
-        let mut vals = Vec::with_capacity(chunk.len() * 6);
-        for agg in chunk {
-            vals.push(Value::Uuid(Some(agg.node_id)));
-            vals.push(Value::String(Some(agg.bucket_type.clone())));
-            vals.push(Value::ChronoDateTimeUtc(Some(agg.bucket_start)));
-            vals.push(Value::BigInt(Some(agg.nic_rx_bytes)));
-            vals.push(Value::BigInt(Some(agg.nic_tx_bytes)));
-            vals.push(Value::BigInt(Some(agg.counted_quota_bytes)));
-        }
         db.execute_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
             sql,

@@ -4,6 +4,21 @@ use super::*;
 use relvo_proto::SIGNED_TUNNEL_ROLE_CAPABILITY;
 use relvo_proto::v1::{Protocol, TunnelAssignment, TunnelRole};
 
+fn local_stage(rule: &mut RuleSpec, remaining: u8) {
+    rule.tunnel_direction = relvo_proto::v1::TunnelDirection::Forward.into();
+    for hop in &mut rule.hops {
+        hop.origin = relvo_proto::v1::NodeOrigin::Local.into();
+    }
+    rule.pro_extensions.insert(
+        relvo_proto::stage::CAPABILITY.into(),
+        relvo_proto::stage::Stage {
+            plan: [7; 16],
+            remaining,
+        }
+        .encode(),
+    );
+}
+
 fn check(version: u64, hash: Vec<u8>) -> ResumeCheck {
     ResumeCheck {
         cluster_epoch: EPOCH.into(),
@@ -11,6 +26,7 @@ fn check(version: u64, hash: Vec<u8>) -> ResumeCheck {
         snapshot_hash: hash,
         crl_version: 1,
         protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+        refresh_crl: false,
     }
 }
 
@@ -39,12 +55,17 @@ async fn signed_roles_cover_deltas_and_reconnect_requires_a_protocol_revision() 
         hop_index: None,
         predecessor_node_ids: vec![],
     });
+    local_stage(&mut tunnel, 1);
     world.snapshots.set(
         agent.node_id,
         NodeSnapshot::new(
             EPOCH,
             1,
-            vec![sample_rule("direct", 1), tunnel.clone()],
+            vec![
+                sample_rule("direct", 1),
+                sample_rule("direct-two", 1),
+                tunnel.clone(),
+            ],
             vec![],
         ),
     );
@@ -56,14 +77,26 @@ async fn signed_roles_cover_deltas_and_reconnect_requires_a_protocol_revision() 
     let full = signed_full(&mut agent, &world, 1).await;
     assert_eq!(
         full.required_extensions,
-        vec![SIGNED_TUNNEL_ROLE_CAPABILITY]
+        vec![
+            SIGNED_TUNNEL_ROLE_CAPABILITY,
+            relvo_proto::stage::CAPABILITY
+        ]
     );
-    assert_eq!(full.rules.len(), 2);
+    assert_eq!(full.rules.len(), 3);
     tunnel.version = 2;
     tunnel.listen_port_end = 8090;
     world.snapshots.set(
         agent.node_id,
-        NodeSnapshot::new(EPOCH, 2, vec![sample_rule("direct", 1), tunnel], vec![]),
+        NodeSnapshot::new(
+            EPOCH,
+            2,
+            vec![
+                sample_rule("direct", 1),
+                sample_rule("direct-two", 1),
+                tunnel,
+            ],
+            vec![],
+        ),
     );
     world.hub.push_snapshot_to(agent.node_id).await.unwrap();
     let Payload::SignedDeltaBatch(delta) = next_payload(&mut agent.out_rx).await else {
@@ -72,10 +105,15 @@ async fn signed_roles_cover_deltas_and_reconnect_requires_a_protocol_revision() 
     verify_delta_signed(&world, &delta);
     assert_eq!(
         delta.required_extensions,
-        vec![SIGNED_TUNNEL_ROLE_CAPABILITY]
+        vec![
+            SIGNED_TUNNEL_ROLE_CAPABILITY,
+            relvo_proto::stage::CAPABILITY
+        ]
     );
     // The same enrolled node reconnects. Require a fresh revision check before pushing.
-    for revision in [0, 1, relvo_proto::CONTROL_PROTOCOL_REVISION + 1] {
+    for revision in (0..relvo_proto::CONTROL_PROTOCOL_REVISION)
+        .chain([relvo_proto::CONTROL_PROTOCOL_REVISION + 1])
+    {
         let (tx, mut rx, nonce, now) = raw_session(&world.hub).await;
         let auth = auth_response(&agent.key, agent.node_id, &nonce, now, now, EPOCH);
         tx.send(envelope(Payload::AuthResponse(auth), "", ""))
@@ -210,6 +248,7 @@ async fn group(db: &sea_orm::DatabaseConnection, id: Uuid, role: &str) {
         multiplier_bps: Set(10_000),
         overhead_factor_bps: Set(10_000),
         allow_private_targets: Set(false),
+        source_policy: Set(None),
     }
     .insert(db)
     .await
@@ -264,7 +303,7 @@ async fn persisted_route_derives_roles_and_monotonic_views_across_group_rotation
         (
             exit,
             TunnelRole::Egress,
-            Some(1),
+            Some(0),
             vec![relay.to_string()],
             true,
         ),
@@ -287,6 +326,11 @@ async fn persisted_route_derives_roles_and_monotonic_views_across_group_rotation
         .unwrap();
     let after = dbsrc.project(relay, EPOCH, false).await.unwrap().snapshot;
     assert!(after.config_version > before.config_version);
+    let cap = relvo_proto::stage::CAPABILITY;
+    assert_ne!(
+        before.rules[0].pro_extensions[cap],
+        after.rules[0].pro_extensions[cap]
+    );
     assert_eq!(
         after.rules[0]
             .tunnel_assignment
@@ -417,6 +461,8 @@ async fn authenticated_udp_offer_is_never_inherited_by_replacement_session() {
     tcp.rule_id = "tcp".into();
     tcp.protocol = Protocol::Tcp.into();
     tcp.pro_extensions.clear();
+    local_stage(&mut tcp, 0);
+    local_stage(&mut udp, 0);
     let policies = [&tcp, &udp]
         .into_iter()
         .map(|row| relvo_proto::v1::EgressRulePolicy {
@@ -467,7 +513,10 @@ async fn authenticated_udp_offer_is_never_inherited_by_replacement_session() {
     assert_eq!(filtered.egress_policies[0].rule_id, "tcp");
     assert_eq!(
         filtered.required_extensions,
-        vec![SIGNED_TUNNEL_ROLE_CAPABILITY]
+        vec![
+            SIGNED_TUNNEL_ROLE_CAPABILITY,
+            relvo_proto::stage::CAPABILITY
+        ]
     );
 }
 
@@ -527,6 +576,16 @@ async fn withdrawing_udp_offer_invalidates_synced_status_and_persisted_generatio
                 .last_error
                 .contains(relvo_proto::SIGNED_UDP_MUX_CAPABILITY)
         );
+        let repeated = source.project(node, EPOCH, false).await.unwrap().snapshot;
+        assert_eq!(repeated.config_version, filtered.config_version);
+        assert_eq!(
+            route_node_status::Entity::find_by_id((id, node))
+                .one(&db)
+                .await
+                .unwrap(),
+            Some(status),
+            "another unsupported offer must leave the rejected route and timestamp intact"
+        );
         let back = source.project(node, EPOCH, true).await.unwrap().snapshot;
         assert!(back.config_version > filtered.config_version);
         assert_eq!(back.rules.len(), 1);
@@ -572,4 +631,60 @@ async fn node_wide_revision_bumps_checkpoint_on_resume_and_live_push() {
     assert_eq!(third.config_version, 3);
     assert_eq!(third.rules.len(), 2);
     assert_eq!(third.egress_policies.len(), 1);
+}
+
+#[tokio::test]
+async fn stamped_business_edits_send_one_signed_op_live_and_after_disconnect() {
+    let world = make_world(HubLimits::default());
+    let mut agent = connect(&world).await;
+    let view = |version, port| {
+        let mut edited = sample_rule("edit", version);
+        edited.targets[0].port = port;
+        NodeSnapshot::new(
+            EPOCH,
+            version,
+            vec![edited, sample_rule("untouched", version)],
+            vec![EgressRulePolicy {
+                rule_id: "untouched".into(),
+                version,
+                ..Default::default()
+            }],
+        )
+    };
+    world.snapshots.set(agent.node_id, view(125, 80));
+    let first = signed_full(&mut agent, &world, 1).await;
+    let mut hash = first.snapshot_hash;
+    for (version, port) in [(126, 81), (127, 82)] {
+        world.snapshots.set(agent.node_id, view(version, port));
+        let payload = if version == 126 {
+            world.hub.push_snapshot_to(agent.node_id).await.unwrap();
+            next_payload(&mut agent.out_rx).await
+        } else {
+            resume(&mut agent, EPOCH, version - 1, hash, 1).await
+        };
+        let Payload::SignedDeltaBatch(update) = payload else {
+            panic!("expected signed sparse edit")
+        };
+        verify_delta_signed(&world, &update);
+        assert_eq!(update.base_version, version - 1);
+        assert_eq!(update.target_version, version);
+        assert!(update.advance_row_versions);
+        assert_eq!(update.ops.len(), 1);
+        assert!(
+            matches!(&update.ops[0].op,Some(DeltaOp::Rule(r)) if r.rule_id=="edit" && r.version==version && r.targets[0].port==port)
+        );
+        hash = update.snapshot_hash;
+        assert!(
+            matches!(resume(&mut agent,EPOCH,version,hash.clone(),1).await,Payload::UpToDate(u) if u.config_version==version)
+        );
+    }
+    // Bound the length of the signed log even on a stream of small edits.
+    world.snapshots.set(agent.node_id, view(128, 83));
+    world.hub.push_snapshot_to(agent.node_id).await.unwrap();
+    let Payload::FullSnapshot(checkpoint) = next_payload(&mut agent.out_rx).await else {
+        panic!("128 must start a fresh log")
+    };
+    verify_full_signed(&world, &checkpoint);
+    assert_eq!(checkpoint.rules[1].version, 128);
+    assert_eq!(checkpoint.egress_policies[0].version, 128);
 }

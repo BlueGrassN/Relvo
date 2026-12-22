@@ -1,8 +1,11 @@
 //! Process I/O setup and readiness-driven TCP forwarding.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod memory;
 pub mod pipe_pool;
 pub mod rlimit;
+#[cfg(unix)]
+pub mod service_account;
 pub mod signal;
 pub mod splice;
 

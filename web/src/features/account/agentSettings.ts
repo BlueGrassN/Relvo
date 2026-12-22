@@ -3,9 +3,13 @@ import { apiRequest } from '../../api/request';
 import { canManageSecurity } from '../auth/access';
 import { useSession } from '../auth/useSession';
 
-export interface AgentAddress {
+export interface AgentEndpoint {
   host: string;
   port: number;
+}
+
+export interface AgentAddress extends AgentEndpoint {
+  alternates: AgentEndpoint[];
 }
 
 export interface AgentSettings extends AgentAddress {

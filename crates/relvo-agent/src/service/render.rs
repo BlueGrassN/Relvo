@@ -111,10 +111,12 @@ pub fn render_openrc(spec: &ServiceSpec) -> String {
     } else {
         ""
     };
+    // `OpenRC` opens logs as the unprivileged service user. Ensure the
+    // file exists before dropping privileges, including after rotation.
     format!(
         "#!/sbin/openrc-run\numask 077\nname=\"{name}\"\ndescription=\"{description}\"\n\
 command=\"{binary}\"\ncommand_user=\"{user}:{group}\"\n\
-pidfile=\"/run/{name}.pid\"\ndirectory=\"{state}\"\ncommand_background=true\noutput_log=\"/var/log/{name}.log\"\nerror_log=\"/var/log/{name}.log\"\n{cap}command_args=\"{command_args}\"\n",
+pidfile=\"/run/{name}.pid\"\ndirectory=\"{state}\"\ncommand_background=true\noutput_log=\"/var/log/{name}.log\"\nerror_log=\"/var/log/{name}.log\"\n{cap}command_args=\"{command_args}\"\nstart_pre() {{\n\tcheckpath -f -m 0600 -o \"$command_user\" \"$output_log\"\n}}\n",
         name = spec.name,
         description = spec.description,
         binary = spec.binary_path,
@@ -126,9 +128,8 @@ pidfile=\"/run/{name}.pid\"\ndirectory=\"{state}\"\ncommand_background=true\nout
     )
 }
 
-/// `OpenWrt` `procd` init script (POSIX sh, no shell algebra beyond the
-/// fixed `procd` calls; the service manager here is `/etc/init.d/<name>`
-/// and no `systemctl`/`rc-service` argv is ever synthesized for it).
+/// `procd` ignores `cwd` on stock `OpenWrt`. Use positional arguments for
+/// the working directory and command. `exec` keeps the supervised PID.
 /// NOTE: procd/OpenWrt runs services as root by convention — `user`,
 /// `group`, and the bind capability are intentionally not emitted
 /// (documented root exception); stdout/stderr go to syslog.
@@ -138,8 +139,8 @@ pub fn render_procd(spec: &ServiceSpec) -> String {
     format!(
         "#!/bin/sh /etc/rc.common\nSTART=95\nSTOP=10\nUSE_PROCD=1\n\
 PROG=\"{binary}\"\nNAME=\"{name}\"\n\nstart_service() {{\n\
-\tprocd_open_instance\n\tprocd_set_param command \"$PROG\"{config_suffix}\n\
-\tprocd_set_param respawn 3600 5 0\n\tprocd_set_param cwd \"{state}\"\n\tprocd_set_param stdout 1\n\tprocd_set_param stderr 1\n\
+\tprocd_open_instance\n\tprocd_set_param command /bin/sh -c 'cd \"$1\" && shift && exec \"$@\"' \"$NAME\" \"{state}\" \"$PROG\"{config_suffix}\n\
+\tprocd_set_param respawn 3600 5 0\n\tprocd_set_param stdout 1\n\tprocd_set_param stderr 1\n\
 \tprocd_close_instance\n}}\n",
         binary = spec.binary_path,
         config_suffix = config_suffix(spec),

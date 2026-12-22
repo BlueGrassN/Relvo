@@ -245,24 +245,25 @@ async fn tcp_cutoff_reaches_sessions_across_kept_generations() {
 }
 
 #[tokio::test]
-async fn tcp_force_cutoff_cannot_replace_a_rule_serving_udp() {
+async fn tcp_force_cutoff_retires_a_rule_serving_udp() {
     for protocol in [Protocol::TcpUdp, Protocol::Udp] {
         let port = free().await;
         let mut manager = RuleManager::new(runtime());
         let first = Arc::new(rule(ID, port, protocol));
         manager.apply(&[first]).await.unwrap();
-        let keys: Vec<_> = manager.listeners().copied().collect();
         let mut replacement = rule(ID, port, Protocol::Tcp);
         replacement.version = 2;
         replacement.cutoff = CutoffMode::ForceTerminate;
-        let error = manager.apply(&[Arc::new(replacement)]).await.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(manager.version(ID), Some(1));
-        assert_eq!(manager.listeners().copied().collect::<Vec<_>>(), keys);
-        assert_eq!(
-            UdpSocket::bind(local(port)).await.unwrap_err().kind(),
-            io::ErrorKind::AddrInUse
-        );
+        manager.apply(&[Arc::new(replacement)]).await.unwrap();
+        assert_eq!(manager.version(ID), Some(2));
+        assert_eq!(manager.listeners().count(), 1);
+        timeout(WAIT, async {
+            while UdpSocket::bind(local(port)).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         manager.shutdown().await;
     }
 }
@@ -450,10 +451,7 @@ async fn late_guard_and_family_errors_leave_previous_publications_live() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        manager.errors(ID).unwrap(),
-        vec!["TCP forwarding failed"; 20]
-    );
+    assert_eq!(manager.errors(ID).unwrap(), vec!["policy"; 20]);
     manager.apply(&[]).await.unwrap();
     assert!(manager.errors(ID).is_none());
 }
@@ -803,6 +801,58 @@ mod isolated {
 
     #[tokio::test]
     #[ignore = "requires an isolated loopback-only namespace with 198.18.0.1 DNAT to 127.0.0.1"]
+    async fn unlimited_udp_owner_can_throttle_downstream_without_a_new_client_packet() {
+        use relvo_core::guard::UserBudgets;
+        use relvo_core::metrics::RuleMetrics;
+
+        assert_namespace_fixture();
+        timeout(WAIT, async {
+            let target = socket().await;
+            let client = socket().await;
+            let listen = socket().await.local_addr().unwrap();
+            let mut manager = manager(30);
+            let mut budgets = UserBudgets::default();
+            let owner = budgets.policy(OTHER, ID, [0, 0], None);
+            let guard = Arc::new(GuardModule::default().with_flow_policy(owner.clone()));
+            let metrics = Arc::new(RuleMetrics::default());
+            let mut route = udp_rule(listen, 1, &target);
+            route.guard = guard;
+            route.tcp.metrics = Some(metrics.clone());
+            manager.apply(&[Arc::new(route)]).await.unwrap();
+            client.send_to(b"open", listen).await.unwrap();
+            let source = receive(&target, b"open").await;
+            target.send_to(b"first", source).await.unwrap();
+            assert_eq!(receive(&client, b"first").await, listen);
+
+            // Spend this user's credit on another rule. No further client
+            // datagram can cause the reply pump to pick up a newer route.
+            let other = budgets.policy(OTHER, HOP, [0, 1], None);
+            assert_eq!(other.debit(false, 262_144, true).await, 262_144);
+            for seq in 0..8 {
+                target.send_to(&[seq; 64], source).await.unwrap();
+            }
+            assert!(
+                timeout(Duration::from_millis(100), client.recv(&mut [0; 64]))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(metrics.raw_out.load(), 5);
+            let restored = budgets.policy(OTHER, ID, [0, 0], None);
+            assert!(Arc::ptr_eq(&restored, &owner));
+            for seq in 0..8 {
+                assert_eq!(receive(&client, &[seq; 64]).await, listen);
+            }
+            assert_eq!(metrics.raw_out.load(), 5 + 8 * 64);
+            assert_eq!(metrics.raw_in.load(), 4);
+            assert_eq!(metrics.active_udp_sessions.load(), 1);
+            manager.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated loopback-only namespace with 198.18.0.1 DNAT to 127.0.0.1"]
     async fn moved_udp_port_drains_and_reserves_the_old_key() {
         assert_namespace_fixture();
         timeout(Duration::from_secs(8), async {
@@ -816,11 +866,6 @@ mod isolated {
             manager.apply(&[Arc::new(first)]).await.unwrap();
             peer.send_to(b"open", old).await.unwrap();
             let upstream = receive(&target, b"open").await;
-            let mut forced = rule(ID, old.port(), Protocol::Tcp);
-            forced.version = 2;
-            forced.cutoff = CutoffMode::ForceTerminate;
-            let error = manager.apply(&[Arc::new(forced)]).await.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             target.send_to(b"still live", upstream).await.unwrap();
             assert_eq!(receive(&peer, b"still live").await, old);
             let new = socket().await.local_addr().unwrap();

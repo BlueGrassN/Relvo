@@ -94,7 +94,7 @@
 }
 .rt-rule-tools > button:hover { text-decoration: underline; text-underline-offset: .18rem; }
 .rt-rule-tools > span { color: var(--accent); font-size: .78rem; }
-.rt-rule-tools > :not(.rt-add-relay, .rt-weighted) { margin-inline-start: auto; }
+.rt-rule-tools > :is(.rt-save-path, span) { margin-inline-start: auto; }
 .rt-rule-tools svg { width: 1rem; height: 1rem; flex: none; }
 @media (max-width: 40rem) {
   .rt-rule-nodes { grid-template-columns: minmax(0, 1fr); gap: .45rem; }

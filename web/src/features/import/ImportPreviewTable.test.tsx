@@ -109,10 +109,10 @@ describe('import checks', () => {
     const html = await renderPreview(language, { rows: [
       { ...rows[0], limits: { up: 1000000, down: 0, traffic: 4096, expires: '2035-01-01T01:00:00+01:00' } },
       ...['listen_conflict', 'external_ref_conflict'].map((reason_code, i) => ({
-        ...rows[1], index: i + 1, error: { code: 'CONFLICT' as const, message: 'sensitive', params: { reason_code } },
+        ...rows[1], index: i + 1, error: { code: 'CONFLICT' as const, message: 'sensitive', request_id: 'r1', details: { reason_code } },
       })),
       ...['outside_port_pool', 'reserved_port'].map((reason_code, i) => ({
-        ...rows[1], index: i + 3, error: { code: 'VALIDATION_FAILED' as const, message: 'sensitive', params: { reason_code } },
+        ...rows[1], index: i + 3, error: { code: 'VALIDATION_FAILED' as const, message: 'sensitive', request_id: 'r1', details: { reason_code } },
       })),
     ] });
     expect(html).toContain(labels.templates.listenConflict);
@@ -146,7 +146,7 @@ describe('dry-run row filters', () => {
     expect(grouped.warnings.map((row) => row.index)).toEqual([42, 6]);
     expect(grouped.rejected[0]).toBe(source[1]);
     expect(grouped.warnings[1]).toBe(source[1]);
-    expect(groupPreviewRows([])).toEqual({ all: [], rejected: [], warnings: [] });
+    expect(groupPreviewRows([])).toEqual({ all: [], rejected: [], conflicts: [], warnings: [] });
   });
 
   it.each(['en', 'zh'] as const)('renders accessible filters and one aligned first page of a full-size preview (%s)', async (language) => {
@@ -225,9 +225,23 @@ it.each(['en', 'zh'] as const)('explains direct UDP hostname rejections in every
     const html = await renderPreview(language, { fileWarnings, rows: [{
       index: 0, targets: [], ok: false, warnings: [],
       error: { code: 'VALIDATION_FAILED', message: 'private-error',
-        params: { reason_code: 'udp_target_requires_ip', field: 'target' } },
+        request_id: 'r1', details: { reason_code: 'udp_target_requires_ip', field: 'target' } },
     }] });
     expect(html).toContain(copy[language].templates.udpTarget);
     expect(html).not.toContain('private-error');
   }
+});
+
+it.each(['en', 'zh'] as const)('marks conflicts separately and identifies the earlier duplicate row in %s', async language => {
+  const conflict: PreviewRow = {
+    index: 2, targets: [], ok: false, warnings: [],
+    error: { code: 'CONFLICT', message: 'private-error',
+      request_id: 'r1', details: { reason_code: 'duplicate_item', conflict_index: '0' } },
+  };
+  const html = await renderPreview(language, { rows: [...rows, conflict], total: 3, rejected: 2 });
+  const labels = copy[language];
+  expect(html).toContain(labels.previewTable.duplicateRow.replace('{{number}}', '1'));
+  expect(html).toContain(labels.previewTable.filters.conflicts.replace('{{count}}', '1'));
+  expect(html).toContain(labels.export.preview);
+  expect(html).not.toContain('private-error');
 });

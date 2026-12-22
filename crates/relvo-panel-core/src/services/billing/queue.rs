@@ -49,6 +49,8 @@ impl Default for QueueConfig {
 pub struct PendingBatch {
     pub authed_node: Uuid,
     pub batch: IngestBatch,
+    /// Reserved together with the first report, under the global item cap.
+    pub(super) additional: Vec<IngestBatch>,
     /// Completed only after the flush transaction commits (or with
     /// the batch's validation/conflict error). Never acked early.
     pub reply: oneshot::Sender<Result<TrafficBatchAck, ApiError>>,
@@ -97,7 +99,16 @@ impl BatchQueue {
         authed_node: Uuid,
         batch: IngestBatch,
     ) -> Result<oneshot::Receiver<Result<TrafficBatchAck, ApiError>>, ApiError> {
-        let items = batch.items.len();
+        self.enqueue_group(authed_node, batch, Vec::new())
+    }
+
+    pub(super) fn enqueue_group(
+        &self,
+        authed_node: Uuid,
+        batch: IngestBatch,
+        additional: Vec<IngestBatch>,
+    ) -> Result<oneshot::Receiver<Result<TrafficBatchAck, ApiError>>, ApiError> {
+        let items = batch.items.len() + additional.iter().map(|b| b.items.len()).sum::<usize>();
         let node_id = batch.node_id;
         let mut inner = self.lock_inner();
         if inner.closed {
@@ -127,6 +138,7 @@ impl BatchQueue {
         inner.pending.push(PendingBatch {
             authed_node,
             batch,
+            additional,
             reply: tx,
         });
         Ok(rx)
@@ -138,7 +150,7 @@ impl BatchQueue {
         self.lock_inner().closed = true;
     }
 
-    // Remember a failed writer even if its waiter was another HTTP task
+    // Remember a failed writer even if its waiter was another hub task
     // or flusher, or a concurrent shutdown has already observed the error.
     pub(super) fn record_failure(&self) {
         let mut inner = self.lock_inner();

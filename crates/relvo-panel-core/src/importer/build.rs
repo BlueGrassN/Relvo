@@ -2,7 +2,6 @@
 //! one-target routes with service defaults, plus intra-file duplicate
 //! rejection.
 
-use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use serde_json::json;
@@ -75,6 +74,7 @@ pub(crate) fn build_route(
         rate_limit: RateLimitDto::default(),
         cutoff_mode_override: None,
         multiplier_override_bps: None,
+        confirm_free_rate: false,
         traffic_limit_bytes: seed.traffic_limit_bytes,
         traffic_reset_cycle: ResetCycle::None,
         traffic_alert_pct: None,
@@ -97,8 +97,7 @@ pub(crate) fn finish(
     mut reports: Vec<ImportItemReport>,
     file_warnings: Vec<ImportWarning>,
 ) -> ImportOutcome {
-    let mut kept: Vec<RouteCreateRequest> = Vec::new();
-    let mut seen_refs: HashSet<String> = HashSet::new();
+    let mut kept: Vec<(usize, RouteCreateRequest)> = Vec::new();
     let mut accepted_routes = items.into_iter();
     for report in &mut reports {
         if !report.ok {
@@ -130,40 +129,39 @@ pub(crate) fn finish(
             *report = err_item(report.index, None, Vec::new(), &failure);
             continue;
         }
-        let dup_ref = route
-            .external_ref
-            .as_ref()
-            .is_some_and(|r| !seen_refs.insert(r.clone()));
-        let dup_listen = kept.iter().any(|other| {
-            route.listen_port_start == other.listen_port_start
-                && ip_overlap(
-                    effective_ip(route.listen_ip_override.as_deref()),
-                    effective_ip(other.listen_ip_override.as_deref()),
-                )
-                && proto_overlap(route.protocol, other.protocol)
+        // Only previously accepted rows can claim an identity. Keep their
+        // original source indices even when earlier records were rejected.
+        let duplicate = kept.iter().find(|(_, other)| {
+            (route.external_ref.is_some() && route.external_ref == other.external_ref)
+                || (route.listen_port_start == other.listen_port_start
+                    && ip_overlap(
+                        effective_ip(route.listen_ip_override.as_deref()),
+                        effective_ip(other.listen_ip_override.as_deref()),
+                    )
+                    && proto_overlap(route.protocol, other.protocol))
         });
-        if dup_ref || dup_listen {
+        if let Some((index, _)) = duplicate {
             report.ok = false;
-            let mut failure = ItemFailure::new("duplicate_item", "duplicate import item", "listen");
-            failure.code = ErrorCode::Conflict;
-            let mut params = HashMap::new();
-            params.insert("reason_code".to_string(), failure.reason.to_string());
-            params.insert("field".to_string(), failure.field.clone());
             report.error = Some(ApiErrorBody {
-                code: failure.code,
-                message: failure.message.to_string(),
-                params,
-                request_id: None,
+                code: ErrorCode::Conflict,
+                message: "duplicate import item".into(),
+                params: [
+                    ("reason_code".into(), "duplicate_item".into()),
+                    ("field".into(), "listen".into()),
+                    ("conflict_index".into(), index.to_string()),
+                ]
+                .into(),
+                request_id: uuid::Uuid::new_v4().to_string(),
             });
         } else {
-            kept.push(route);
+            kept.push((report.index, route));
         }
     }
     let accepted = kept.len();
     let total = reports.len();
     ImportOutcome {
         format,
-        items: kept,
+        items: kept.into_iter().map(|(_, route)| route).collect(),
         report: ImportReport {
             format,
             total,

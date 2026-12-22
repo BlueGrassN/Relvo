@@ -50,6 +50,20 @@ pub struct NodeTrafficRollupResponse {
     pub counted_quota_bytes: i64,
 }
 
+/// Host interface counter deltas in a UTC bucket. These measurements
+/// include other applications in the agent's network namespace. They
+/// are independent of application traffic and never affect quotas.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InterfaceTrafficResponse {
+    pub node_id: Uuid,
+    pub bucket_type: BucketType,
+    pub bucket_start: DateTime<Utc>,
+    pub rx_bytes: i64,
+    pub tx_bytes: i64,
+    pub observed_seconds: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

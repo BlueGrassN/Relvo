@@ -216,7 +216,7 @@ describe('errorMessageKey', () => {
 
   it('falls back to generic for unknown errors and unmapped codes', () => {
     expect(errorMessageKey(new Error('boom'))).toEqual({ ns: 'common', key: 'errors.generic' });
-    expect(errorMessageKey(apiError('PRO_FEATURE_REQUIRED', 403))).toEqual({
+    expect(errorMessageKey(apiError('LOOP_DETECTED', 409))).toEqual({
       ns: 'common',
       key: 'errors.generic',
     });

@@ -4,8 +4,17 @@ use relvo_panel_core::entity::{traffic_batch, traffic_delta};
 use relvo_panel_core::migration::connect;
 use relvo_panel_core::services::lifecycle::sweep::period_counted_bytes;
 
-fn hour(iso: &str) -> i64 {
-    DateTime::parse_from_rfc3339(iso).unwrap().timestamp()
+/// Choose a recent billing day valid in every month. The sample must be
+/// inside minute retention even when the test is run years after checkout.
+fn recent_reset(local_offset: i64) -> (i64, i32) {
+    use chrono::Datelike;
+    let date = (Utc::now() - chrono::Duration::days(2)).date_naive();
+    let date = date.with_day(date.day().min(28)).unwrap();
+    let midnight = date.and_hms_opt(0, 0, 0).unwrap().and_utc();
+    (
+        midnight.timestamp() - local_offset,
+        i32::try_from(date.day()).unwrap(),
+    )
 }
 
 fn wal_batch(node: Uuid, route: Uuid, seq_id: i64, first: i64, next: i64) -> IngestBatch {
@@ -32,12 +41,12 @@ fn wal_batch(node: Uuid, route: Uuid, seq_id: i64, first: i64, next: i64) -> Ing
 async fn exercise(db: &DatabaseConnection) {
     use relvo_panel_core::entity::{grant_usage_period, route_usage_period};
     let (ws, policy, group, node_id, route_id, grant) = (id(1), id(2), id(3), id(4), id(5), id(6));
-    let first = hour("2026-01-31T14:00:00Z");
-    let next = first + 3600; // Feb 1 00:00 in Tokyo; still Jan 31 in UTC.
+    let (next, reset) = recent_reset(9 * 3600);
+    let first = next - 3600; // Tokyo midnight, still the preceding UTC date.
     Migrator::up(db, None).await.unwrap();
     seed_base(db, ws, policy, group, node_id, route_id).await;
     seed_grant(db, grant, ws, policy, 1000, None, None).await;
-    exec(db, "UPDATE node SET node_billing_direction='nic_max_rx_tx', billing_timezone='Asia/Tokyo' WHERE id=$1", vec![u(node_id)]).await;
+    exec(db, "UPDATE node SET node_billing_direction='nic_max_rx_tx', billing_timezone='Asia/Tokyo', billing_reset_day=$2 WHERE id=$1", vec![u(node_id), i32v(reset)]).await;
     exec(
         db,
         "UPDATE node_group SET billing_direction='max_inout', multiplier_bps=5000 WHERE id=$1",
@@ -150,7 +159,7 @@ async fn exercise(db: &DatabaseConnection) {
             route_days[0].bucket_start.timestamp(),
             route_days[0].billed_bytes
         ),
-        (hour("2026-01-31T00:00:00Z"), 4)
+        (first.div_euclid(86400) * 86400, 4)
     );
     for bucket in [BucketType::Hour, BucketType::Day] {
         let q = TrafficRollupQuery {
@@ -263,33 +272,14 @@ async fn compacted_periods_sqlite() {
 #[tokio::test]
 #[ignore = "requires a disposable native PostgreSQL URL (RELVO_TEST_POSTGRES_URL); creates an isolated schema"]
 async fn compacted_periods_postgres() {
-    use futures_util::FutureExt;
-    use sea_orm::{ConnectOptions, Database};
-    let url = std::env::var("RELVO_TEST_POSTGRES_URL").expect("explicit disposable PostgreSQL URL");
-    let admin = Database::connect(&url).await.unwrap();
-    let schema = format!("billing_{}", Uuid::new_v4().simple());
-    admin
-        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .unwrap();
-    let mut options = ConnectOptions::new(url);
-    options
-        .set_schema_search_path(schema.clone())
-        .max_connections(2);
-    let db = Database::connect(options).await.unwrap();
-    // Always clean up the isolated schema, including an assertion failure.
-    let result = std::panic::AssertUnwindSafe(exercise(&db))
-        .catch_unwind()
-        .await;
-    db.close().await.unwrap();
-    admin
-        .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .unwrap();
-    if let Err(err) = result {
-        std::panic::resume_unwind(err);
-    }
+    postgres(exercise).await;
 }
+
+#[cfg(feature = "postgres")]
+#[path = "../support/postgres.rs"]
+mod isolated;
+#[cfg(feature = "postgres")]
+pub(super) use isolated::postgres;
 
 #[tokio::test]
 async fn grant_waterfall_uses_event_time_within_each_workspace() {
@@ -329,18 +319,19 @@ async fn grant_waterfall_uses_event_time_within_each_workspace() {
 
 #[tokio::test]
 async fn delayed_minute_samples_count_in_their_local_month_once() {
-    for (zone, sample) in [
-        ("Asia/Kolkata", "2026-11-30T18:45:32Z"),
-        ("Asia/Kathmandu", "2026-11-30T18:20:15Z"),
+    for (zone, offset, elapsed) in [
+        ("Asia/Kolkata", 5 * 3600 + 30 * 60, 15 * 60 + 32),
+        ("Asia/Kathmandu", 5 * 3600 + 45 * 60, 5 * 60 + 15),
     ] {
+        let (midnight, reset) = recent_reset(offset);
         let f = fixture().await;
         update(
             &f.db,
-            "UPDATE node SET billing_timezone=? WHERE id=?",
-            vec![s(zone), u(f.node)],
+            "UPDATE node SET billing_timezone=?, billing_reset_day=? WHERE id=?",
+            vec![s(zone), i32v(reset), u(f.node)],
         )
         .await;
-        let at = hour(sample);
+        let at = midnight + elapsed;
         let mut report = batch(f.node, 1, vec![item(f.route, "ingress", 100, 0, 42, 0, 0)]);
         report.reported_at_unix = at + 86400;
         report.items[0].period_hour_unix = at;

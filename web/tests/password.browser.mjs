@@ -1,4 +1,4 @@
-// Run from either web/ or web-pro/ with a built bundle. All data is synthetic.
+// Run with a built bundle. All data is synthetic.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { chrome } from './panels-chrome.mjs';
@@ -33,7 +33,7 @@ for (const lang of ['en', 'zh']) {
           if (window.writes === 1) {
             await new Promise(resolve => { window.rejectCurrent = resolve; });
             return Response.json({code:'VALIDATION_FAILED', message:'private diagnostic',
-              params:{reason_code:'current_password_invalid'}}, {status:400});
+              request_id:'r4',details:{reason_code:'current_password_invalid'}}, {status:400});
           }
           if (window.writes === 2) return Response.json({code:'RATE_LIMITED', message:'fixture'}, {status:429});
           if (window.writes === 3) throw new TypeError('fixture network failure');

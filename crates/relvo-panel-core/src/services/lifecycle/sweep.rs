@@ -3,7 +3,7 @@
 //!
 //! Transitions:
 //! - route expiry: `expires_at <= now` and `lifecycle_state =
-//!   'active'` -> `'expired_suspended'` (ports retained, never
+//!   'active'` (or previously stopped for quota) -> `'expired_suspended'` (ports retained, never
 //!   deleted here).
 //! - resets: due routes/grants zero their used counters and advance
 //!   `reset_at` (see `period`).
@@ -55,8 +55,8 @@ pub struct SweepReport {
 }
 
 mod fuse;
-pub(crate) use fuse::node_fuse;
 pub use fuse::{NodeFuseOutcome, evaluate_node_fuse, period_counted_bytes};
+pub(crate) use fuse::{evaluate_metered_node, node_fuse};
 
 pub(crate) fn panel_event(
     event_type: &str,
@@ -72,22 +72,37 @@ pub(crate) fn panel_event(
     }
 }
 
-async fn expire_routes<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u64, DbErr> {
+async fn expire_routes<C: ConnectionTrait>(
+    db: &C,
+    now: DateTime<Utc>,
+    events: &mut Vec<PanelEvent>,
+) -> Result<u64, DbErr> {
     let res = route::Entity::update_many()
         .col_expr(
             route::Column::LifecycleState,
             sea_orm::sea_query::Expr::val("expired_suspended"),
         )
         .filter(route::Column::ExpiresAt.lte(now))
-        .filter(route::Column::LifecycleState.eq("active"))
-        .exec(db)
+        .filter(route::Column::LifecycleState.is_in(["active", "quota_exceeded"]))
+        .exec_with_returning(db)
         .await?;
-    Ok(res.rows_affected)
+    for row in &res {
+        events.push(panel_event(
+            "route_expired",
+            serde_json::json!({"route_id": row.id}),
+            now,
+        ));
+    }
+    Ok(res.len() as u64)
 }
 
 // Writers persist the next reset when the route or policy cycle changes.
 // A missing anchor means the row is not scheduled.
-async fn reset_routes<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u64, DbErr> {
+async fn reset_routes<C: ConnectionTrait>(
+    db: &C,
+    now: DateTime<Utc>,
+    events: &mut Vec<PanelEvent>,
+) -> Result<u64, DbErr> {
     let mut query = route::Entity::find()
         .filter(route::Column::TrafficResetAt.lte(now))
         .filter(route::Column::TrafficResetCycle.is_in(["monthly", "rolling_30d"]))
@@ -107,13 +122,24 @@ async fn reset_routes<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<
             row.id,
         )
         .map_err(|e| DbErr::Custom(e.message))?;
-        rollover::close_route(db, row.id, row.traffic_used_bytes, cycle, reset_at, now).await?;
+        let next =
+            rollover::close_route(db, row.id, row.traffic_used_bytes, cycle, reset_at, now).await?;
+        events.push(rollover::route_reset(
+            row.id,
+            row.traffic_used_bytes,
+            next,
+            now,
+        ));
         count += 1;
     }
     Ok(count)
 }
 
-async fn reset_grants<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<u64, DbErr> {
+async fn reset_grants<C: ConnectionTrait>(
+    db: &C,
+    now: DateTime<Utc>,
+    events: &mut Vec<PanelEvent>,
+) -> Result<u64, DbErr> {
     let mut query = quota_grant::Entity::find()
         .filter(quota_grant::Column::ResetAt.lte(now))
         .order_by_asc(quota_grant::Column::Id);
@@ -148,7 +174,8 @@ async fn reset_grants<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<
         if cycle == ResetCycle::None {
             continue;
         }
-        rollover::close_grant(db, &row, cycle, reset_at, now).await?;
+        let next = rollover::close_grant(db, &row, cycle, reset_at, now).await?;
+        events.push(rollover::grant_reset(row.id, Some(next), now));
         count += 1;
     }
     Ok(count)
@@ -157,28 +184,31 @@ async fn reset_grants<C: ConnectionTrait>(db: &C, now: DateTime<Utc>) -> Result<
 /// Full sweep inside the caller's transaction scope: expiry, resets,
 /// then per-node fuse evaluation. Events are returned for the caller
 /// to publish after commit.
-pub async fn run_sweep_in_txn<C: ConnectionTrait>(
-    db: &C,
+pub async fn run_sweep_in_txn(
+    db: &sea_orm::DatabaseTransaction,
     now: DateTime<Utc>,
     events: &mut Vec<PanelEvent>,
 ) -> Result<SweepReport, ApiError> {
-    sweep_db(db, now, events, None)
+    sweep_db(db, now, events, None, None)
         .await
         .map_err(ApiError::from)
 }
 
-pub(super) async fn sweep_db<C: ConnectionTrait>(
-    db: &C,
+pub(super) async fn sweep_db(
+    db: &sea_orm::DatabaseTransaction,
     now: DateTime<Utc>,
     events: &mut Vec<PanelEvent>,
     gate: Option<&dyn crate::services::route::RouteActivationGate>,
+    flow: Option<&dyn crate::hub::flow::FlowCoordinator>,
 ) -> Result<SweepReport, DbErr> {
     let mut report = SweepReport {
-        routes_expired: expire_routes(db, now).await?,
-        routes_reset: reset_routes(db, now).await?,
-        grants_reset: reset_grants(db, now).await?,
-        routes_reactivated: super::reactivate::reconcile_capacity(db, None, now, events, gate)
-            .await?,
+        routes_expired: expire_routes(db, now, events).await?,
+        routes_reset: reset_routes(db, now, events).await?,
+        grants_reset: reset_grants(db, now, events).await?,
+        routes_reactivated: super::reactivate::reconcile_capacity(
+            db, None, now, events, gate, flow,
+        )
+        .await?,
         ..Default::default()
     };
 

@@ -22,13 +22,13 @@ function channel() {
   }
 }
 
-export function useCatalog(scope: string | null) {
+export function useCatalog(scope: string | null, maxHops?: number) {
   const client = useQueryClient();
-  const key = queryKey(scope);
+  const key = [...queryKey(scope), maxHops] as const;
   const query = useQuery({
     queryKey: key, queryFn: ({ signal }) => {
       if (!scope) throw new Error('Missing template scope');
-      return loadTemplates(scope, signal);
+      return loadTemplates(scope, signal, maxHops);
     },
     enabled: !!scope, retry: false, gcTime: 0, staleTime: 2000, refetchOnWindowFocus: 'always',
   });
@@ -53,7 +53,7 @@ export function useCatalog(scope: string | null) {
     if (snapshot.revision !== current.revision) return 'errors.concurrent';
     if (!snapshot.revision) return 'errors.sync';
     try {
-      const saved = await saveTemplates(scope, snapshot.revision, paths);
+      const saved = await saveTemplates(scope, snapshot.revision, paths, maxHops);
       await client.cancelQueries({ queryKey: key });
       if (client.getQueryState(key)) client.setQueryData(key, saved);
       const events = channel();

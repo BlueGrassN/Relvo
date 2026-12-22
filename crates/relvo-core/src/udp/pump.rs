@@ -5,7 +5,7 @@ use relvo_transport::frame::{FrameError, read_udp_dgram, write_udp_dgram};
 use tokio::io::{self as async_io, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-/// Pumps one established RV v1 UDP stream with bounded, independently driven
+/// Pumps one established RV UDP stream with bounded, independently driven
 /// send and receive queues. A clean EOF closes just its direction.
 pub async fn pump_udp_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,

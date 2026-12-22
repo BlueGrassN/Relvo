@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NodeResponse, RouteResponse } from '../../routes/routesApi';
-import { loadEdges, routeEdges } from './edges';
+import { edgeTransport, loadEdges, routeEdges } from './edges';
 
 const services = vi.hoisted(() => ({
   listRouteNodes: vi.fn(), listRoutes: vi.fn(), getRouteStatus: vi.fn(), listGroupMembers: vi.fn(),
@@ -40,6 +40,13 @@ describe('eligible local measurements', () => {
     expect(routeEdges(rule, new Map(index).set(id(2), {...nodes[1],status:'offline'}), [])).toEqual([]);
   });
 
+  it('restricts the signed route length and flags individual edges with a via endpoint', () => {
+    const via = { ...rule, hops: [{ ...rule.hops[0], endpoint:'gateway.test:443/edge', via_endpoint:'via.test:443' },rule.hops[1]] };
+    expect(routeEdges(via, index, [], 1)).toEqual([]);
+    expect(routeEdges(via, index, [], 2).map(edge => edge.via)).toEqual([true, false]);
+    expect(routeEdges(via, index, [])[0].key).not.toEqual(routeEdges(rule, index, [])[0].key);
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     services.listRouteNodes.mockResolvedValue({ items: nodes });
@@ -54,6 +61,28 @@ describe('eligible local measurements', () => {
     expect(await loadEdges(id(20), new AbortController().signal)).toHaveLength(2);
     expect(services.getRouteStatus).toHaveBeenCalledTimes(1);
     expect(services.listGroupMembers).not.toHaveBeenCalled();
+  });
+
+  it('requires one full signed chain and never joins adjacent hops of different rules', async () => {
+    const load = () => loadEdges(id(20),new AbortController().signal,3,true);
+    expect(await load()).toMatchObject([{path:{ruleId:rule.id,nodes:[id(1),id(2),id(3)],schemes:['wss','tls']}}]);
+    services.getRouteStatus.mockImplementation(async (route_id:string) =>
+      [1,2,3].map(n => ({route_id,node_id:id(n),applied_version:1,desired_version:2,state:'synced'})));
+    expect(await load()).toEqual([]);
+    services.getRouteStatus.mockImplementation(async (route_id:string) =>
+      (route_id === rule.id ? [1,2] : [2,3]).map(n => ({route_id,node_id:id(n),applied_version:1,state:'synced'})));
+    expect(await load()).toEqual([]);
+  });
+
+  it('keeps the signed CDN path and query intact for paired and full-path tests', async () => {
+    const endpoint = 'cdn.example.test:8443/distribution/node?region=east';
+    const hops = [{ ...rule.hops[0], scheme:'cdn_wss', endpoint }, rule.hops[1]];
+    services.listRoutes.mockResolvedValue({ items: [{ ...rule, hops }], page:1, per_page:200, total:1 });
+    const links = await loadEdges(id(20), new AbortController().signal);
+    expect(links[0]).toMatchObject({ scheme:'cdn_wss', endpoint });
+    const chains = await loadEdges(id(20), new AbortController().signal, 3, true);
+    expect(chains).toHaveLength(1);
+    expect(edgeTransport(chains[0])).toBe('CDN-WSS → TLS');
   });
 
   it('requires same-rule synchronization on both ends', async () => {

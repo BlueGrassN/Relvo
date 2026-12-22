@@ -91,7 +91,7 @@ async fn cert_lifecycle_30d_renewal_and_crl_revoke() {
             .expect("ledger string")
             .to_owned();
         let owner = entry.split('|').next().expect("owner").to_owned();
-        let aged = format!("{owner}|{}", before - 86_400);
+        let aged = format!("{owner}|{}", before + 30 * 86_400 - 25 * 3600);
         ledger
             .as_object_mut()
             .expect("ledger object")
@@ -189,6 +189,7 @@ async fn reconnect_unchanged_returns_304_up_to_date() {
                 snapshot_hash: vec![],
                 crl_version: 0,
                 protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+                refresh_crl: false,
             })))
             .await;
         let reply = agent.recv_envelope(Duration::from_secs(5)).await;
@@ -213,6 +214,7 @@ async fn reconnect_unchanged_returns_304_up_to_date() {
             snapshot_hash: hash,
             crl_version: 0,
             protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+            refresh_crl: false,
         })))
         .await;
     let reply = agent.recv_envelope(Duration::from_secs(5)).await;
@@ -359,6 +361,7 @@ async fn crl_update_delivered_over_ws_after_revoke_and_restart() {
                 snapshot_hash: vec![],
                 crl_version: 0,
                 protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+                refresh_crl: false,
             })))
             .await;
         let reply = agent.recv_envelope(Duration::from_secs(5)).await;
@@ -421,6 +424,7 @@ async fn crl_update_delivered_over_ws_after_revoke_and_restart() {
             snapshot_hash: vec![],
             crl_version: version_before,
             protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+            refresh_crl: false,
         })))
         .await;
     // Primary reply first (fresh hub baseline -> full snapshot),

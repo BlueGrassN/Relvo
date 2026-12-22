@@ -81,7 +81,8 @@ function usePortalPage<T extends { id: string }>(
 }
 
 const validGrant = (grant: QuotaGrantResponse, workspaceId: string) =>
-  grant.workspace_id === workspaceId && Number.isFinite(grant.total_bytes) && Number.isFinite(grant.used_bytes);
+  grant.workspace_id === workspaceId && typeof grant.read_only === 'boolean'
+  && Number.isFinite(grant.total_bytes) && Number.isFinite(grant.used_bytes);
 
 export function usePortalQuota(scope: PortalScope | null, grantPage?: number) {
   const grants = usePortalPage('grants', scope, listGrants, validGrant, grantPage);

@@ -40,8 +40,8 @@ const node = { name: 'fixture-node', status: 'online', updated_at: '2026-04-29T2
 const publicStatus: PublicStatusResponse = {
   generated_at: '2026-04-29T20:07:11Z',
   node_counts: { total: 1, online: 1, offline: 0, drain: 0, paused_quota: 0 },
-  route_counts: { total: 0, active: 0, suspended: 0, expired_suspended: 0, quota_exceeded: 0, suspended_pro: 0 },
-  sync_counts: { total: 0, synced: 0, pending: 0, failed: 0 },
+  route_counts: { total: 0, active: 0, suspended: 0, expired_suspended: 0, quota_exceeded: 0, suspended_extension: 0 },
+  sync_counts: { received: 0, bound: 0, total: 0, synced: 0, pending: 0, failed: 0 },
   nodes: [node],
 };
 const announcement = {

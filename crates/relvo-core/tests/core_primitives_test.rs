@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::mem::{align_of, size_of};
+use std::mem::{align_of, offset_of, size_of};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use relvo_core::dns::{
     DnsError, DnsPolicy, DnsResolver, is_cloud_metadata_ip, is_ssrf_forbidden_ip,
     validate_candidates,
 };
-use relvo_core::metrics::{CacheLineU64, RuleMetrics, TrafficDeltaSnapshot};
+use relvo_core::metrics::{CacheLineU64, RuleMetrics, TrafficDeltaSnapshot, UdpSessionCount};
 use relvo_core::ratelimit::AtomicTokenBucket;
 use tokio::time::{Instant, timeout};
 use uuid::Uuid;
@@ -18,7 +18,25 @@ use uuid::Uuid;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_metrics_alignment_and_delta_drain() {
     assert_eq!(align_of::<CacheLineU64>(), 64);
-    assert_eq!(size_of::<RuleMetrics>(), 9 * 64);
+    assert_eq!(size_of::<CacheLineU64>(), 64);
+    assert_eq!(align_of::<UdpSessionCount>(), 64);
+    assert_eq!(size_of::<UdpSessionCount>(), 64);
+    // The log and sampler have their own metadata. Check the actual hot
+    // counters rather than using total struct size as a proxy for isolation.
+    let offsets = [
+        offset_of!(RuleMetrics, raw_in),
+        offset_of!(RuleMetrics, raw_out),
+        offset_of!(RuleMetrics, wire_rx),
+        offset_of!(RuleMetrics, wire_tx),
+        offset_of!(RuleMetrics, diag_bytes),
+        offset_of!(RuleMetrics, active_conns),
+        offset_of!(RuleMetrics, active_udp_sessions),
+        offset_of!(RuleMetrics, total_conns),
+    ];
+    for (i, offset) in offsets.iter().enumerate() {
+        assert_eq!(offset % 64, 0);
+        assert!(!offsets[..i].contains(offset));
+    }
     let metrics = Arc::new(RuleMetrics::default());
     let mut workers = Vec::new();
     for _ in 0..8 {
@@ -32,6 +50,7 @@ async fn test_metrics_alignment_and_delta_drain() {
                 metrics.wire_rx.add(3);
                 metrics.wire_tx.add(4);
                 metrics.diag_bytes.add(5);
+                metrics.add_forwarded(6);
             }
             metrics.active_conns.sub(1);
         }));
@@ -41,13 +60,14 @@ async fn test_metrics_alignment_and_delta_drain() {
     }
     metrics.active_conns.add(1);
     metrics.active_udp_sessions.add(2);
+    assert_eq!(metrics.wire_totals(), (72_000, 80_000));
     assert_eq!(
         metrics.drain_delta(),
         TrafficDeltaSnapshot {
             raw_in: 8_000,
             raw_out: 16_000,
-            wire_rx: 24_000,
-            wire_tx: 32_000,
+            wire_rx: 72_000,
+            wire_tx: 80_000,
             diag_bytes: 40_000,
             active_conns: 1,
             total_conns: 8,
@@ -61,6 +81,7 @@ async fn test_metrics_alignment_and_delta_drain() {
             ..TrafficDeltaSnapshot::default()
         }
     );
+    assert_eq!(metrics.wire_totals(), (0, 0));
     assert_eq!(metrics.active_udp_sessions.load(), 2);
 }
 

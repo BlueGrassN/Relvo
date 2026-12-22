@@ -323,12 +323,16 @@ mod isolated {
             let allowed = wrap_udp_ppv2(claimed, listen, b"open B").unwrap();
             b.send_to(&allowed, listen).await.unwrap();
             let source_b = receive(&target_b, &allowed).await;
-            assert_ne!(source_b, source_a);
+            // Linux may immediately reuse a closed UDP socket's local port.
+            // A delayed reply from the evicted target must reach neither
+            // client, even when the next upstream has the same address.
+            target_a.send_to(b"late A", source_a).await.unwrap();
+            tokio::join!(assert_quiet(&a), assert_quiet(&b));
             // Trusted-proxy mode decodes PPv2 on every packet, so follow-up
             // datagrams must carry a fresh header for the claimed client.
             let still_b = wrap_udp_ppv2(claimed, listen, b"still B").unwrap();
             b.send_to(&still_b, listen).await.unwrap();
-            assert_eq!(receive(&target_b, &still_b).await, source_b);
+            assert_eq!(receive(&target_b, b"still B").await, source_b);
             assert_eq!(guard_b.active_connections(), 1);
             assert_eq!(metrics.active_udp_sessions.load(), 1);
             assert_eq!(guard_a.active_connections(), 0);

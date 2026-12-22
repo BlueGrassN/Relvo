@@ -3,7 +3,7 @@
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Select, Set,
-    sea_query::{Expr, ExprTrait, Query},
+    sea_query::{Expr, Query},
 };
 use uuid::Uuid;
 
@@ -167,8 +167,7 @@ impl QuotaService {
         let private = Query::select()
             .column(G::PolicyId)
             .from(quota_grant::Entity)
-            .and_where(Expr::col(G::Id).eq(Expr::col(G::PolicyId)))
-            .and_where(G::ExternalRef.starts_with(super::supplemental::PREFIX))
+            .and_where(G::ReadOnly.eq(true))
             .to_owned();
         let mut query =
             policies_for(workspace).filter(quota_policy::Column::Id.not_in_subquery(private));
@@ -196,7 +195,7 @@ impl QuotaService {
         actor_id: Option<Uuid>,
     ) -> Result<QuotaPolicyResponse, ApiError> {
         let txn = begin_immediate(&self.db).await?;
-        super::supplemental::require_manual_policy(&txn, id).await?;
+        super::access::require_writable_policy(&txn, id).await?;
         // Validate the resulting policy while holding the row lock.
         let mut query = quota_policy::Entity::find_by_id(id);
         if txn.get_database_backend() == DbBackend::Postgres {

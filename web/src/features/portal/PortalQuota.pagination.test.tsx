@@ -54,10 +54,10 @@ const request = (list: List, page: number) => [
   },
 ];
 const grant = (n: number) => ({
-  id: 'grant-' + n, workspace_id: workspace, policy_id: 'plan-' + n, total_bytes: 1000, used_bytes: 1000 - n,
+  id: 'grant-' + n, workspace_id: workspace, read_only: false, policy_id: 'policy-' + n, total_bytes: 1000, used_bytes: 1000 - n,
 });
 const policy = (n: number): QuotaPolicyResponse => ({
-  id: 'plan-' + n, name: 'Plan ' + n, traffic_limit_bytes: 500,
+  id: 'policy-' + n, name: 'Policy ' + n, traffic_limit_bytes: 500,
   max_rules: 10, max_ports: 5, allow_udp: true, allow_direct: true, reset_cycle: 'none', cutoff_mode: 'hard_cut',
   allowed_ingress_group_ids: [], allowed_egress_group_ids: [],
 });
@@ -127,7 +127,7 @@ afterEach(() => {
 describe('member ingress grant selection', () => {
   const entry = { id: 'route', workspace_id: workspace, lifecycle_state: 'active',
     ingress_group_id: '13333333-1111-4111-8111-111111111111', listen_port_start: 12345, listen_port_end: 12345,
-    targets: [], hops: [], tags: [], protocol: 'tcp', matcher_type: 'port' };
+    targets: [{ host: 'example.test', port: 443 }], hops: [], tags: [], protocol: 'tcp', matcher_type: 'port' };
   function seed(total: number) {
     const pages = Array.from({ length: Math.ceil(total / 20) }, (_, i) => {
       const page = i + 1;
@@ -202,8 +202,8 @@ describe('portal quota server pages', () => {
       press('grants', common.table.previousPage));
     expect(read(changed.nodes, 'grants').pager.page).toBe(1);
     expect(read(changed.nodes, 'policies').pager.page).toBe(2);
-    expect(changed.html).toContain('Plan 21');
-    expect(changed.html).not.toContain('Plan 20');
+    expect(changed.html).toContain('Policy 21');
+    expect(changed.html).not.toContain('Policy 20');
     expect(get).not.toHaveBeenCalled();
   });
 
@@ -222,8 +222,8 @@ describe('portal quota server pages', () => {
     expect(get.mock.calls).toEqual([request(list, 11)]);
     const loaded = render(toLast(list));
     expect(loaded.html).toContain('Page 11 of 11, 201 rows');
-    expect(loaded.html).toContain(list === 'grants' ? '<dd>201 B</dd>' : 'Plan 201');
-    expect(loaded.html).not.toContain(list === 'grants' ? '<dd>20 B</dd>' : '>Plan 20<');
+    expect(loaded.html).toContain(list === 'grants' ? '<dd>201 B</dd>' : 'Policy 201');
+    expect(loaded.html).not.toContain(list === 'grants' ? '<dd>20 B</dd>' : '>Policy 20<');
     expect(read(loaded.nodes, other).items).toHaveLength(20);
     expect(render(toLast(list), press(list, enBilling.quota.pagination.first)).html).not.toContain('Page 11 of');
   });
@@ -275,7 +275,7 @@ describe('portal quota server pages', () => {
       const { html } = render();
       expect(html).toContain(enBilling.portalQuota.grants.unavailable);
       expect(html).not.toContain(enBilling.portalQuota.remaining);
-      expect(html).toContain('Plan 20');
+      expect(html).toContain('Policy 20');
     }
   });
 

@@ -29,8 +29,8 @@ mod inline_tests {
     use crate::hub::{Hub, HubDeps, HubLimits, reply_envelope};
     use crate::migration::Migrator;
     use crate::routes::auth::csrf::SESSION_COOKIE_NAME;
-    use crate::services::auth::SessionStore;
     use crate::services::auth::policy::{ROLE_USER, WebSessionAuthorizer, scopes_for_role};
+    use crate::services::auth::{ROLE_SUPER_ADMIN, SessionStore};
     use crate::state::{AppState, connect_sqlite};
     use crate::traits::{
         AuthSubject, EventBus, ExternalAuthenticator, ExternalCredential, PanelEvent,
@@ -240,6 +240,7 @@ mod inline_tests {
             }],
             error: None,
             stage_state: i32::from(ProtoStage::Completed),
+            ..Default::default()
         }
     }
 
@@ -251,7 +252,7 @@ mod inline_tests {
             segment_result: Some(completed_segment(task_id)),
             ..Default::default()
         });
-        let (fx, cookie) = fixture(dispatcher.clone()).await;
+        let (fx, cookie) = fixture_for(dispatcher.clone(), ROLE_SUPER_ADMIN).await;
         let body = json!({
             "task_id": task_id,
             "rule_id": Uuid::new_v4(),
@@ -286,7 +287,7 @@ mod inline_tests {
         bad["probe_count"] = json!(9);
         let (status, resp) = send(&fx.app, "POST", uri.clone(), Some(&cookie), Some(bad)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
-        assert_eq!(resp["params"]["field"], "probe_count");
+        assert_eq!(resp["details"]["field"], "probe_count");
         // Unauthenticated → 401.
         let (status, _) = send(&fx.app, "POST", uri, None, Some(body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -294,7 +295,7 @@ mod inline_tests {
     }
 
     #[tokio::test]
-    async fn throughput_route_decodes_credential_and_validates_streams() {
+    async fn throughput_route_checks_permissions_and_validates_streams() {
         let task_id = Uuid::new_v4();
         let node_id = Uuid::new_v4();
         let mut done = completed_segment(task_id);
@@ -308,7 +309,7 @@ mod inline_tests {
             crate::services::auth::policy::ROLE_SUPER_ADMIN,
         )
         .await;
-        // The response DTO never serializes the credential back.
+        // The panel must not pass user-supplied credentials to the dispatcher.
         let body = json!({
             "task_id": task_id,
             "target_node_id": Uuid::new_v4(),
@@ -316,7 +317,6 @@ mod inline_tests {
             "scheme": "tls",
             "duration_secs": 5,
             "streams": 1,
-            "tunnel_credential": "aabbcc",
         });
         let uri = format!("/api/v1/nodes/{node_id}/diag-throughput");
         let (reader, session) = fixture(dispatcher.clone()).await;
@@ -341,41 +341,123 @@ mod inline_tests {
         assert_eq!(status, StatusCode::OK, "{resp}");
         assert_eq!(resp["data"]["throughput_mbps"], 42.5);
         let calls = dispatcher.throughput_calls.lock().await;
-        assert_eq!(calls[0].1.tunnel_credential, vec![0xaa, 0xbb, 0xcc]);
+        assert_eq!(calls[0].1.tunnel_credential, Vec::<u8>::new());
         assert_eq!(calls[0].1.scheme, "tls");
         drop(calls);
         let mut bad = body;
-        bad["streams"] = json!(2);
+        bad["streams"] = json!(9);
         let (status, resp) = send(&fx.app, "POST", uri, Some(&cookie), Some(bad)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
-        assert_eq!(resp["params"]["field"], "streams");
+        assert_eq!(resp["details"]["field"], "streams");
         let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn path_checks_require_ownership_and_reject_untrusted_overrides() {
+        let task = Uuid::new_v4();
+        let dispatcher = Arc::new(FakeTaskDispatcher {
+            throughput_result: Some(completed_segment(task)),
+            ..Default::default()
+        });
+        let (admin, session) = fixture_for(dispatcher.clone(), ROLE_SUPER_ADMIN).await;
+        let (member, member_session) = fixture(dispatcher.clone()).await;
+        let node = Uuid::new_v4();
+        let rule = Uuid::new_v4();
+        let path = format!("/api/v1/nodes/{node}/diag-throughput-path");
+        let listener = format!("/api/v1/nodes/{node}/diag-listener");
+        let valid = json!({"task_id":task,"rule_id":rule,"duration_secs":15,"protocol":"tcp","streams":8,
+            "max_bytes":268_435_456,"bandwidth_bps":10_000_000_000_u64});
+        let (status, _) = send(
+            &member.app,
+            "POST",
+            path.clone(),
+            Some(&member_session),
+            Some(valid.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(
+            &member.app,
+            "POST",
+            listener.clone(),
+            Some(&member_session),
+            Some(json!({"task_id":task,"rule_id":rule})),
+        )
+        .await;
+        assert!(matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ));
+        let attempt = json!({"task_id":task,"rule_id":rule,"target_port":22});
+        let (status, _) = send(&admin.app, "POST", listener, Some(&session), Some(attempt)).await;
+        assert!(status.is_client_error());
+        for (key, value) in [
+            ("protocol", json!("udp")),
+            ("streams", json!(9)),
+            ("duration_secs", json!(16)),
+            ("max_bytes", json!(268_435_457)),
+            ("bandwidth_bps", json!(8000)),
+            ("endpoint", json!("forbidden.invalid:443")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            let (status, _) = send(
+                &admin.app,
+                "POST",
+                path.clone(),
+                Some(&session),
+                Some(invalid),
+            )
+            .await;
+            assert!(status.is_client_error(), "{key} returned {status}");
+        }
+        assert!(dispatcher.throughput_calls.lock().await.is_empty());
+        let (status, _) = send(&admin.app, "POST", path, Some(&session), Some(valid)).await;
+        assert_eq!(status, StatusCode::OK);
+        let requests = dispatcher.throughput_calls.lock().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].1.rule_id, rule.to_string());
+        assert_eq!(requests[0].1.endpoint, "");
+        assert_eq!(requests[0].1.streams, 8);
+        drop(requests);
+        let _ = std::fs::remove_dir_all(admin.dir);
+        let _ = std::fs::remove_dir_all(member.dir);
     }
 
     #[tokio::test]
     async fn ring_log_route_delivers_and_maps_entries() {
         let node_id = Uuid::new_v4();
+        let route_id = Uuid::new_v4();
         let dispatcher = Arc::new(FakeTaskDispatcher {
             ring_result: Some(RingLogSnapshot {
                 node_id: node_id.to_string(),
                 entries: vec![
                     RingLogEntry {
+                        route_id: None,
                         timestamp_unix: 1_700_000_000,
                         target: "relvo_agent".to_owned(),
                         message: "started".to_owned(),
                         log_level: i32::from(ProtoLogLevel::Info),
                     },
                     RingLogEntry {
+                        route_id: Some(route_id.to_string()),
                         timestamp_unix: 1_700_000_060,
-                        target: "relvo_agent::conn".to_owned(),
-                        message: "boom".to_owned(),
+                        target: relvo_proto::rule_failure::TARGET.to_owned(),
+                        message: "dns".to_owned(),
+                        log_level: i32::from(ProtoLogLevel::Error),
+                    },
+                    RingLogEntry {
+                        route_id: Some(route_id.to_string()),
+                        timestamp_unix: 1_700_000_080,
+                        target: relvo_proto::rule_failure::TARGET.to_owned(),
+                        message: "untrusted free-form details".to_owned(),
                         log_level: i32::from(ProtoLogLevel::Error),
                     },
                 ],
             }),
             ..Default::default()
         });
-        let (fx, cookie) = fixture(dispatcher.clone()).await;
+        let (fx, cookie) = fixture_for(dispatcher.clone(), ROLE_SUPER_ADMIN).await;
         let uri = format!(
             "/api/v1/nodes/{node_id}/ring-log?max_entries=10&since_unix=100&min_level=warn"
         );
@@ -384,7 +466,7 @@ mod inline_tests {
         assert_eq!(resp["data"]["node_id"], node_id.to_string());
         assert_eq!(
             resp["data"]["entries"].as_array().expect("entries").len(),
-            2
+            3
         );
         assert_eq!(resp["data"]["entries"][0]["level"], "info");
         assert_eq!(resp["data"]["entries"][1]["level"], "error");
@@ -397,6 +479,26 @@ mod inline_tests {
         assert_eq!(calls[0].1.since_unix, Some(100));
         assert_eq!(calls[0].1.min_level, i32::from(ProtoLogLevel::Warn));
         drop(calls);
+        let uri = format!("/api/v1/nodes/{node_id}/ring-log?route_id={route_id}&max_entries=1");
+        let (status, resp) = send(&fx.app, "GET", uri, Some(&cookie), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            resp["data"]["entries"].as_array().expect("entries").len(),
+            1
+        );
+        assert_eq!(resp["data"]["entries"][0]["route_id"], route_id.to_string());
+        assert_eq!(resp["data"]["entries"][0]["message"], "dns");
+        assert_eq!(
+            dispatcher.ring_calls.lock().await[1].1.route_id,
+            Some(route_id.to_string())
+        );
+        let uri = format!(
+            "/api/v1/nodes/{node_id}/ring-log?route_id={}",
+            Uuid::new_v4()
+        );
+        let (status, resp) = send(&fx.app, "GET", uri, Some(&cookie), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp["data"]["entries"], json!([]));
         // Query validation: bogus level / oversized page → 400.
         let uri = format!("/api/v1/nodes/{node_id}/ring-log?min_level=bogus");
         let (status, _) = send(&fx.app, "GET", uri, Some(&cookie), None).await;
@@ -414,12 +516,25 @@ mod inline_tests {
             timeout_ring: true,
             ..Default::default()
         });
-        let (fx, cookie) = fixture(dispatcher).await;
+        let (fx, cookie) = fixture_for(dispatcher, ROLE_SUPER_ADMIN).await;
         let uri = format!("/api/v1/nodes/{node_id}/ring-log");
         let (status, resp) = send(&fx.app, "GET", uri, Some(&cookie), None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{resp}");
         assert_eq!(resp["code"], "CONFLICT");
-        assert_eq!(resp["params"]["reason"], "timeout");
+        assert_eq!(resp["details"]["reason"], "timeout");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn ring_logs_are_not_part_of_member_connectivity_scope() {
+        let dispatcher = Arc::new(FakeTaskDispatcher::default());
+        let (fx, cookie) = fixture(dispatcher.clone()).await;
+        for suffix in [String::new(), format!("?route_id={}", Uuid::new_v4())] {
+            let uri = format!("/api/v1/nodes/{}/ring-log{suffix}", Uuid::new_v4());
+            let (status, _) = send(&fx.app, "GET", uri, Some(&cookie), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert!(dispatcher.ring_calls.lock().await.is_empty());
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 
@@ -511,7 +626,7 @@ mod inline_tests {
         let hub = test_hub(Duration::from_secs(60));
         let node_id = Uuid::new_v4();
         let (tx, mut rx) = mpsc::channel::<ControlEnvelope>(8);
-        let _close_rx = hub.open_slot(node_id, tx);
+        let _close_rx = hub.open_slot(node_id, tx, uuid::Uuid::new_v4());
         let task_id = Uuid::new_v4().to_string();
         let agent_task_id = task_id.clone();
         let agent_hub = hub.clone();
@@ -531,12 +646,8 @@ mod inline_tests {
                     &envelope,
                     Payload::DiagProgressEvent(DiagProgressEvent {
                         task_id: task_id.clone(),
-                        seq: 0,
-                        completed: false,
-                        throughput_mbps: 0.0,
-                        segments: vec![],
-                        error: None,
                         stage_state: i32::from(ProtoStage::Started),
+                        ..Default::default()
                     }),
                 );
                 assert!(
@@ -551,19 +662,15 @@ mod inline_tests {
                         task_id: task_id.clone(),
                         seq: 1,
                         completed: true,
-                        throughput_mbps: 0.0,
                         segments: vec![DiagSegmentResult {
-                            hop_index: 0,
                             from_node_id: node_id.to_string(),
                             to_label: "hop".to_owned(),
                             latency_ms: 1.0,
-                            packet_loss_pct: 0.0,
                             reachable: true,
-                            error_message: String::new(),
                             ..Default::default()
                         }],
-                        error: None,
                         stage_state: i32::from(ProtoStage::Completed),
+                        ..Default::default()
                     }),
                 );
                 if let Some(Payload::DiagProgressEvent(progress)) = done.payload.as_ref() {
@@ -576,7 +683,7 @@ mod inline_tests {
         });
         let dispatcher = HubDiagTaskDispatcher::new(hub.clone());
         let event = dispatcher
-            .segment(
+            .one_segment(
                 node_id,
                 DiagTaskRequest {
                     task_id: task_id.clone(),
@@ -586,20 +693,29 @@ mod inline_tests {
                     probe_count: 1,
                     timeout_ms: 1000,
                     include_hops: true,
+                    next_node_id: String::new(),
                 },
-                viewer,
+                Duration::from_secs(3),
             )
             .await
             .expect("segment completes");
         assert!(event.completed);
         assert_eq!(event.segments.len(), 1);
+        assert!(web.try_recv().is_err(), "child progress must stay private");
+        let parent = DiagProgressEvent {
+            task_id: Uuid::new_v4().to_string(),
+            ..event
+        };
+        dispatcher.publish_series(node_id, &parent, viewer).await;
         let published = tokio::time::timeout(Duration::from_secs(1), web.recv())
             .await
             .expect("web publish")
             .expect("event");
         assert!(crate::hub::web::diag_viewer(&published) == Some(viewer));
         let projection = crate::hub::web::project(&published, 1);
-        assert_eq!(projection.payload["task_id"], task_id);
+        assert_eq!(projection.payload["task_id"], parent.task_id);
+        assert_ne!(projection.payload["task_id"], task_id);
+        assert!(web.try_recv().is_err(), "only one terminal event");
         assert!(projection.payload.get("_relvo_web_viewer").is_none());
         agent.abort();
     }
@@ -609,7 +725,7 @@ mod inline_tests {
         let hub = test_hub(Duration::from_millis(60));
         let node_id = Uuid::new_v4();
         let (tx, _rx) = mpsc::channel::<ControlEnvelope>(4);
-        let _close_rx = hub.open_slot(node_id, tx);
+        let _close_rx = hub.open_slot(node_id, tx, uuid::Uuid::new_v4());
         let dispatcher = HubDiagTaskDispatcher::new(hub.clone());
         // Connected but silent agent: ring-log wait expires.
         let err = dispatcher
@@ -617,6 +733,7 @@ mod inline_tests {
                 node_id,
                 RingLogRequest {
                     node_id: node_id.to_string(),
+                    route_id: None,
                     max_entries: 0,
                     since_unix: None,
                     min_level: 0,

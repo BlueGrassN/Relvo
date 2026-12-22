@@ -52,27 +52,15 @@ export interface ChartPoint {
   bucket: string;
   billed: number | null;
   wire: number | null;
+  forwardRx: number | null;
+  forwardTx: number | null;
   nicCounted: number | null;
 }
 
-/** Node rollups exist only for hour/day buckets (server `billing/build.rs` node loop); minute view has no NIC track. */
-export function hasNicSeries(bucket: BucketType): boolean {
-  return bucket !== 'minute';
-}
-
 /**
- * Build the shared-time-axis chart series WITHOUT merging the two
- * server bucket grids into fabricated same-period pairs:
- * - route rollups bucket in UTC (`utc_bucket_start`),
- * - node rollups bucket in each node's `billing_timezone`
- *   (`local_bucket_start`, hour/day only).
- * A Shanghai node's day bucket starts `…T16:00:00Z` the prior UTC
- * day while route day buckets start `T00:00:00Z` — exact-string
- * union therefore yields disjoint points, and the missing track is
- * `null` (chart gap via recharts `connectNulls=false`), never 0.
- * In minute view the NIC series is suppressed entirely.
- * Order is chronological by bucket string (RFC3339 UTC sorts
- * lexicographically).
+ * Keep UTC ingress buckets and each node's local billing buckets distinct.
+ * A Shanghai day can start at 16:00 UTC while a route day starts at midnight.
+ * A missing track is null, even when the other track has data at that instant.
  */
 export function alignBuckets(
   routeRows: readonly RouteRollupRow[],
@@ -83,21 +71,23 @@ export function alignBuckets(
   const at = (bucketStart: string): ChartPoint => {
     let point = byBucket.get(bucketStart);
     if (!point) {
-      point = { bucket: bucketStart, billed: null, wire: null, nicCounted: null };
+      point = { bucket: bucketStart, billed: null, wire: null, forwardRx: null, forwardTx: null, nicCounted: null };
       byBucket.set(bucketStart, point);
     }
     return point;
   };
   for (const row of routeRows) {
+    if (row.bucket_type !== bucket) continue;
     const point = at(row.bucket_start);
     point.billed = (point.billed ?? 0) + row.billed_bytes;
     point.wire = (point.wire ?? 0) + row.wire_bytes;
   }
-  if (hasNicSeries(bucket)) {
-    for (const row of nodeRows) {
-      const point = at(row.bucket_start);
-      point.nicCounted = (point.nicCounted ?? 0) + row.counted_quota_bytes;
-    }
+  for (const row of nodeRows) {
+    if (row.bucket_type !== bucket) continue;
+    const point = at(row.bucket_start);
+    point.forwardRx = (point.forwardRx ?? 0) + row.nic_rx_bytes;
+    point.forwardTx = (point.forwardTx ?? 0) + row.nic_tx_bytes;
+    point.nicCounted = (point.nicCounted ?? 0) + row.counted_quota_bytes;
   }
   return [...byBucket.values()].sort((a, b) => a.bucket.localeCompare(b.bucket));
 }

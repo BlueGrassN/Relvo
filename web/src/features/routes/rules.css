@@ -242,3 +242,36 @@
 .rt-quota-tools[open] > summary::after { transform: rotate(-135deg); }
 .rt-quota-tools .rt-admin-quotas { padding: 0 1rem 1rem; }
 .rt-quota-tools .rt-admin-quotas > h2 { display: none; }
+
+.rt-rule-path > span { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .22rem; }
+.rt-rule-path > span bdi {
+  display: inline-block; border-radius: .6rem; background: var(--surface-elevated);
+  color: var(--foreground); padding-inline: .4rem; font-weight: 500;
+}
+/* Keep pointer targets at least 24 px on desktops. The mobile card layout stays full size. */
+@container (width > 58rem) {
+  .rt-list .rv-table { font-size: .78rem; line-height: 1.25; table-layout: fixed; }
+  .rt-list .rv-table :is(th,td) { padding-block: .16rem; padding-inline: .5rem; }
+  .rt-list .rv-table th:first-child { width: 2.3rem; }
+  .rt-list .rv-table th:last-child { width: 8.25rem; }
+  .rt-list .rv-table th:nth-child(3) { width: 12rem; }
+  .rt-list .rv-table th:nth-child(4) { width: 26%; }
+  .rt-list .rv-table .rt-name-button { max-width: 100%; min-width: 0; min-height: 24px; }
+  .rt-list .rv-table .rt-name { gap: .4rem; max-width: 100%; }
+  .rt-list .rv-table .rt-name > .min-w-0 { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem; }
+  .rt-list .rv-table .rt-name .font-semibold { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rt-list .rv-table .rt-icon { width: 1.35rem; height: 1.35rem; border-radius: .45rem; }
+  .rt-list .rv-table .rt-icon svg { width: .95rem; }
+  .rt-list .rv-table .rv-icon-btn { min-height: 24px; height: 24px; width: 26px; }
+  .rt-list .rv-table .rt-reuse { min-height: 24px; }
+  .rt-list .rv-table .rt-endpoint { min-width: 0; max-width: 100%; }
+  .rt-list .rv-table .rt-rule-path { gap: .16rem; font-size: .7rem; }
+  .rt-list .rv-table .rt-rule-path > * { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rt-list .rv-table .rt-rule-path > span { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; }
+  .rt-list .rv-table .rt-rule-path > bdi { font-size: .75rem; }
+  .rt-list .rv-table .rt-rule-state { gap: .06rem; }
+  .rt-list .rv-table .rt-rule-speed { min-width: 0; font-size: .7rem; }
+  .rt-list .rv-table .rt-state { padding: .1rem .42rem; font-size: .7rem; min-height: 0; }
+  .rt-list .rv-table .rt-usage { min-width: 0; gap: .12rem; font-size: .7rem; }
+  .rt-list .rv-table .rt-meter { height: .18rem; }
+}

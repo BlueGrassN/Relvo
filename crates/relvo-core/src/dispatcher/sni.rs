@@ -61,11 +61,21 @@ impl TcpRoutes {
 impl RuleManager {
     /// Reserve a descriptor now. The final table is assembled only after the
     /// whole view is checked, so adding a sibling never binds a second socket.
-    pub(crate) fn bind_tcp(&self, key: ListenerKey) -> io::Result<TcpBind> {
+    pub(crate) fn bind_tcp(
+        &self,
+        key: ListenerKey,
+        adapter: Option<&dyn crate::guard::ListenerAdapter>,
+    ) -> io::Result<TcpBind> {
         if let Some(listener) = self.listeners.get(&key)
             && listener.is_serving()
             && let Publication::Tcp(slot) = &listener.slot
         {
+            let uses_adapter = matches!(slot.load().as_ref(),TcpRoutes::Single(h) if h.tcp.interceptor.listener().is_some());
+            if uses_adapter != adapter.is_some() {
+                return Err(io::Error::other(
+                    "listener backend change requires withdrawal",
+                ));
+            }
             let slot = slot.clone();
             return Ok(Box::new(move |routes| {
                 Change::Update(Box::new(move || {
@@ -80,6 +90,7 @@ impl RuleManager {
                 send_buffer_size: self.socket_buffer,
                 ..Default::default()
             },
+            adapter,
         )?;
         let stop = self.root.child_token();
         let tasks = self.tasks.clone();

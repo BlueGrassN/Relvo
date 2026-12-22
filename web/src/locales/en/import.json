@@ -11,7 +11,7 @@
     "flux": "Flux clipboard / FLVX 1.0 partial backup",
     "nyanpass": "NyanPass three-field JSON",
     "aurora": "Aurora SOCAT single-port JSON",
-    "nyanpassLegacy": "NyanPass legacy text (.txt)",
+    "nyanpassLegacy": "NyanPass legacy rules (text or JSON template)",
     "gostV3": "Gost v3 YAML",
     "realm": "realm TOML",
     "genericJson": "Generic JSON",
@@ -33,7 +33,7 @@
     "directOnly": "Direct rules only",
     "input": "Text file (.txt) · UTF-8 · One rule per line · Up to {{max}} rules",
     "flux": "target_host:target_port|name|listen_port",
-    "legacy": "name#listen_port#target_host#target_port",
+    "legacy": "name#listen_port#target_host#target_port. You can also download the Relvo four-field JSON array template for legacy rules. The original legacy tool accepts text input only.",
     "download": "{{file}} sample",
     "limits": "Use one target and fixed ports. Keep full backups and credentials out of the file.",
     "mapping": "Choose the workspace and protocol, then select an ingress group or pin a node.",
@@ -56,7 +56,7 @@
     "listenConflict": "The listening port conflicts on this ingress. Check existing rules and duplicate ports in the file. Choose a free port or a different ingress and preview again.",
     "externalRefConflict": "This external reference is already in use. Check whether the rule was imported earlier. Change the reference or remove the duplicate and preview again.",
     "flvx": "For FLVX 1.0 JSON, export only Tunnels and Rules. Use active, single-entry direct rules. Preview sends the original file. Remove userId and userName locally for privacy.",
-    "jsonLines": "Use one JSON object per line with just these three fields. Choose .jsonl, .json or .txt with up to {{max}} rules.",
+    "jsonLines": "Use one three-field JSON object per line or a JSON array of these objects. Choose .jsonl, .json or .txt with up to {{max}} rules.",
     "aurora": "Query one active SOCAT port on your own Aurora panel. Save the GraphQL response as .json.",
     "query": "View query and replace port record ID 5",
     "auroraMapping": "The selected workspace and ingress use the port from num. The external port must be null or match num.",
@@ -64,7 +64,7 @@
     "wrongText": "Nothing was sent. Choose plain text matching the example. For JSON, select the matching source and file extension.",
     "invalidFlvx": "Nothing was sent. Check the fields and version. Export just Tunnels and Rules as FLVX 1.0 JSON.",
     "invalidAurora": "Nothing was sent. Use the query above for one SOCAT port, check its protocol and save the complete error-free response.",
-    "invalidNyanpass": "Nothing was sent. Use one three-field object per line with a numeric listen port. Exports with additional policies are unsupported.",
+    "invalidNyanpass": "Nothing was sent. Use a four-field array for legacy rules, or three-field objects in an array or one per line for current rules. Ports must be integers. Additional policies are unsupported.",
     "duplicateKey": "Nothing was sent. The JSON contains duplicate fields. Check the source and export it again.",
     "invalidId": "Source IDs are duplicated or invalid. Export the tunnel and rule lists again.",
     "invalidListener": "Check for one assigned listener and a matching entry and rule.",
@@ -124,7 +124,14 @@
     "atomic": "All or nothing",
     "bestEffort": "Keep successful rules",
     "hintAtomic": "If one item fails, the server rolls back the whole batch.",
-    "hintBestEffort": "Each item is saved independently. Successful changes are kept."
+    "hintBestEffort": "Each item is saved independently. Successful changes are kept.",
+    "review": "Review this batch",
+    "excluded_one": "This batch excludes {{count}} rejected row.",
+    "excluded": "This batch excludes {{count}} rejected rows.",
+    "submit_one": "Import {{count}} rule",
+    "submit": "Import {{count}} rules",
+    "unchecked_one": "{{count}} rule still needs ingress checks. Preview does not reserve ports. The server checks availability and permissions again when you submit.",
+    "unchecked": "{{count}} rules still need ingress checks. Preview does not reserve ports. The server checks availability and permissions again when you submit."
   },
   "previewTable": {
     "columns": {
@@ -149,14 +156,17 @@
       "all": "All ({{count}})",
       "rejected": "Rejected ({{count}})",
       "warnings": "Rows with warnings ({{count}})",
-      "empty": "No preview rows match this filter."
+      "empty": "No preview rows match this filter.",
+      "conflicts": "Conflicts ({{count}})"
     },
     "fileWarnings": "File-level preview warnings",
     "up": "Upload {{value}} bps",
     "down": "Download {{value}} bps",
     "traffic": "Traffic quota {{value}} bytes",
     "expires": "Expires {{value}}",
-    "highlightTitle": "Route mapping preview"
+    "highlightTitle": "Route mapping preview",
+    "conflict": "Conflict",
+    "duplicateRow": "The listener conflicts with preview row {{number}}. Check both rows and preview again."
   },
   "warnings": {
     "batch_too_large": "All accepted rows remain in the preview. The batch exceeds 2 MiB in both modes.",
@@ -168,7 +178,8 @@
     "fallback": "Field note {{field}}",
     "unsupported_field_file": "Unsupported fields omitted from the preview: {{count}}.",
     "truncated_field_file": "Fields shortened in the preview: {{count}}.",
-    "fallback_file": "Other file-level warnings: {{count}}. Review the preview before importing."
+    "fallback_file": "Other file-level warnings: {{count}}. Review the preview before importing.",
+    "placement_unchecked": "Port availability and existing references have not been checked."
   },
   "results": {
     "title": "Import results",
@@ -213,12 +224,23 @@
     "QUOTA_EXCEEDED": "Quota exceeded.",
     "SSRF_BLOCKED": "The target was blocked by SSRF policy.",
     "VALIDATION_FAILED": "Validation failed: {{field}}.",
-    "PRO_FEATURE_REQUIRED": "This account may not perform this operation.",
     "INTERNAL_ERROR": "Internal server error.",
     "UNAVAILABLE": "Preview is unavailable. No changes were made.",
     "IMPORT_UNSUPPORTED_FORMAT": "This file structure is unsupported. Export again using the example for the selected source.",
     "NETWORK_ERROR": "Network error.",
     "UNKNOWN_ERROR": "Unknown error."
   },
-  "section": "Data management"
+  "section": "Data management",
+  "export": {
+    "preview": "Download all preview rows (CSV)",
+    "receipt": "Download batch results (CSV)",
+    "previewRow": "Preview row",
+    "batch": "Batch",
+    "mode": "Mode",
+    "batchItem": "Batch item",
+    "success": "Succeeded",
+    "failure": "Failed",
+    "warnings": "Warnings",
+    "field": "source field"
+  }
 }

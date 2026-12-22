@@ -46,14 +46,23 @@ for (const locale of ['zh', 'en']) {
     assert.match(await run(select('#bk-passphrase-status') + '.innerText'), locale === 'zh' ? /尚未设置/ : /No scheduled/);
     config.scheduler = { interval_secs: 7200, keep_last: 8, run_on_start: true };
     config.has_backup_passphrase = true;
+    config.last_run = { finished_at_unix: 1700000000, outcome: 'delivery_failed',
+      pushed: ['telegram'], failed_sinks: ['s3', 'webdav'], url: 'private-endpoint', error: 'private-error' };
     await click('#bk-reload');
     await wait(interval + '.value === "7200" && ' + keep + '.value === "8" && ' + start + '.checked');
     assert.match(await run(select('#bk-passphrase-status') + '.innerText'), locale === 'zh' ? /已设置/ : /is saved/);
+    const status = await run(select('#bk-last-run') + '.innerText');
+    assert.match(status, locale === 'zh' ? /本地备份已保存/ : /Local backup saved/);
+    assert.match(status, /S3 .*WebDAV/);
+    assert.match(status, /Telegram/);
+    assert.doesNotMatch(status, /private-/);
+    config.last_run = { finished_at_unix: 1700000001, outcome: 'completed', pushed: ['s3'], failed_sinks: [] };
     await click('details:has(#bk-tg-chat) > summary');
     await fill('#bk-tg-chat', 'destination');
     config.scheduler.keep_last = 9;
     await click('#bk-save');
     await wait(ready + ' && ' + keep + '.value === "9"');
+    assert.doesNotMatch(await run(select('#bk-last-run') + '.innerText'), /WebDAV|Telegram/);
     assert.deepEqual(puts, [{ scheduler: { interval_secs: 7200, keep_last: 9, run_on_start: true },
       telegram: { enabled: false, chat_id: 'destination' } }]);
 
@@ -98,7 +107,7 @@ for (const locale of ['zh', 'en']) {
 
 test('restore puts the second passphrase beside confirmation and clears it on task change', async t => {
   const requests = [];
-  const validation = { ca_verified: true, manifest: {
+  const validation = { ca_verified: true, requires_offline_import: false, manifest: {
     format: 1, created_at_unix: 1_800_000_000, cluster_epoch: 'test',
     migrations: [], db_len: 8192, app_version: 'test',
   } };
@@ -164,4 +173,15 @@ test('restore puts the second passphrase beside confirmation and clears it on ta
   await returnToRestore();
   assert.match(await run(select(active + ' [role=status]') + '.innerText'), /demo\.rvbk/);
   assert.equal(await run(select('#bk-restore-password') + '.value'), '');
+
+  // An earlier staging receipt must never authorize an offline-only import.
+  validation.requires_offline_import = true;
+  await pickFile();
+  await fill();
+  await click(active + ' .rv-primary');
+  await wait(select(active) + '.innerText.includes("离线恢复")');
+  for (const field of ['.rv-danger', 'input[type=checkbox]', '#bk-restore-password']) {
+    assert.equal(await run(select(active + ' ' + field)), null);
+  }
+  assert.deepEqual(requests, ['validate', 'validate', 'stage', 'validate']);
 });

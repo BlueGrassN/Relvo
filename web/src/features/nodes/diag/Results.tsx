@@ -7,7 +7,9 @@ import { diagErrorKey, shortId, type ProgressState, type RttMatrixRow } from './
 export function SegmentChain({
   segments,
   completed,
+  member = false,
 }: {
+  member?: boolean;
   segments: ProgressState['segments'];
   completed: boolean;
 }) {
@@ -21,18 +23,22 @@ export function SegmentChain({
   }
   return (
     <ol className="space-y-2">
-      {segments.map((seg) => (
+      {segments.map((seg, index) => (
         <li
           key={seg.hop_index}
           className="rv-enter flex flex-wrap items-center gap-3 rounded-xl bg-background p-3 text-xs"
-          aria-label={`${seg.from_node_id} -> ${seg.to_label}: ${seg.latency_ms} ms`}
         >
-          <span className="font-mono">{shortId(seg.from_node_id)}</span>
-          <ArrowRight aria-hidden size={15} className="text-primary" />
-          <span>{seg.to_label}</span>
+          {member ? <span>{t('results.step', { n: index + 1 })}</span> : <>
+            <span className="font-mono">{shortId(seg.from_node_id)}</span>
+            <ArrowRight aria-hidden size={15} className="text-primary" />
+            <span>{seg.to_label}</span>
+          </>}
           <span className={seg.reachable ? 'ml-auto font-medium text-accent' : 'ml-auto font-medium text-danger'}>
             {seg.reachable ? `${seg.latency_ms.toFixed(1)} ms` : t('results.unreachable')}
           </span>
+          {seg.dns_ms != null && (
+            <span className="text-muted-foreground">{t('results.dns', { ms: Number(seg.dns_ms.toFixed(3)) })}</span>
+          )}
           {seg.handshake_rtt_ms != null && (
             <span className="text-muted-foreground">{t('results.handshake', { ms: seg.handshake_rtt_ms })}</span>
           )}
@@ -73,6 +79,9 @@ export function RttMatrix({ rows, available = true }: { rows: readonly RttMatrix
                   <td className="px-3 py-2">{row.toLabel}</td>
                   <td className="px-3 py-2">
                     {row.latencyMs.toFixed(1)}
+                    {row.dnsMs != null && (
+                      <span className="block text-xs text-muted-foreground">{t('results.dns', { ms: Number(row.dnsMs.toFixed(3)) })}</span>
+                    )}
                     {row.handshakeRttMs != null && (
                       <span className="block text-xs text-muted-foreground">{t('results.handshake', { ms: row.handshakeRttMs })}</span>
                     )}
@@ -95,7 +104,7 @@ export function RttMatrix({ rows, available = true }: { rows: readonly RttMatrix
 }
 
 export function ThroughputGauge({ progress }: { progress: ProgressState | null }) {
-  const { t } = useTranslation('diag');
+  const { t, i18n } = useTranslation('diag');
   return (
     <div className="rounded-xl bg-primary/5 p-6 text-center">
       <Gauge aria-hidden className="mx-auto mb-3 text-primary" size={32} />
@@ -103,11 +112,18 @@ export function ThroughputGauge({ progress }: { progress: ProgressState | null }
         {t('results.throughputMbps')}
       </p>
       <p id="diag-speed" className="mt-1 text-3xl font-semibold tabular-nums">
-        {progress?.stage === 'completed' && progress.throughputMbps > 0
+        {(progress?.stage === 'completed' || progress?.stage === 'running') && progress.throughputMbps > 0
           ? progress.throughputMbps < 0.1 ? '< 0.1' : progress.throughputMbps.toFixed(1)
           : '—'}
       </p>
-      {progress?.completed && <p className="mt-2 text-xs text-muted-foreground">{t('throughput.confirmed')}</p>}
+      {progress?.bytes != null && <p className="text-sm tabular-nums" data-throughput-bytes>
+        {t('throughput.volume', { bytes: progress.bytes.toLocaleString(i18n.language) })}
+      </p>}
+      {progress?.packets && <div className="space-y-1 text-xs tabular-nums" data-throughput-packets>
+        <p>{t('throughput.packets', { sent: progress.packets.sent, received: progress.packets.received })}</p>
+        <p>{t('throughput.quality', { loss: progress.packets.loss.toFixed(2), jitter: progress.packets.jitter.toFixed(2) })}</p>
+      </div>}
+      {progress?.stage === 'completed' && <p className="mt-2 text-xs text-muted-foreground">{t('throughput.confirmed')}</p>}
       {progress?.stage ? (
         <p className="mt-1 text-sm text-muted-foreground">{t(`stage.${progress.stage}`)}</p>
       ) : null}
@@ -115,7 +131,7 @@ export function ThroughputGauge({ progress }: { progress: ProgressState | null }
   );
 }
 
-export function ProgressError({ progress }: { progress: ProgressState | null }) {
+export function ProgressError({ progress, member = false }: { progress: ProgressState | null; member?: boolean }) {
   const { t } = useTranslation('diag');
   if (!progress?.error) return null;
   const { code, message } = progress.error;
@@ -128,8 +144,8 @@ export function ProgressError({ progress }: { progress: ProgressState | null }) 
   if (help) return <p role="alert" className="rounded-xl bg-warning/10 px-3 py-2 text-sm">{t(help)}</p>;
   return (
     <p role="alert" className="rounded-xl bg-danger/10 px-3 py-2 text-sm text-danger">
-      {known ? t(diagErrorKey(code)) : message || t('errors.generic')}
-      {known && message ? <span className="block text-xs opacity-80">{message}</span> : null}
+      {known ? t(diagErrorKey(code)) : (!member && message) || t('errors.generic')}
+      {!member && known && message ? <span className="block text-xs opacity-80">{message}</span> : null}
     </p>
   );
 }

@@ -9,11 +9,10 @@
     "scope": "以超级管理员身份操作。此处的规则与额度属于上方工作区，配额策略由所有工作区共用。",
     "target": "目标工作区 {{workspace}}",
     "failed": "无法读取入口规则，请重新加载。",
-    "unavailable": "当前工作区没有可复用的已启用入口，请联系管理员配置首条符合套餐的规则。"
+    "unavailable": "当前工作区没有可复用的已启用入口，请联系管理员配置首条符合配额策略的规则。"
   },
   "quota": {
-    "managed": "由发放方管理，工作区原有权限仍然生效。",
-    "unlimited": "不限",
+    "readOnly": "该条配额仅供查看。",
     "used": "已使用配额",
     "limit": "总配额",
     "remaining": "剩余配额",
@@ -60,7 +59,7 @@
       "trafficLimitBytes": "流量上限（字节）",
       "workspaceMissing": "当前会话未选中工作区，无法新建发放。",
       "grantIdentity": "发放记录 {{grant}} · 工作区 {{workspace}} · 策略 {{policy}}",
-      "grantWarning": "确定从工作区 {{workspace}} 永久移除发放记录 {{grant}} 吗？该套餐及剩余配额将一并移除。如果这是最后一条发放记录，工作区的配额策略将不再生效。各条转发规则自身的限制仍然有效。",
+      "grantWarning": "确定从工作区 {{workspace}} 永久移除发放记录 {{grant}} 吗？此次发放的剩余配额会一并移除。如果这是最后一条发放记录，工作区的配额策略将不再生效。各条转发规则自身的限制仍然有效。",
       "resetWarning": "确定重置工作区 {{workspace}} 中发放记录 {{grant}} 的已用量吗？",
       "removeGrant": "移除发放",
       "confirmRemove": "确认移除",
@@ -103,7 +102,7 @@
   },
   "tracks": {
     "ingressOnly": "用户流量只统计入口",
-    "nodeNic": "节点流量按网卡统计"
+    "nodeNic": "节点用量按每一跳的转发量统计"
   },
   "formula": {
     "base": "基础用量",

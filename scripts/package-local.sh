@@ -33,6 +33,7 @@ case ${1:-} in
         if compgen -G 'web/.env*' >/dev/null || compgen -e | grep '^VITE_' >/dev/null; then
             die 'Local web overrides are not supported in release builds'
         fi
+        python3 -B scripts/test-agent-gate.py
         python3 -B scripts/test-local-assets.py
         python3 -B scripts/test-local-release.py
         python3 -B scripts/test-release-preflight.py
@@ -47,6 +48,10 @@ case ${1:-} in
                 "$cargo" zigbuild --release --locked --target "$triple" \
                     -p "$pkg" --bin "$binary" --features mimalloc
             done
+            if [[ -n ${RELVO_RELEASE_PUBKEY:-} ]]; then
+                "$cargo" run --locked -p relvo-crypto --example verify-release-key -- \
+                    "$CARGO_TARGET_DIR/$triple/release"
+            fi
         done
         [[ "$revision" = "$(git rev-parse HEAD)" && -z "$(git status --porcelain -- .)" ]] ||
             die 'The checkout changed during the release build'

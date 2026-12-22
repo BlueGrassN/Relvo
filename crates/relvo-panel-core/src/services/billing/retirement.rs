@@ -2,7 +2,9 @@
 //! reporting legs and resolved rates before the route FK cascades, never the
 //! deployment document. Keep the same batch identity for live and late legs.
 mod legs;
-pub(crate) use legs::{record_removed_ingresses, record_replacements};
+mod timeline;
+pub(crate) use legs::{record_removed_hops, record_removed_ingresses, record_replacements};
+pub(crate) use timeline::record_rejoins;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -23,7 +25,7 @@ use super::{
 use crate::{
     entity::{node_group, retired_route, route},
     error::{ApiError, ErrorCode},
-    services::{rate_calculator::BillingDirection, rollup::prune::BATCH_RETENTION},
+    services::{rate_calculator::BillingDirection, rollup::prune::WITHDRAWAL_RETENTION},
 };
 
 // The agent timestamps the final sample *after* reconciliation (10s default).
@@ -31,7 +33,7 @@ use crate::{
 const SAMPLE_GRACE_SECONDS: i64 = 60;
 
 const AUDIT_COLUMNS: &str = "node_id, seq_id, route_id, leg_role, raw_in_bytes, raw_out_bytes, \
-        wire_rx_bytes, wire_tx_bytes, diag_bytes, applied_multiplier_bps, applied_overhead_bps, billed_bytes";
+        wire_rx_bytes, wire_tx_bytes, diag_bytes, applied_multiplier_bps, applied_overhead_bps, billed_bytes, rate_segments";
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,14 +44,17 @@ struct Reporters {
 }
 
 impl Reporters {
-    fn capture(row: &route::Model, meta: &RouteMeta) -> Result<Self, ApiError> {
+    fn capture(hops: Option<&HopPositions>, meta: &RouteMeta) -> Result<Self, ApiError> {
         let mut roles = Self::default();
-        if let Some((local, leg)) = meta.peer_leg {
-            match leg {
-                "ingress" => roles.ingress.insert(local),
-                "egress" => roles.egress.insert(local),
-                _ => return Err(validation("invalid local reporting leg")),
-            };
+        if let Some(edges) = &meta.peer_leg {
+            for &(local, leg) in edges {
+                match leg {
+                    "ingress" => roles.ingress.insert(local),
+                    "relay" => roles.relay.insert(local),
+                    "egress" => roles.egress.insert(local),
+                    _ => return Err(validation("invalid local reporting leg")),
+                };
+            }
             return Ok(roles);
         }
         if let Some(pinned) = meta.pinned_ingress_node_id {
@@ -57,7 +62,10 @@ impl Reporters {
         } else {
             roles.ingress.extend(&meta.ingress_member_node_ids);
         }
-        for (node, role) in legs::positions(row)? {
+        for ((node, role), _) in hops
+            .ok_or_else(|| validation("missing retirement positions"))?
+            .edges()
+        {
             if role == "egress" {
                 roles.egress.insert(node);
             } else {
@@ -85,15 +93,31 @@ pub(crate) async fn lock_ingress(
     txn: &DatabaseTransaction,
     row: &route::Model,
 ) -> Result<(), ApiError> {
-    if txn.get_database_backend() == DbBackend::Postgres && row.pinned_ingress_node_id.is_none() {
-        node_group::Entity::find_by_id(row.ingress_group_id)
+    if txn.get_database_backend() == DbBackend::Postgres {
+        use sea_orm::QueryOrder;
+        let mut groups: BTreeSet<_> = HopPositions::for_row(row)?
+            .groups
+            .values()
+            .map(|g| g.id)
+            .collect();
+        if row.pinned_ingress_node_id.is_none() {
+            groups.insert(row.ingress_group_id);
+        }
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let locked = node_group::Entity::find()
+            .filter(node_group::Column::Id.is_in(groups.iter().copied()))
+            .order_by_asc(node_group::Column::Id)
             .select_only()
             .column(node_group::Column::Id)
             .lock_shared()
             .into_tuple::<Uuid>()
-            .one(txn)
-            .await?
-            .ok_or_else(|| validation("missing ingress group at withdrawal"))?;
+            .all(txn)
+            .await?;
+        if locked.len() != groups.len() {
+            return Err(validation("missing reporting group at withdrawal"));
+        }
     }
     Ok(())
 }
@@ -104,15 +128,16 @@ pub(crate) async fn retire(
     row: &route::Model,
 ) -> Result<Vec<Uuid>, ApiError> {
     lock_ingress(txn, row).await?;
-    let (live, bad) = meta::load_routes(txn, &HashSet::from([row.id])).await?;
+    let (live, bad, hops) = meta::load_routes_with_hops(txn, &HashSet::from([row.id])).await?;
     if let Some((code, message)) = bad.get(&row.id) {
         return Err(ApiError::new(*code, message.clone()));
     }
     let meta = live
         .get(&row.id)
         .ok_or_else(|| validation("missing route at retirement"))?;
-    let reporters = Reporters::capture(row, meta)?;
-    let retired_at = legs::record_retirement(txn, row, &reporters).await?;
+    let hops = hops.get(&row.id);
+    let reporters = Reporters::capture(hops, meta)?;
+    let retired_at = legs::record_retirement(txn, row, &reporters, hops).await?;
     retired_route::ActiveModel {
         route_id: Set(row.id),
         workspace_id: Set(row.workspace_id),
@@ -189,6 +214,7 @@ pub(super) struct Ledger {
     retired: HashMap<Uuid, ArchivedRoute>,
     bad: BadMetaMap,
     placements: legs::Placements,
+    snapshots: super::snapshots::Snapshots,
     pub(super) now: DateTime<Utc>,
     pub(super) periods: RouteHistory,
     pub(super) grants: LockedGrants,
@@ -199,10 +225,12 @@ impl Ledger {
         txn: &DatabaseTransaction,
         ids: &HashSet<Uuid>,
         nodes: &HashSet<Uuid>,
+        earliest: i64,
     ) -> Result<Self, ApiError> {
         let mut live = HashMap::new();
         let mut retired = HashMap::new();
         let mut placements = legs::Placements::default();
+        let mut snapshots = super::snapshots::Snapshots::default();
         let mut bad = BadMetaMap::new();
         let distinct: Vec<_> = ids.iter().copied().collect();
         for chunk in distinct.chunks(500) {
@@ -210,6 +238,7 @@ impl Ledger {
             let (routes, failures, hops) = meta::load_routes_with_hops(txn, &current).await?;
             placements.current.extend(hops);
             placements.load_removed(txn, chunk, nodes).await?;
+            snapshots.load(txn, chunk, earliest).await?;
             live.extend(routes);
             bad.extend(failures);
             let rows = retired_route::Entity::find()
@@ -245,6 +274,7 @@ impl Ledger {
             retired,
             bad,
             placements,
+            snapshots,
             now: Utc::now(),
             periods: RouteHistory::default(),
             grants: LockedGrants::default(),
@@ -265,8 +295,21 @@ impl Ledger {
         let node = batch.node_id;
         let role = &item.leg_role;
         let retired = self.retired.get(id);
-        let workspace = if let Some(live) = self.live.get(id) {
-            if self.placements.current_reporter(live, node, role) {
+        let event = item.period_hour_unix;
+        let active = self
+            .live
+            .get(id)
+            .is_some_and(|r| self.placements.current_reporter(r, node, role));
+        let workspace = self
+            .live
+            .get(id)
+            .map(|r| r.workspace_id)
+            .or_else(|| retired.map(|r| r.workspace_id));
+        let previous = self
+            .placements
+            .removed_at(*id, workspace, node, role, event, active);
+        if let Some(live) = self.live.get(id) {
+            if active && previous.is_none() {
                 return Ok(None);
             }
             if live.peer_leg.is_some() {
@@ -274,14 +317,16 @@ impl Ledger {
                     "wrong local reporter or leg for peer agreement",
                 ));
             }
-            Some(live.workspace_id)
-        } else {
-            retired.map(|old| old.workspace_id)
-        };
-        let deadline = retired
-            .filter(|old| old.reporters.allows(node, role))
-            .map(|old| old.retired_at)
-            .or_else(|| self.placements.removed_at(*id, workspace, node, role))
+        }
+        let deadline = previous
+            .map(|part| part.until)
+            .into_iter()
+            .chain(
+                retired
+                    .filter(|old| old.reporters.allows(node, role))
+                    .map(|old| old.retired_at),
+            )
+            .min()
             .ok_or_else(|| {
                 if workspace.is_none() {
                     validation("batch references unknown route")
@@ -290,14 +335,13 @@ impl Ledger {
                 }
             })?;
         let reported = batch.reported_at_unix;
-        let event = item.period_hour_unix;
         if deadline > self.now
             || reported > self.now.timestamp() + SAMPLE_GRACE_SECONDS
             || event > reported
         {
             return Err(validation("outside retired route accounting window"));
         }
-        let cutoff = self.now - BATCH_RETENTION;
+        let cutoff = self.now - WITHDRAWAL_RETENTION;
         // Without a live route or billing archive the binding authorizes
         // isolation only, never charges to a route, node or workspace.
         let reason = if workspace.is_none() || deadline < cutoff || event < cutoff.timestamp() {
@@ -314,7 +358,22 @@ impl Ledger {
         })))
     }
 
-    pub(super) fn rates(&self, id: &Uuid) -> Result<Rates, ApiError> {
+    pub(super) fn reporting_group(&self, id: Uuid, node: Uuid, leg: &str, at: i64) -> Option<Uuid> {
+        self.placements
+            .group_for(self.live.get(&id), id, node, leg, at)
+    }
+
+    pub(super) fn period(
+        &self,
+        id: &Uuid,
+        at: i64,
+    ) -> Result<super::snapshots::Period<'_>, ApiError> {
+        let live_ref = self.live.get(id).and_then(|r| r.external_ref.as_deref());
+        self.snapshots
+            .period(*id, self.workspace_id(id)?, at, self.rates(id)?, live_ref)
+    }
+
+    fn rates(&self, id: &Uuid) -> Result<Rates, ApiError> {
         if let Some(route) = self.live.get(id) {
             return Ok(Rates {
                 billing_direction: route.billing_direction,

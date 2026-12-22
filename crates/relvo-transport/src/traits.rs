@@ -88,6 +88,23 @@ pub trait TunnelSession: Send + Sync {
     fn is_multiplexed(&self) -> bool;
     async fn close(&self) -> Result<(), TransportError>;
 
+    /// Recheck an idle authenticated session before a return handoff.
+    /// An extension must opt in on both the factory and the session.
+    async fn return_valid(&self) -> bool {
+        false
+    }
+
+    /// Adapt one authenticated `UdpMux` leg after the RV header. The
+    /// initiating side has already received the stream-ready response.
+    /// On the receiving side the engine writes it after authorization.
+    fn udp_mux(
+        self: Arc<Self>,
+        _control: BoxedStream,
+        _initiator: bool,
+    ) -> Result<BoxedStream, TransportError> {
+        Err(TransportError::Unsupported)
+    }
+
     /// Whether this session supports native datagrams.
     fn supports_native_datagram(&self) -> bool {
         false
@@ -117,9 +134,35 @@ pub trait SessionAcceptor: Send + Sync {
 
 pub type BoxedSessionAcceptor = Box<dyn SessionAcceptor>;
 
+/// A transport may prepare a verified, published peer while the route
+/// is active. Dropping the future releases its interest in that peer.
+pub type PeerPreparation = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 #[async_trait]
 pub trait TransportFactory: Send + Sync {
     fn scheme(&self) -> &str;
+    /// Number of parked return streams to maintain per authenticated
+    /// peer. Zero prevents both registration and use.
+    fn return_capacity(&self) -> usize {
+        0
+    }
+
+    /// Whether assigned sessions explicitly support UDP associations.
+    fn supports_udp_mux(&self) -> bool {
+        false
+    }
+
+    /// No traffic is sent unless the implementation explicitly opts in.
+    /// Preparing a peer must not open a business stream or grant access.
+    fn prepare_peer(&self, _target: TunnelEndpoint, _node: Uuid) -> Option<PeerPreparation> {
+        None
+    }
+
+    /// A listener may depend on control-plane state that arrives after boot.
+    /// This hint only defers binding. The factory still checks every listen.
+    async fn listener_pending(&self) -> bool {
+        false
+    }
     async fn connect(
         &self,
         target: &TunnelEndpoint,

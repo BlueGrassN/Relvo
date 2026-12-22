@@ -45,6 +45,7 @@ pub(super) async fn run_loop(control: Arc<ControlLoop>) -> Result<(), ConnError>
     let mut attempt: u32 = 0;
     let mut cursor: usize = 0;
     let mut dial_streak: usize = 0;
+    let mut previous = Vec::new();
     loop {
         if control.link.is_stopped() {
             return Ok(());
@@ -52,6 +53,13 @@ pub(super) async fn run_loop(control: Arc<ControlLoop>) -> Result<(), ConnError>
         let urls = control.link.current_endpoints().await;
         if urls.is_empty() {
             return Err(ConnError::NoEndpoints);
+        }
+        // A signed reorder takes effect at its preferred endpoint even if
+        // the last successful session was midway through a different list.
+        if previous != urls {
+            previous.clone_from(&urls);
+            cursor = 0;
+            dial_streak = 0;
         }
         let endpoint_count = urls.len();
         let url = urls[cursor % endpoint_count].clone();
@@ -86,9 +94,19 @@ pub(super) async fn run_loop(control: Arc<ControlLoop>) -> Result<(), ConnError>
     }
 }
 
+/// Subscribe before reading the sticky stop flag. A concurrent `notify_waiters`
+/// is then observed even if stop falls between the flag read and the first poll.
+async fn stopped(control: &ControlLoop) {
+    let notified = control.link.shutdown.notified();
+    if !control.link.is_stopped() {
+        notified.await;
+    }
+}
+
 async fn sleep_or_shutdown(control: &ControlLoop, delay: Duration) -> bool {
     tokio::select! {
-        () = control.link.shutdown.notified() => true,
+        biased;
+        () = stopped(control) => true,
         () = tokio::time::sleep(delay) => false,
     }
 }
@@ -115,17 +133,30 @@ async fn run_session(
         let state = control.link.state.read().await;
         (state.pins.clone(), state.panel_key)
     };
-    let stream = control
-        .dialer
-        .dial(&endpoint, &pins)
+    // The dial and handshake own the unestablished socket. Drop them directly
+    // on stop, leaving no detached connection attempt or pending writes.
+    let connect = async {
+        let stream = control
+            .dialer
+            .dial(&endpoint, &pins)
+            .await
+            .map_err(ConnError::from)?;
+        timeout(
+            HANDSHAKE_TIMEOUT,
+            TungsteniteConnection::client_handshake(
+                stream,
+                &endpoint,
+                control.config.max_frame_bytes,
+            ),
+        )
         .await
-        .map_err(ConnError::from)?;
-    let mut ws = timeout(
-        HANDSHAKE_TIMEOUT,
-        TungsteniteConnection::client_handshake(stream, &endpoint, control.config.max_frame_bytes),
-    )
-    .await
-    .map_err(|_| ConnError::Transport)??;
+        .map_err(|_| ConnError::Transport)?
+    };
+    let mut ws = tokio::select! {
+        biased;
+        () = stopped(control) => return Ok(SessionEnd::Shutdown),
+        result = connect => result?,
+    };
     control.handler.on_connection_state(true).await;
     let mut progress = SessionProgress::Negotiating;
     // Disconnect, task abort and handshake failures all revoke the offer.
@@ -151,10 +182,10 @@ async fn session_loop(
     progress: &mut SessionProgress,
 ) -> Result<(), ConnError> {
     let mut phase = Phase::AwaitingChallenge;
+    let mut last_applied_ticket = None;
     let mut panel_key = panel_key;
     let mut resume_local: Option<super::ResumeState> = None;
     let mut session_epoch = String::new();
-    let mut requested = None;
     // Hoisted heartbeat timer (finding 5): created once per session,
     // first tick consumed so heartbeat is interval-paced, not
     // idle/starved by traffic. Skip missed ticks (no burst replay).
@@ -173,7 +204,7 @@ async fn session_loop(
         }
         tokio::select! {
             biased;
-            () = control.link.shutdown.notified() => return Ok(()),
+            () = stopped(control) => return Ok(()),
             () = async {
                 match (&mut heartbeat, phase) {
                     (Some(timer), Phase::Steady) => {
@@ -183,13 +214,15 @@ async fn session_loop(
                 }
             } => {
                 let local = control.resume.resume_state();
+                let now = now_unix();
                 let envelope = super::make_envelope(
                     Payload::Heartbeat(relvo_proto::v1::Heartbeat {
-                        unix_ts: now_unix(),
+                        unix_ts: now,
                         config_version: local.config_version,
                         crl_version: local.crl_version,
+                        refresh_crl: control.crl_target().is_some_and(|target| target.refresh_due(&session_epoch, now)),
                     }),
-                    "", "", now_unix(),
+                    "", "", now,
                 );
                 send_envelope(ws, &envelope).await?;
             }
@@ -210,9 +243,6 @@ async fn session_loop(
                 }
                 let envelope = ControlEnvelope::decode(bytes.as_slice())
                     .map_err(|_| ConnError::Transport)?;
-                if matches!(envelope.payload, Some(Payload::FullSnapshot(_) | Payload::SignedDeltaBatch(_))) {
-                    requested = Some(envelope.msg_id.clone());
-                }
                 let persist_failed = phase == Phase::Steady
                     && SessionProgress::is_persistence_error(envelope.payload.as_ref());
                 handle_envelope(
@@ -256,13 +286,29 @@ async fn session_loop(
             }
             // One ACK per turn. The socket itself applies backpressure.
             // Higher-priority control messages and heartbeats can interleave.
-            report = control.reports.next(requested.as_deref()), if phase == Phase::Steady => {
+            (ticket, report) = control.reports.next(), if phase == Phase::Steady => {
                 let sent = tokio::select! {
-                    () = control.link.shutdown.notified() => return Ok(()),
+                    () = stopped(control) => return Ok(()),
                     sent = timeout(STATUS_WRITE_TIMEOUT, send_envelope(ws, &report)) => sent,
                 };
                 let error = match sent {
-                    Ok(Ok(())) => continue,
+                    Ok(Ok(())) => {
+                        if last_applied_ticket != Some(ticket)
+                            && let Some(Payload::RouteStatusReport(row)) = &report.payload
+                            && row.sync_state == i32::from(relvo_proto::v1::SyncState::Applied)
+                            && row.error.is_none()
+                        {
+                            last_applied_ticket = Some(ticket);
+                            tracing::debug!(
+                                target: "relvo_agent::status_timing",
+                                config_version = row.version,
+                                monotonic_us = relvo_core::sockopt::listener_elapsed_us(),
+                                rule_id = %row.rule_id,
+                                "first applied status written"
+                            );
+                        }
+                        continue;
+                    }
                     Ok(Err(error)) => {
                         tracing::warn!(%error, "route report write failed; reconnecting");
                         error
@@ -272,7 +318,7 @@ async fn session_loop(
                         ConnError::Transport
                     }
                 };
-                control.reports.retry(report);
+                control.reports.retry(ticket, report);
                 return Err(error);
             }
         }

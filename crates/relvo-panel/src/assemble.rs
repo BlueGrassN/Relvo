@@ -31,7 +31,7 @@ use relvo_panel_core::services::auth::{
     AuthService, BootstrapOutcome, CommunityExternalAuthenticator, LoginLimiter, SessionStore,
     WebSessionAuthorizer,
 };
-use relvo_panel_core::services::billing::{BillingService, QueueConfig, set_global_service};
+use relvo_panel_core::services::billing::{BillingService, QueueConfig};
 use relvo_panel_core::services::ca::CaService;
 use relvo_panel_core::services::ca::storage;
 use relvo_panel_core::services::rate_calculator::DefaultRateCalculator;
@@ -261,6 +261,28 @@ pub async fn assemble_with_schema(
     secret_dir: &Path,
     schema: Schema,
 ) -> anyhow::Result<Assembled> {
+    assemble_with_bus(
+        database_url,
+        secret_base_path,
+        panel_domain,
+        agent_endpoints,
+        secret_dir,
+        schema,
+        Arc::new(LocalBus::with_capacity(BUS_CAPACITY)),
+    )
+    .await
+}
+
+/// Use the same event bus for the state, billing and hub from the first write.
+pub async fn assemble_with_bus(
+    database_url: &str,
+    secret_base_path: &str,
+    panel_domain: &str,
+    agent_endpoints: &[String],
+    secret_dir: &Path,
+    schema: Schema,
+    event_bus: Arc<dyn EventBus>,
+) -> anyhow::Result<Assembled> {
     // Boot-time restore activation, before any pool connection:
     // the staged DB is swapped into the live file (or startup
     // fails closed with the marker retained) while no other
@@ -277,7 +299,6 @@ pub async fn assemble_with_schema(
         tracing::warn!(%error, "route preflight failed, snapshots will withhold malformed rules");
     }
 
-    let event_bus: Arc<dyn EventBus> = Arc::new(LocalBus::with_capacity(BUS_CAPACITY));
     let mut state = AppState::new(
         db.clone(),
         Arc::new(WebSessionAuthorizer),
@@ -306,7 +327,6 @@ pub async fn assemble_with_schema(
         Some(state.rule_billing_cache.clone()),
         Some(event_bus.clone()),
     ));
-    set_global_service(billing.clone());
 
     let ca = CaService::load_or_create(db.clone(), secret_dir, "")
         .await
@@ -335,6 +355,10 @@ pub async fn assemble_with_schema(
     let traffic = relvo_panel_core::hub::db::DbTrafficSink::with_service(billing.clone());
     let hub = Hub::from_state_with_traffic(&state, signer_dyn, hub_limits, traffic)
         .map_err(|err| anyhow::anyhow!("hub construction failed (fail fast): {err}"))?;
+
+    relvo_panel_core::hub::db::DbRouteStatusSink::reset_on_startup(&db)
+        .await
+        .map_err(|err| anyhow::anyhow!("listener status reset failed: {err}"))?;
 
     Ok(Assembled {
         state,

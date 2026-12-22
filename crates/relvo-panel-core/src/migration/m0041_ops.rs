@@ -1,6 +1,4 @@
-//! `m0041_ops` — announcements (the only new table in the M3 ops
-//! range; the public status page is a projection over `node` /
-//! `route` / `route_node_status` and needs no table).
+//! `m0041_ops` — announcements and one expiry marker per node or grant.
 //!
 //! `announcement` shape (defined here; no blueprint §5 entity):
 //! `id`, nullable `workspace_id` (`NULL` = global), `title`, `body`,
@@ -11,10 +9,13 @@
 
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::schema::{
-    boolean, pk_uuid, string, timestamp_with_time_zone, timestamp_with_time_zone_null, uuid_null,
+    boolean, pk_uuid, string, timestamp_with_time_zone, timestamp_with_time_zone_null, uuid,
+    uuid_null,
 };
 
 pub struct M0041OpsMigration;
+
+const DEADLINES: [&str; 3] = ["node", "quota_grant", "route"];
 
 impl MigrationName for M0041OpsMigration {
     fn name(&self) -> &'static str {
@@ -25,6 +26,18 @@ impl MigrationName for M0041OpsMigration {
 #[async_trait::async_trait]
 impl MigrationTrait for M0041OpsMigration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in DEADLINES {
+            manager
+                .create_index(
+                    Index::create()
+                        .name(format!("ix_{table}_expiry"))
+                        .table(table)
+                        .col(Alias::new("expires_at"))
+                        .col(Alias::new("id"))
+                        .to_owned(),
+                )
+                .await?;
+        }
         manager
             .create_table(
                 Table::create()
@@ -82,10 +95,40 @@ impl MigrationTrait for M0041OpsMigration {
             )
             .await?;
 
-        Ok(())
+        manager
+            .create_table(
+                Table::create()
+                    .table("expiry_notices")
+                    .if_not_exists()
+                    .col(string("kind"))
+                    .col(uuid("resource_id"))
+                    .col(timestamp_with_time_zone("deadline"))
+                    .primary_key(
+                        Index::create()
+                            .name("pk_expiry_notices")
+                            .table("expiry_notices")
+                            .col(Alias::new("kind"))
+                            .col(Alias::new("resource_id")),
+                    )
+                    .to_owned(),
+            )
+            .await
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in DEADLINES {
+            manager
+                .drop_index(
+                    Index::drop()
+                        .name(format!("ix_{table}_expiry"))
+                        .table(table)
+                        .to_owned(),
+                )
+                .await?;
+        }
+        manager
+            .drop_table(Table::drop().table("expiry_notices").if_exists().to_owned())
+            .await?;
         manager
             .drop_table(Table::drop().table("announcement").if_exists().to_owned())
             .await

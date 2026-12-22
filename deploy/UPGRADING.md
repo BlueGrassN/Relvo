@@ -1,10 +1,28 @@
 # 首次部署、联动验证与回滚
 
-当前版本尚未发布。首次部署使用空数据库和独立的服务目录，面板、网页、Agent 和配套 CLI 选用同一次构建的产物。**发现已有数据时暂停首次部署，先确认归属并备份。** 不要把清空数据、删除身份或执行 `--purge` 作为安装重试步骤。
+## 从 v0.1.0 切换到 v0.2.0
 
-面板和 Agent 的控制协议修订号必须同为 2。预发布构建留下的数据库、配置、证书缓存和节点日志请单独保存。新实例按当前示例重新配置并注册节点，不提供跨版本的自动迁移。恢复现有实例时使用与恢复点配套的程序和数据。
+**控制协议从修订号 2 升至 5。** 两个版本的面板与 Agent 不能混用。请勿覆盖安装、逐台滚动升级或将 v0.1.0 的数据库或面板备份导入 v0.2.0。
 
-程序只在空库内建表。已有库会先核对迁移记录、必需的表、列、主键与索引。检查失败时不会自动补表。请停写并保留现场，用同一构建对应的完整恢复点另行验证。从面板导出的备份应在相同版本、相同构建的面板恢复。Pro 验证及暂存会同时检查社区版和 Pro 的表结构与迁移记录。社区版和 Pro 之间的切换由独立的离线转换工具处理。
+1. **保留旧实例。** 先按[备份与回滚](#备份与回滚)保存 v0.1.0 的完整恢复点，并在隔离环境验证能否恢复。单独保存面板导出的备份不足以恢复整套服务。
+2. **全新部署。** 使用独立的服务目录和空数据库，安装同一构建的 v0.2.0 面板与 Agent。重新注册节点并配置规则，完成[同版联动验证](#同版联动验证)后再切换流量。
+3. **需要回滚时**，停止新实例的流量和写入，另存新状态。核对切换后的变更，再从同一恢复点还原 v0.1.0 的程序、配置、数据库、密钥和节点状态。验证双向流量和计量后再恢复服务。
+
+## Moving to v0.2.0
+
+The control protocol changed from revision 2 to 5. Do not mix v0.1.0 and v0.2.0 panels and Agents or perform a rolling upgrade. Verify a full v0.1.0 backup in isolation. A panel export alone does not include all node state.
+
+Deploy the panel and Agents from the same v0.2.0 build with an empty database and separate service directories. Enroll nodes again and recreate the rules. Check rule synchronization, traffic in both directions and usage before switching traffic.
+
+To roll back, stop traffic and writes to the new instance, preserve its state and account for changes since the backup. Restore the v0.1.0 programs, configuration, database, keys and node state together from the same recovery point. Repeat the checks before resuming service. See the [package verification and SQLite recovery instructions](RELEASING.md).
+
+## 首次部署要求
+
+首次部署使用空数据库和独立的服务目录，面板、网页、Agent 和配套 CLI 选用同一次构建的产物。**发现已有数据时暂停首次部署，先确认归属并备份。** 不要把清空数据、删除身份或执行 `--purge` 作为安装重试步骤。
+
+面板和 Agent 的控制协议修订号必须同为 5，详见[控制协议](../docs/protocol.md)。隧道帧版本号为 2，独立于控制协议。预发布构建留下的数据库、配置、证书缓存和节点日志请单独保存。新实例按当前示例重新配置并注册节点，不提供跨版本的自动迁移。恢复现有实例时使用与恢复点配套的程序和数据。
+
+程序只在空库内建表。已有库会先核对迁移记录、必需的表、列、主键与索引。检查失败时不会自动补表。请停写并保留现场，用同一构建对应的完整恢复点另行验证。从面板导出的备份应在相同版本、相同构建的面板恢复。校验归档后再暂存，重启面板完成激活，并检查节点全量同步结果。
 
 配额耗尽后的处理方式为 `hard_cut` 或 `graceful_drain`。限速请在单条规则上设置。配额策略接口已移除 `bandwidth_up_bps` 和 `bandwidth_down_bps`，规则接口已移除 `throttle_up_bps` 和 `throttle_down_bps`。请勿在请求中发送这些已移除的字段，即使取值为 0。
 
@@ -44,6 +62,22 @@ OpenWrt procd 以 root 运行。确认 `/etc` 可持久化并有足够容量。�
 - **建立恢复点。** 在联动验证通过后、变更前记录服务参数和程序摘要，保存对应安装包、配置、证书、密钥目录、节点身份、签名快照与计量日志。SQLite 使用在线备份接口，或在所有写入者退出后一起保存主库及未合入的 WAL。将备份置于服务目录以外的受限持久存储，保留属主和权限，在隔离环境验证可恢复性。
 - **首次部署失败。** 暂停引流，停止本次启动的服务，保留配置、日志和已经写入的状态。先核对失败原因和数据库、节点身份的初始化进度。没有可用恢复点时保留现场，不要自动重建数据库或清理 WAL。
 - **已有恢复点。** 先停写，检查退出日志和待报计量，另存当前状态，核对恢复点之后的业务及权限变更。用同一恢复点的程序、配置、数据和密钥在独立目录验证，避免用备份直接覆盖在线数据。使用面板加密备份时按安装指南的备份恢复步骤完成预检、暂存和激活。无法确认数据一致性时暂停切换。
-- **Agent 看门狗。** 已运行的 systemd 节点可由本机管理员使用 `relvo-agent service upgrade` 和单独签发的 [UpgradeTask](../proto/relvo/v1/upgrade.proto) 执行受管替换。看门狗在启动确认失败时会尝试还原程序并重启服务，数据库和节点状态须另行核对。若命令失败，先检查实际运行的文件、备份和服务状态，保留任务回执。
+- **Agent 看门狗。** 已由 systemd、OpenRC 或 procd 管理的节点可由本机管理员使用 `relvo-agent service upgrade` 和单独签发的 [UpgradeTask](../proto/relvo/v1/upgrade.proto) 执行受管替换。看门狗在启动确认失败时会尝试还原程序并重启服务，数据库和节点状态须另行核对。若命令失败，先检查实际运行的文件、备份和服务状态，保留任务回执。
+- **单次授权更新。** 在目标机上使用正在运行的程序及其实际配置路径，执行 `relvo-agent service authorize-upgrade --config /绝对路径/agent.toml --task /绝对路径/agent.task.pb` 并保持前台。管理员须先核对离线签名任务与目标架构。程序、配置、任务文件及其父目录须由 root 管理，禁止其他用户写入。命令只接受 5 分钟内来自目标服务进程、与所批准任务一致的制品。未授权的受管服务不会自动替换程序。看门狗要求新进程重新认证控制通道。
 
 恢复后重新执行同版联动验证，核对身份、已撤销规则、计量和实际业务响应，再恢复引流。
+
+### 用离线签名任务逐台更新 Agent
+
+此流程仅适用于控制协议兼容的 Agent 更新，不能用于从 v0.1.0 切换到 v0.2.0。选择一个已入网、允许中断的节点，留好替代路径与恢复点。管理员核对任务来源、有效期、平台及程序摘要，将任务和对应架构的原始 Agent 可执行文件放在仅 root 可写的目录。下例用于 systemd 的默认实例，须按实际服务的程序和配置绝对路径执行。
+
+```sh
+sudo /usr/local/bin/relvo-agent service upgrade \
+  --config /etc/relvo/agent.toml \
+  --task /root/release/node.task.pb \
+  --package /root/release/relvo-agent
+sudo systemctl status relvo-agent.service
+sudo journalctl -u relvo-agent.service -n 50
+```
+
+失败时暂停后续节点。检查当前程序摘要、进程、原节点身份、控制连接与端口。替换前的验签或摘要错误应保持原进程。替换后未重新认证时，检查看门狗是否已回退并重启原程序。在 systemd 上，连续崩溃可能耗尽单元的启动次数。看门狗确认旧文件已恢复后，先请求重启。如果 systemd 返回非零退出码，看门狗仅对该单元执行一次 `reset-failed`，再请求一次重启。三步共用 6 秒，系统启动频率限制保持原值。超时或无法执行命令时，需查看该单元状态和日志。修复原因后使用新签发的任务重试，已登记的任务号不能重复使用。确认该节点重新连接、规则同步、真实请求及回程均成功，再手动操作下一台。

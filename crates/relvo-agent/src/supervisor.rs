@@ -33,8 +33,10 @@ pub mod bridge;
 mod assembly;
 mod cert;
 mod diag;
+pub use diag::dispatch_echo;
 mod drive;
 mod events;
+mod rotation;
 mod tunnel;
 
 use std::path::{Path, PathBuf};
@@ -42,9 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use relvo_core::dns::DnsResolver;
-use relvo_crypto::ca::MtlsPeerPolicy;
 use relvo_crypto::ed25519::VerifyingKey;
-use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::config::AgentConfig;
@@ -75,18 +75,17 @@ struct State {
     diag_sink: Arc<DiagSink>,
     resume: Arc<ResumeCell>,
     adopted_key: Arc<Mutex<Option<VerifyingKey>>>,
-    policy: Arc<MtlsPeerPolicy>,
     max_offline_secs: Option<u64>,
     identity: Arc<EnrolledIdentity>,
     agent_config: AgentConfig,
     base_dir: PathBuf,
-    cert_inflight: bool,
+    cert_inflight: Option<String>,
+    rotation_request: Option<String>,
     cert_sent_at: i64,
     cert_retry_after: i64,
-    grace_secs_cached: Option<u64>,
     offline_cap_warned: bool,
     tunnel_factory: TunnelFactory,
-    tunnel_tasks: Vec<JoinHandle<()>>,
+    tunnel_tasks: tunnel::Tasks,
     reports: Arc<crate::conn::status::Reports>,
     tunnel_recovery: tunnel::RecoveryReports,
     endpoints_path: PathBuf,
@@ -162,14 +161,17 @@ async fn run_inner(
 
     // Late-bound outbound sink shared by runtime and diag jobs.
     let late_sink = Arc::new(LateBoundSink::new());
+    *identity
+        .reports
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&late_sink);
     let late_for_diag = late_sink.clone();
     let diag_sink: Arc<DiagSink> = Arc::new(move |envelope| late_for_diag.send(envelope));
     let late_for_runtime = late_sink.clone();
     let sink: Arc<EnvelopeSink> = Arc::new(move |envelope| late_for_runtime.send(envelope));
 
     let link = Arc::new(LinkState::new());
-    let dns =
-        Arc::new(DnsResolver::new().map_err(|_| SupervisorError::InvalidConfig("dns_resolver"))?);
+    let dns = Arc::new(DnsResolver::deferred_system());
     // Absolute state_dir is the caller's contract (main resolves it
     // against the config file directory); state_dir_path(".") keeps
     // an absolute value untouched.
@@ -182,10 +184,42 @@ async fn run_inner(
     let mut runtime_config = RuntimeConfig::new(identity.node_id, panel_key, state_dir);
     runtime_config.tunnel_listens = crate::config::tunnel::listeners(&agent_config.tunnel_listens)
         .map_err(|_| SupervisorError::InvalidConfig("tunnel_listens"))?;
-    runtime_config.automatic_udp_queues = true;
+    let memory = relvo_sys_io::memory::current().budget();
+    runtime_config.socket_buffer_bytes = memory.socket_buffer_bytes;
+    runtime_config.udp_workers = memory.udp_workers;
+    runtime_config.automatic_udp_queues = memory.socket_buffer_bytes.is_none();
     runtime_config.max_offline_secs = agent_config.max_offline_secs;
+    runtime_config.source_audit =
+        crate::source_audit::start(identity.node_id, agent_config.source_audit.as_ref())?;
     runtime_config.agent_version = agent_config.version().to_owned();
     runtime_config.known_extensions = known_extensions.into_iter().collect();
+    runtime_config.diagnostic_members = identity.diagnostic_members.get().cloned();
+    if let Some(provider) = identity.flow.get() {
+        let key = provider.capability();
+        let sender = late_sink.clone();
+        provider.connect(Arc::new(move |id, data| {
+            sender.try_send(relvo_proto::v1::ControlEnvelope {
+                msg_id: id.to_string(),
+                sent_at_unix: now_unix(),
+                pro_extensions: [(key.to_owned(), data)].into(),
+                ..Default::default()
+            })
+        }));
+        runtime_config.flow = Some(provider.clone());
+    }
+    if let Some(provider) = identity.inspection.get() {
+        let key = provider.capability();
+        let sender = late_sink.clone();
+        provider.connect(Arc::new(move |id, data| {
+            sender.try_send(relvo_proto::v1::ControlEnvelope {
+                msg_id: id.to_string(),
+                sent_at_unix: now_unix(),
+                pro_extensions: [(key.to_owned(), data)].into(),
+                ..Default::default()
+            })
+        }));
+        runtime_config.inspection = Some(provider.clone());
+    }
     runtime_config.selector_factory = selector_factory;
     runtime_config.grant_factory = grant_factory;
     runtime_config.crl_verifier = Some(crl_verifier.clone());
@@ -211,11 +245,10 @@ async fn run_inner(
     // state logs loudly and starts empty (the bounded control
     // exemption covers that first dial only; tunnel policies
     // stay fail-closed).
-    match crate::conn::crl_apply::seed_verifier_from_wire_file(
-        &crl_verifier,
-        &crl_wire_path,
-        &panel_key,
-    ) {
+    let crl_target = Arc::new(crate::conn::crl_apply::CrlApplyTarget::new(
+        crl_verifier.clone(),
+    ));
+    match crl_target.seed(&crl_wire_path, &panel_key) {
         Ok(Some(version)) => {
             info!(version, "seeded CRL verifier from persisted wire snapshot");
         }
@@ -259,7 +292,7 @@ async fn run_inner(
         );
     }
 
-    let policy = Arc::new(MtlsPeerPolicy::new(crl_verifier.clone()));
+    let policy = Arc::new(identity.peer_policy(crl_verifier.clone()));
     // Bounded unseeded exemption for the CONTROL dialer only: a
     // fresh agent has no CRL snapshot yet and the wire CRL that
     // would seed one cannot arrive before the first wss dial.
@@ -285,7 +318,14 @@ async fn run_inner(
     let dialer: Arc<dyn ControlDialer> =
         Arc::new(WssControlDialer::new(policy.clone(), identity.clone(), tcp));
 
-    let (handler, bridge_rx) = BridgeHandler::channel(BRIDGE_CAPACITY);
+    let (mut handler, bridge_rx) = BridgeHandler::channel(BRIDGE_CAPACITY);
+    let local = identity.clone();
+    let cap = agent_config.max_offline_secs;
+    handler.on_link = Some(Arc::new(move |online| {
+        local
+            .connectivity
+            .set_connected(online, cap, local.expires_at_unix());
+    }));
     let conn_config = ConnConfig {
         heartbeat_interval: Some(Duration::from_secs(30)),
         agent_version: agent_config.version().to_owned(),
@@ -319,9 +359,6 @@ async fn run_inner(
     // contract): without the target the loop drops wire CRLs loudly;
     // without the epoch-state path the endpoints replay guard is
     // memory-only across restarts (corrupt state fails closed).
-    let crl_target = Arc::new(crate::conn::crl_apply::CrlApplyTarget::new(
-        crl_verifier.clone(),
-    ));
     crl_target.set_wire_persist_path(crl_wire_path.clone());
     control.set_crl_target(crl_target);
     control
@@ -338,18 +375,17 @@ async fn run_inner(
         diag_sink,
         resume,
         adopted_key,
-        policy,
         max_offline_secs: agent_config.max_offline_secs,
         identity,
         agent_config: agent_config.clone(),
         base_dir: PathBuf::from("."),
-        cert_inflight: false,
+        cert_inflight: None,
+        rotation_request: None,
         cert_sent_at: 0,
         cert_retry_after: 0,
-        grace_secs_cached: None,
         offline_cap_warned: false,
         tunnel_factory,
-        tunnel_tasks: Vec::new(),
+        tunnel_tasks: tunnel::Tasks::new(),
         reports: control.reports.clone(),
         tunnel_recovery: tunnel::RecoveryReports::default(),
         endpoints_path,
@@ -358,7 +394,7 @@ async fn run_inner(
     if state.runtime.config().tunnel_listens.is_empty() {
         info!("no tunnel_listens configured; inbound tunnels disabled");
     }
-    match tunnel::spawn_listeners(&state.runtime).await {
+    match tunnel::spawn_listeners(&state.runtime, &state.tunnel_tasks).await {
         Ok(tasks) => state.tunnel_tasks = tasks,
         Err(error) => {
             if let Err(shutdown) = state.runtime.shutdown_and_flush().await {

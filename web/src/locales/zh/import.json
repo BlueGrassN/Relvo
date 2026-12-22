@@ -11,7 +11,7 @@
     "flux": "Flux 剪贴板 / FLVX 1.0 局部备份",
     "nyanpass": "NyanPass 三字段 JSON",
     "aurora": "极光 SOCAT 单端口 JSON",
-    "nyanpassLegacy": "NyanPass 旧版文本（.txt）",
+    "nyanpassLegacy": "NyanPass 旧规则（文本或 JSON 模板）",
     "gostV3": "Gost v3 YAML",
     "realm": "realm TOML",
     "genericJson": "通用 JSON",
@@ -33,7 +33,7 @@
     "directOnly": "仅限直连规则",
     "input": "文本（.txt） · UTF-8 编码 · 每行一条，最多 {{max}} 条",
     "flux": "目标主机:目标端口|名称|监听端口",
-    "legacy": "名称#监听端口#目标主机#目标端口",
+    "legacy": "名称#监听端口#目标主机#目标端口。也可下载 Relvo 四字段 JSON 数组模板，按旧规则填写。旧版工具本身只支持文本输入。",
     "download": "{{file}} 示例",
     "limits": "仅限单目标、固定端口。请勿上传整站备份或凭证。",
     "mapping": "使用本次选择的工作区、入口和协议。提交前请选择入口组或固定入口节点。",
@@ -56,7 +56,7 @@
     "listenConflict": "所选入口的监听端口冲突。请核对现有规则和文件内的重复端口，改用空闲端口或其他入口后重新预览。",
     "externalRefConflict": "外部引用重复。请先核对是否已导入该规则，再修改引用或移除重复项并重新预览。",
     "flvx": "FLVX 1.0 也可导入 .json。导出时只勾选“隧道”和“规则”，仅限启用的单入口端口转发。预览会发送文件原文，可先在本地移除 userId 和 userName。",
-    "jsonLines": "每行一个 JSON 对象，仅含以下三个字段。支持 .jsonl、.json 和 .txt，最多 {{max}} 条。",
+    "jsonLines": "每行一个三字段 JSON 对象，也接受这些对象组成的 JSON 数组。支持 .jsonl、.json 和 .txt，最多 {{max}} 条。",
     "aurora": "仅支持已启用的 SOCAT 直连端口。在自有极光面板查询一个端口，将响应保存为 .json。",
     "query": "查看查询示例，替换端口记录 ID 5",
     "auroraMapping": "使用所选工作区和入口。监听端口取自 num，外部端口须为空或相同。",
@@ -64,7 +64,7 @@
     "wrongText": "未发送文件。请选择与示例一致的纯文本规则，JSON 请改用相应的来源和扩展名。",
     "invalidFlvx": "未发送文件。请使用仅包含“隧道”和“规则”的 FLVX 1.0 JSON，检查字段和文件版本。",
     "invalidAurora": "未发送文件。请使用上方查询，检查单个 SOCAT 端口及其协议，并保存无错误的完整响应。",
-    "invalidNyanpass": "未发送文件。请按示例每行填写一个三字段对象，监听端口用数字。带额外策略的导出不支持导入。",
+    "invalidNyanpass": "未发送文件。请按所选示例填写，旧规则使用四字段 JSON 数组，新规则使用三字段 JSON 数组或每行一个对象。端口请用整数。额外策略不支持导入。",
     "duplicateKey": "JSON 中有重复字段，未发送。请检查源文件并重新导出。",
     "invalidId": "来源 ID 重复或无效，请重新导出完整的隧道与规则列表。",
     "invalidListener": "请检查是否只有一个固定端口，且入口和转发规则关联一致。",
@@ -124,7 +124,14 @@
     "atomic": "全部成功才写入",
     "bestEffort": "保留成功项",
     "hintAtomic": "任一项失败，整批回滚。",
-    "hintBestEffort": "逐项写入，保留成功项并返回各项结果。"
+    "hintBestEffort": "逐项写入，保留成功项并返回各项结果。",
+    "review": "核对本批导入范围",
+    "excluded_one": "本批跳过 {{count}} 条未通过预览的规则。",
+    "excluded": "本批跳过 {{count}} 条未通过预览的规则。",
+    "submit_one": "导入 {{count}} 条规则",
+    "submit": "导入 {{count}} 条规则",
+    "unchecked_one": "有 {{count}} 条规则尚未检查入口冲突。预览不会预留端口，提交时将重新检查占用和权限。",
+    "unchecked": "有 {{count}} 条规则尚未检查入口冲突。预览不会预留端口，提交时将重新检查占用和权限。"
   },
   "previewTable": {
     "columns": {
@@ -149,14 +156,17 @@
       "all": "全部（{{count}}）",
       "rejected": "未通过（{{count}}）",
       "warnings": "有警告的行（{{count}}）",
-      "empty": "没有符合此筛选条件的预览行。"
+      "empty": "没有符合此筛选条件的预览行。",
+      "conflicts": "冲突（{{count}}）"
     },
     "fileWarnings": "文件级预检提示",
     "up": "上行 {{value}} bps",
     "down": "下行 {{value}} bps",
     "traffic": "流量额度 {{value}} 字节",
     "expires": "到期 {{value}}",
-    "highlightTitle": "路由映射预览"
+    "highlightTitle": "路由映射预览",
+    "conflict": "冲突",
+    "duplicateRow": "监听与预览第 {{number}} 行冲突。请核对两行后重新预览。"
   },
   "warnings": {
     "batch_too_large": "预览已保留所有通过的行。两种模式生成的批量请求都超过 2 MiB。",
@@ -168,7 +178,8 @@
     "fallback": "字段提示 {{field}}",
     "unsupported_field_file": "预览时已忽略 {{count}} 个不支持的字段。",
     "truncated_field_file": "预览时有 {{count}} 个字段的内容被截短。",
-    "fallback_file": "其他文件级提示：{{count}} 条。请在导入前核对预览。"
+    "fallback_file": "其他文件级提示：{{count}} 条。请在导入前核对预览。",
+    "placement_unchecked": "尚未检查端口池、预留与占用情况及已有引用。"
   },
   "results": {
     "title": "导入结果",
@@ -213,12 +224,23 @@
     "QUOTA_EXCEEDED": "配额已用尽。",
     "SSRF_BLOCKED": "目标被 SSRF 策略拦截。",
     "VALIDATION_FAILED": "校验失败：{{field}}。",
-    "PRO_FEATURE_REQUIRED": "当前账号无权执行此操作。",
     "INTERNAL_ERROR": "服务器内部错误。",
     "UNAVAILABLE": "暂时无法预览，未写入任何更改。",
     "IMPORT_UNSUPPORTED_FORMAT": "文件结构不在支持范围内，请按当前来源的示例重新导出。",
     "NETWORK_ERROR": "网络错误。",
     "UNKNOWN_ERROR": "未知错误。"
   },
-  "section": "数据管理"
+  "section": "数据管理",
+  "export": {
+    "preview": "下载全部预览结果（CSV）",
+    "receipt": "下载本批结果（CSV）",
+    "previewRow": "预览行号",
+    "batch": "批次",
+    "mode": "提交模式",
+    "batchItem": "批内序号",
+    "success": "成功",
+    "failure": "失败",
+    "warnings": "警告",
+    "field": "源字段"
+  }
 }

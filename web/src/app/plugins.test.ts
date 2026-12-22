@@ -86,6 +86,24 @@ describe('mergePlugins', () => {
     expect(mergePlugins(plugins, ['target-editor']).routeTargetEditor).toBe(extension);
   });
 
+  it('admits a custom path editor by capability and reserves its scheme', () => {
+    const extension = {
+      scheme: 'custom', requiredCapability: 'path-editor',
+      Toggle: () => null, Fields: () => null, Preview: () => null, Summary: () => null,
+      formIssue: () => null, inventoryIssue: () => null, billingHops: () => [],
+    };
+    const plugins = [{ id: 'paths', routePathEditor: extension }];
+    expect(mergePlugins([]).routePathEditor).toBeUndefined();
+    expect(mergePlugins(plugins).routePathEditor).toBeUndefined();
+    const transport = { scheme: 'custom', label: 'Custom', carrier: 'TCP' as const };
+    const merged = mergePlugins([...plugins, { id: 'other', routeTransports: [transport] }], ['path-editor']);
+    expect(merged.routePathEditor).toBe(extension);
+    expect(merged.routeTransports).toEqual([]);
+    for (const scheme of ['tls', 'bad/name', 'constructor']) {
+      expect(mergePlugins([{ id: 'bad', routePathEditor: { ...extension, scheme } }], ['path-editor']).routePathEditor).toBeUndefined();
+    }
+  });
+
   it('keeps transport registration scoped and prevents native overrides', () => {
     const transport = { scheme: 'custom', label: 'Custom', carrier: 'TCP' as const, requiredCapability: 'extra' };
     const routeTransports = [transport, transport, { ...transport, scheme: 'tls' }, { ...transport, scheme: 'a/b' }];

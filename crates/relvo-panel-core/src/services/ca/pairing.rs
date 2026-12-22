@@ -5,7 +5,8 @@ impl CaService {
     /// signing oracle. The caller builds typed messages containing the
     /// enrolled subject, this panel key and the current cluster epoch.
     pub fn sign_peer_binding(&self, bytes: &[u8]) -> Result<Vec<u8>, ApiError> {
-        const TAGS: [&[u8]; 4] = [
+        const TAGS: [&[u8]; 5] = [
+            b"relvo-peer-extension-v1\n",
             b"relvo-peer-invite-v1\n",
             b"relvo-peer-offer-v1\n",
             b"relvo-peer-confirm-v1\n",

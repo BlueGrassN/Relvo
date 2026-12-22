@@ -1,6 +1,6 @@
 //! `m0020_routes` — blueprint §5 `ROUTE` (static multi-hop `hops_json` /
 //! `via_endpoint`, `guard_policy_json` incl. `trusted_proxies`, and the
-//! optional Pro columns).
+//! optional columns).
 //! `external_ref` is unique per workspace: composite unique index
 //! `(workspace_id, external_ref)`.
 

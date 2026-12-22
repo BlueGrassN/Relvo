@@ -1,5 +1,8 @@
 //! A connected UDP socket for each live id. The event loop only polls
 //! readiness in select, retaining a single reply buffer across all clients.
+#[cfg(target_os = "linux")]
+mod send;
+
 use super::super::{EgressSocket, TunnelStream, denied, forward};
 use super::{DEFAULT_IDLE, Permit, SOCKETS, ports::History};
 use crate::CoreError;
@@ -13,9 +16,10 @@ use crate::udp::{
 };
 use relvo_transport::frame::{
     FrameCmd, MAX_UDP_DGRAM_LEN,
+    proxy::Origin,
     udp_mux::{self, Op, Packet},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
@@ -29,6 +33,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 pub(in crate::tunnel_server) struct Destination {
     pub candidates: Vec<SocketAddr>,
+    pub proxy: bool,
     pub allow_lan: bool,
     pub opts: SocketOptions,
     pub deadline: std::time::Instant,
@@ -53,6 +58,7 @@ struct Egress<'a> {
     // delayed target replies to an old socket reaching its replacement.
     history: History,
     high: u64,
+    closing: VecDeque<u64>,
 }
 
 pub(in crate::tunnel_server) async fn egress(
@@ -72,6 +78,7 @@ pub(in crate::tunnel_server) async fn egress(
         clients: BTreeMap::new(),
         history: History::new(),
         high: 0,
+        closing: VecDeque::new(),
     };
     mux::with_reader(reader, |rx| state.drive(&mut writer, rx)).await?;
     bounded(writer.shutdown()).await?;
@@ -139,22 +146,65 @@ impl Egress<'_> {
         Err(last.into())
     }
 
-    async fn close<W: AsyncWrite + Unpin>(
-        &mut self,
-        writer: &mut W,
-        id: u64,
-    ) -> Result<(), CoreError> {
+    fn close(&mut self, id: u64) -> Result<(), CoreError> {
         self.clients.remove(&id);
-        mux::send(writer, Op::Close, id, &[]).await?;
+        // Preserve control order without retaining sockets or datagrams. A
+        // peer that won't read CLOSEs cannot grow the control queue forever.
+        if self.closing.len() >= MAX_CLIENTS {
+            return Err(denied("UdpMux pending close limit reached"));
+        }
+        self.closing.push_back(id);
         Ok(())
     }
 
-    async fn request<W: AsyncWrite + Unpin>(
+    // Both ends can be writing at the same time. If each waits for its write
+    // to finish before draining its eight-frame reader, neither can progress.
+    // Keep one write pinned and deliver requests while the peer drains it.
+    async fn transmit<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
-        packet: Packet,
+        rx: &mut mux::Frames,
+        burst: &mux::Burst,
     ) -> Result<(), CoreError> {
+        let meter = self.target.metrics.clone();
+        let write = burst.send(writer, |bytes| {
+            if let Some(metrics) = &meter {
+                metrics.add_forwarded(bytes);
+            }
+        });
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut write => return Ok(result?),
+                frame = rx.recv(), if !self.history.exhausted() => {
+                    let Some(packet) = frame.transpose()? else {
+                        return Ok(write.await?);
+                    };
+                    // Continue polling the original I/O deadline during
+                    // target dialing, rate limiting and UDP sends.
+                    let request = self.request(packet);
+                    tokio::pin!(request);
+                    tokio::select! {
+                        result = &mut write => {
+                            result?;
+                            return request.await;
+                        }
+                        result = &mut request => result?,
+                    }
+                }
+            }
+        }
+    }
+
+    async fn request(&mut self, packet: Packet) -> Result<(), CoreError> {
         let Packet { op, id, payload } = packet;
+        let (origin, payload) = if self.target.proxy && op == Op::Open {
+            let (origin, data) = Origin::split_open(&payload)?;
+            (Some(origin), data)
+        } else {
+            (None, payload.as_slice())
+        };
         match op {
             Op::Open if id > self.high => {
                 self.high = id;
@@ -175,7 +225,7 @@ impl Egress<'_> {
                 }
                 if let Err(error) = result {
                     tracing::warn!(%error,id,"UdpMux client open denied");
-                    return self.close(writer, id).await;
+                    return self.close(id);
                 }
             }
             Op::Close if id <= self.high => {
@@ -189,29 +239,77 @@ impl Egress<'_> {
             return Ok(());
         };
         if client.expires <= Instant::now() {
-            return self.close(writer, id).await;
+            return self.close(id);
         }
+        let mut framed;
+        let wire = if let Some(origin) = origin {
+            let prefix =
+                forward::proxy_prefix(Some(origin), FrameCmd::UdpMux, client.socket.peer_addr()?)?;
+            if prefix.len() + payload.len() > MAX_UDP_DGRAM_LEN {
+                return self.close(id);
+            }
+            framed = prefix.to_vec();
+            framed.extend_from_slice(payload);
+            framed.as_slice()
+        } else {
+            payload
+        };
         if let Some(buckets) = &self.target.buckets {
-            buckets.upload.acquire(payload.len()).await;
+            buckets.upload.acquire(wire.len()).await;
         }
-        match bounded(client.socket.send(&payload)).await {
-            Ok(n) if n == payload.len() => {
+        let result = match client.socket.try_send(wire) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                bounded(client.socket.send(wire)).await
+            }
+            result => result,
+        };
+        match result {
+            Ok(n) if n == wire.len() => {
                 client.expires = Instant::now() + self.idle;
                 if let Some(metrics) = &self.target.metrics {
-                    metrics.add_forwarded(n as u64);
+                    metrics.add_forwarded(payload.len() as u64);
                 }
                 Ok(())
             }
             result => {
                 tracing::warn!(?result, id, "UdpMux target send failed");
-                self.close(writer, id).await
+                self.close(id)
             }
         }
+    }
+
+    // Balance the bounded reply burst with one turn for already buffered
+    // requests. No look-ahead across an OPEN, a CLOSE or an active pacer.
+    async fn requests(
+        &mut self,
+        rx: &mut mux::Frames,
+        mut packet: Packet,
+    ) -> Result<(), CoreError> {
+        #[cfg(target_os = "linux")]
+        if !rx.is_empty() && self.can_batch(&packet) {
+            return self.batch_requests(rx, packet).await;
+        }
+        for index in 1..=mux::READ_AHEAD {
+            let data = packet.op == Op::Data;
+            self.request(packet).await?;
+            if !data
+                || index == mux::READ_AHEAD
+                || !self.closing.is_empty()
+                || self.history.exhausted()
+                || self.target.buckets.is_some()
+            {
+                break;
+            }
+            let Ok(next) = rx.try_recv() else { break };
+            packet = next?;
+        }
+        Ok(())
     }
 
     async fn reply<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
+        rx: &mut mux::Frames,
         id: u64,
         ready: io::Result<()>,
         buf: &mut [u8],
@@ -220,7 +318,7 @@ impl Egress<'_> {
             return Ok(());
         };
         if client.expires <= Instant::now() {
-            return self.close(writer, id).await;
+            return self.close(id);
         }
         let n = match ready.and_then(|()| client.socket.try_recv(buf)) {
             Ok(n) if n <= MAX_UDP_DGRAM_LEN => n,
@@ -231,17 +329,43 @@ impl Egress<'_> {
             Err(error) if is_transient_udp_error(&error) => return Ok(()),
             Err(error) => {
                 tracing::warn!(%error,id,"UdpMux target receive failed");
-                return self.close(writer, id).await;
+                return self.close(id);
             }
         };
         if let Some(buckets) = &self.target.buckets {
             buckets.download.acquire(n).await;
         }
-        mux::send(writer, Op::Reply, id, &buf[..n]).await?;
-        if let Some(metrics) = &self.target.metrics {
-            metrics.add_forwarded(n as u64);
+        let mut burst = mux::Burst::default();
+        burst.push(Op::Reply, id, &buf[..n])?;
+        // Drain only this connected socket. Capping the burst ensures a
+        // continuously readable client cannot occupy every receive turn.
+        let mut failed = false;
+        if self.target.buckets.is_none() {
+            while burst.room() && client.expires > Instant::now() {
+                match client.socket.try_recv(buf) {
+                    Ok(size) if size <= MAX_UDP_DGRAM_LEN => {
+                        burst.push(Op::Reply, id, &buf[..size])?;
+                    }
+                    Ok(size) => {
+                        tracing::warn!(size, id, "oversized UdpMux reply dropped");
+                        break;
+                    }
+                    Err(error) if is_transient_udp_error(&error) => break,
+                    Err(error) => {
+                        tracing::warn!(%error,id,"UdpMux target receive failed");
+                        failed = true;
+                        break;
+                    }
+                }
+            }
         }
-        client.expires = Instant::now() + self.idle;
+        self.transmit(writer, rx, &burst).await?;
+        if failed && self.clients.contains_key(&id) {
+            return self.close(id);
+        }
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.expires = Instant::now() + self.idle;
+        }
         Ok(())
     }
 
@@ -253,31 +377,40 @@ impl Egress<'_> {
         let mut buf = vec![0; MAX_UDP_DGRAM_LEN + 1];
         let mut after = 0;
         let mut last = Instant::now();
+        let mut timer = mux::IdleTimer::default();
         loop {
             if self.history.exhausted() {
                 return Ok(());
             }
-            let (deadline, id) = self
-                .clients
-                .iter()
-                .map(|(&id, c)| (c.expires, id))
-                .min()
-                .unwrap_or((last + self.idle, 0));
+            if let Some(id) = self.closing.pop_front() {
+                let mut burst = mux::Burst::default();
+                burst.push(Op::Close, id, &[])?;
+                self.transmit(w, &mut rx, &burst).await?;
+                continue;
+            }
+            let alarm = timer.next(
+                self.high,
+                self.clients.iter().map(|(&id, c)| (c.expires, id, false)),
+            );
+            let deadline = alarm.map_or(last + self.idle, |a| a.at);
             tokio::select! {
                 () = sleep_until(deadline) => {
-                    if id==0 {return Ok(());}
-                    self.close(w,id).await?;
+                    let Some(alarm) = alarm else { return Ok(()); };
+                    if let Some(id) = alarm.close { self.close(id)?; }
                 }
                 frame=rx.recv()=>{
                     let Some(packet)=frame.transpose()? else {return Ok(());};
-                    self.request(w,packet).await?;
+                    self.requests(&mut rx, packet).await?;
                     if !self.clients.is_empty(){last=Instant::now();}
                 }
                 (id,result)=readable(&self.clients,after)=>{
                     after=id;
-                    self.reply(w,id,result,&mut buf).await?;
+                    self.reply(w,&mut rx,id,result,&mut buf).await?;
                 }
             }
         }
     }
 }
+
+#[cfg(test)]
+mod duplex;

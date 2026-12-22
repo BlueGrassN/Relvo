@@ -285,6 +285,7 @@ async fn diag_progress_forwards_to_sse_over_real_sockets() {
                     ..Default::default()
                 }],
                 error: None,
+                ..Default::default()
             },
         )))
         .await;

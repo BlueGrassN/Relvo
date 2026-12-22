@@ -4,7 +4,7 @@ use relvo_crypto::ca::RootCa;
 use relvo_panel_core::services::ca::{CaService, ROOT_CA_COMMON_NAME};
 
 impl Panel {
-    fn ca(&self) -> &CaService {
+    pub(super) fn ca(&self) -> &CaService {
         self.assembled.state.ca_service.as_deref().unwrap()
     }
 
@@ -13,7 +13,7 @@ impl Panel {
         Endpoint::parse(&self.assembled.state.control_endpoints()[0]).unwrap()
     }
 
-    async fn stop_and_save(self) -> TempDir {
+    pub(super) async fn stop_and_save(self) -> TempDir {
         self.stop.send_replace(true);
         timeout(BOUND, self.job).await.unwrap().unwrap().unwrap();
         self.dir

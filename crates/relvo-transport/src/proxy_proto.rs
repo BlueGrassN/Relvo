@@ -32,9 +32,9 @@ pub enum ProxyProtoMode {
     V2Only,
 }
 
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum ProxyProtoError {
-    #[error("untrusted Proxy Protocol peer {0}")]
+    #[error("untrusted Proxy Protocol peer")]
     UntrustedPeer(IpAddr),
     #[error("Proxy Protocol header read timed out")]
     Timeout,
@@ -50,6 +50,13 @@ pub enum ProxyProtoError {
     Io(#[from] io::Error),
 }
 
+// Debug-formatted error chains must not expose denied client addresses.
+impl std::fmt::Debug for ProxyProtoError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct InboundProxyResult {
     /// Claimed source, when the trusted header supplies one.
@@ -58,10 +65,11 @@ pub struct InboundProxyResult {
     pub leftover: Bytes,
 }
 
-/// Converts an IPv4-mapped IPv6 CIDR (prefix >= 96) to the equivalent
-/// IPv4 CIDR, mirroring `SourceIpPolicy` network parsing in `relvo-core`.
-/// Other networks are returned unchanged.
-fn canonical_network(network: &IpNet) -> IpNet {
+/// Match a CIDR against canonical socket addresses. Only networks fully
+/// contained in `::ffff:0:0/96` authorize mapped and native IPv4 peers.
+/// Broader IPv6 networks, including `::/0`, grant only native IPv6 access.
+#[must_use]
+pub fn canonical_network(network: IpNet) -> IpNet {
     if let IpNet::V6(v6) = network
         && v6.prefix_len() >= 96
         && let Some(v4) = v6.network().to_ipv4_mapped()
@@ -69,22 +77,16 @@ fn canonical_network(network: &IpNet) -> IpNet {
     {
         net
     } else {
-        *network
+        network
     }
 }
 
 #[must_use]
 pub fn is_trusted_proxy(peer_ip: IpAddr, trusted: &[IpNet]) -> bool {
     let ip = peer_ip.to_canonical();
-    let mapped = match ip {
-        IpAddr::V4(ip) => Some(IpAddr::V6(ip.to_ipv6_mapped())),
-        IpAddr::V6(_) => None,
-    };
-    trusted.iter().any(|network| {
-        network.contains(&ip)
-            || mapped.is_some_and(|mapped| network.contains(&mapped))
-            || canonical_network(network).contains(&ip)
-    })
+    trusted
+        .iter()
+        .any(|&network| canonical_network(network).contains(&ip))
 }
 
 fn verify_peer(peer_addr: SocketAddr, trusted: &[IpNet]) -> Result<(), ProxyProtoError> {
@@ -274,6 +276,23 @@ impl V2Header {
             SocketAddr::new(dst.to_canonical(), address.get_u16()),
         )))
     }
+}
+
+/// Encode a mixed-family flow in the IPv6 address family. Only the header
+/// representation changes. Admission and dialing use their original IPs.
+#[must_use]
+pub fn wire_endpoints(
+    mut source: SocketAddr,
+    mut destination: SocketAddr,
+) -> (SocketAddr, SocketAddr) {
+    if source.is_ipv4() != destination.is_ipv4() {
+        for address in [&mut source, &mut destination] {
+            if let IpAddr::V4(v4) = address.ip() {
+                address.set_ip(v4.to_ipv6_mapped().into());
+            }
+        }
+    }
+    (source, destination)
 }
 
 /// Format a TCP v1 header for a same-family pair of IP endpoints.

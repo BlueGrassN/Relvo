@@ -398,3 +398,52 @@ fn flvx_and_aurora_use_the_effective_protocol_for_domain_targets() {
         assert_eq!(out.items[0].targets[0].host, "2606:4700:4700::1111");
     }
 }
+
+#[test]
+fn nyanpass_arrays_are_distinct_bounded_and_report_the_source_index() {
+    let old = ImportFormat::NyanpassLegacy;
+    let new = ImportFormat::Nyanpass;
+    let legacy = include_str!("import_structured/nyanpass_legacy.json");
+    let current = include_str!("import_structured/nyanpass.json");
+    let ctx = context();
+    unsupported(old, current);
+    unsupported(new, legacy);
+    for (format, doc, equivalent) in [
+        (
+            old,
+            legacy,
+            "web#18080#example.org#443\nDNS#18081#dns.example.org#53",
+        ),
+        (new, current, NY),
+    ] {
+        let preview = parse_import(format, doc.as_bytes(), &ctx).unwrap();
+        let reference = parse_import(format, equivalent.as_bytes(), &ctx).unwrap();
+        assert_eq!(preview.report.accepted, 2);
+        assert_eq!(
+            serde_json::to_value(preview.items).unwrap(),
+            serde_json::to_value(reference.items).unwrap()
+        );
+        let bad = doc.replace("18080", "0");
+        let preview = parse_import(format, bad.as_bytes(), &ctx).unwrap();
+        assert_eq!(preview.report.rejected, 1);
+        assert_eq!(
+            preview.items[0].metadata.as_ref().unwrap()["source_index"],
+            1
+        );
+        for invalid in [
+            "[]".to_owned(),
+            r#"[["secret",1,"a",2]]"#.to_owned(),
+            doc.replacen('{', r#"{"token":"secret","#, 1),
+            doc.replacen('{', r#"{"name":"secret","#, 1),
+            doc.replace("18080", r#""18080""#),
+        ] {
+            unsupported(format, &invalid);
+        }
+        let first: Value = serde_json::from_str(doc).unwrap();
+        let many = serde_json::to_vec(&vec![&first[0]; MAX_IMPORT_ITEMS + 1]).unwrap();
+        let error = parse_import(format, &many, &ctx)
+            .unwrap_err()
+            .into_api_error();
+        assert_eq!(error.params["reason_code"], "too_many_items");
+    }
+}

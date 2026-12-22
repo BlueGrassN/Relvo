@@ -73,13 +73,16 @@ impl State {
     pub(super) async fn on_connection_state(&mut self, connected: bool) {
         let now = now_unix();
         self.link.set_connected(connected, now);
-        self.apply_grace_state(connected, now);
+        if !connected && let Err(error) = self.runtime.wal().reset_feedback() {
+            error!(%error, "failed to clear traffic feedback");
+        }
         if connected {
-            if !self.tunnel_tasks.is_empty()
-                && self.tunnel_tasks.iter().all(|task| !task.is_finished())
-            {
-                self.tunnel_recovery.recovered(&self.reports, now);
-            }
+            self.offline_cap_warned = false;
+            #[cfg(target_os = "linux")]
+            crate::service::cli::upgrade::authorized::report_on_reconnect(
+                self.late_sink.clone(),
+                self.identity.node_id_string(),
+            );
             let adopted = *self
                 .adopted_key
                 .lock()
@@ -103,6 +106,8 @@ impl State {
                 }
             }
         } else {
+            self.cert_inflight = None;
+            self.rotation_request = None;
             // Force-flush on link loss: counters land in the WAL as
             // pending batches (offline flush never marks sent), ready
             // for resend_pending on the next reconnect.
@@ -121,21 +126,118 @@ impl State {
         }
     }
 
-    async fn ack_report(
-        &mut self,
-        mut report: crate::runtime::RuntimeApplyReport,
-        request: &ControlEnvelope,
-    ) {
-        let listening = tunnel::refresh(
+    pub(super) async fn on_sync(&mut self, ticket: u64, envelope: &ControlEnvelope) {
+        // An overdue node can reconnect shortly before its certificate
+        // expires. Check on authenticated sync as well as once a minute.
+        self.on_cert_tick();
+        let now = now_unix();
+        let node = self.runtime.config().node_id;
+        let reports = self.reports.clone();
+        let verified = |snapshot: &crate::snapshot::Snapshot| {
+            reports.verified(ticket, envelope, snapshot, node, now);
+        };
+        let started = std::time::Instant::now();
+        let applied = match envelope.payload.as_ref() {
+            Some(Payload::UpToDate(reply)) => {
+                if let Some(epoch) = self.reports.session_epoch(ticket)
+                    && let Some((generation, statuses)) =
+                        self.runtime.resume_statuses(&epoch, reply, now)
+                {
+                    self.report_routes(ticket, envelope, &generation, statuses);
+                    info!(
+                        config_version = generation.config_version,
+                        "unchanged configuration confirmed by UpToDate"
+                    );
+                    self.poll_rotation_on_sync();
+                }
+                return;
+            }
+            Some(Payload::FullSnapshot(full)) => {
+                self.runtime.apply_full_reporting(full, now, verified).await
+            }
+            Some(Payload::SignedDeltaBatch(batch)) => {
+                self.runtime
+                    .apply_delta_reporting(batch, now, verified)
+                    .await
+            }
+            _ => return,
+        };
+        let mut publication = match applied {
+            Ok(report) => report,
+            Err(error) => {
+                error!(%error, "snapshot or delta apply failed; not acknowledging");
+                return;
+            }
+        };
+        let report = &mut publication.report;
+        tunnel::refresh(
             &mut self.runtime,
             &mut self.tunnel_tasks,
             &self.tunnel_factory,
-            &report,
+            report,
         )
         .await;
-        let statuses = self.tunnel_recovery.for_report(&mut report, listening);
-        self.reports.replace(request, statuses);
+        if let Some(delta) = publication.delta.take() {
+            let installed = self.runtime.tunnel_installed(&report.generation);
+            let (changed, retained) = self.tunnel_recovery.for_delta(
+                &report.generation,
+                delta,
+                &report.touched_rule_ids,
+                |scheme| {
+                    installed
+                        && tunnel::serving(
+                            &self.tunnel_tasks,
+                            &self.runtime.config().tunnel_listens,
+                            scheme,
+                        )
+                },
+            );
+            self.reports.complete_delta(ticket, changed, retained);
+            // The socket may have been woken on our own worker. Give it a
+            // turn before the outgoing counters are scanned. The supervisor
+            // still awaits the entire handover before accepting another view.
+            tokio::task::yield_now().await;
+        } else {
+            self.report_routes(
+                ticket,
+                envelope,
+                &report.generation,
+                std::mem::take(&mut report.statuses),
+            );
+        }
+        tracing::debug!(
+            config_version = report.generation.config_version,
+            elapsed_us = started.elapsed().as_micros(),
+            delta = matches!(
+                envelope.payload.as_ref(),
+                Some(Payload::SignedDeltaBatch(_))
+            ),
+            "route reports queued after reconciliation"
+        );
+        let report = publication.finish(&self.runtime).await;
         self.resume.note_snapshot(&report.generation);
+        self.poll_rotation_on_sync();
+    }
+
+    fn report_routes(
+        &mut self,
+        ticket: u64,
+        request: &ControlEnvelope,
+        generation: &crate::snapshot::Snapshot,
+        statuses: Vec<relvo_proto::v1::RouteNodeStatusReport>,
+    ) {
+        let installed = self.runtime.tunnel_installed(generation);
+        let statuses = self
+            .tunnel_recovery
+            .for_report(generation, statuses, |scheme| {
+                installed
+                    && tunnel::serving(
+                        &self.tunnel_tasks,
+                        &self.runtime.config().tunnel_listens,
+                        scheme,
+                    )
+            });
+        self.reports.complete(ticket, request, statuses);
     }
 
     #[allow(clippy::too_many_lines, reason = "single flat payload dispatch")]
@@ -146,31 +248,17 @@ impl State {
             return;
         };
         match payload {
-            Payload::FullSnapshot(full) => {
-                match self.runtime.apply_full_snapshot(full, now).await {
-                    Ok(report) => self.ack_report(report, envelope).await,
-                    Err(error) => {
-                        error!(error = %error, kind = "full_snapshot", "snapshot apply failed; not acknowledging");
+            Payload::TrafficBatchAck(ack) => {
+                match self.runtime.on_traffic_reply(ack, &envelope.reply_to) {
+                    Ok(true) => {
+                        if let Err(error) = self.runtime.retry_pending().await {
+                            error!(%error, "traffic replay after ACK failed");
+                        }
                     }
+                    Ok(false) => {}
+                    Err(error) => error!(%error, "traffic batch ack failed"),
                 }
             }
-            Payload::SignedDeltaBatch(batch) => {
-                match self.runtime.apply_delta_batch(batch, now).await {
-                    Ok(report) => self.ack_report(report, envelope).await,
-                    Err(error) => {
-                        error!(error = %error, kind = "signed_delta_batch", "delta apply failed; not acknowledging");
-                    }
-                }
-            }
-            Payload::TrafficBatchAck(ack) => match self.runtime.on_traffic_ack(ack) {
-                Ok(true) => {
-                    if let Err(error) = self.runtime.retry_pending().await {
-                        error!(%error, "traffic replay after ACK failed");
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => error!(%error, "traffic batch ack failed"),
-            },
             Payload::QuotaBudgetHint(hint) => {
                 let outcome = self.runtime.on_quota_hint(hint);
                 if outcome.accepted {
@@ -181,7 +269,14 @@ impl State {
                     }
                 }
             }
-            Payload::CertRenewResponse(resp) => self.on_cert_renew_response(resp, now),
+            Payload::CaRotation(change) => self.on_rotation(&envelope.reply_to, change),
+            Payload::CertRenewResponse(resp) => {
+                if self.cert_inflight.as_deref() == Some(envelope.reply_to.as_str()) {
+                    self.on_cert_renew_response(resp, now);
+                } else {
+                    warn!("ignoring certificate response without a matching renewal request");
+                }
+            }
             Payload::UpgradeTask(task) => {
                 self.dispatch_upgrade_task(envelope, task);
             }
@@ -189,8 +284,13 @@ impl State {
                 diag::dispatch_echo(&self.runtime, &self.diag_sink, envelope, req);
             }
             Payload::DiagThroughputCommand(command) => {
-                let listening = !self.tunnel_tasks.is_empty()
-                    && self.tunnel_tasks.iter().all(|t| !t.is_finished());
+                let listening = command.permit.as_ref().is_some_and(|p| {
+                    tunnel::serving(
+                        &self.tunnel_tasks,
+                        &self.runtime.config().tunnel_listens,
+                        &p.scheme,
+                    )
+                });
                 self.runtime
                     .handle_probe(&self.diag_sink, envelope, command, listening);
             }
@@ -200,12 +300,12 @@ impl State {
             Payload::RingLogRequest(req) => {
                 diag::dispatch_ring_log(&self.runtime, &self.diag_sink, envelope, req);
             }
-            Payload::UpToDate(_) => {
-                tracing::debug!("panel answered up-to-date (304) for local resume state");
-            }
             Payload::ErrorDetail(detail) => {
                 warn!(code = %detail.code, message = %detail.message, "panel error detail received");
-                self.cert_inflight = false;
+                if self.cert_inflight.as_deref() == Some(envelope.reply_to.as_str()) {
+                    self.cert_inflight = None;
+                    self.cert_retry_after = now.saturating_add(3600);
+                }
             }
             Payload::Heartbeat(_) => {}
             other => {
@@ -253,6 +353,26 @@ impl State {
         };
         let task = task.clone();
         tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            if crate::service::cli::upgrade::authorized::managed(&updater.config.current_binary) {
+                if let Err(error) = crate::service::cli::upgrade::authorized::deliver(
+                    &updater.config,
+                    &updater.fetcher,
+                    &task,
+                )
+                .await
+                {
+                    error!(task_id = %task.task_id, %error, "signed upgrade handoff rejected");
+                    (updater.sink)(&relvo_proto::v1::UpgradeStatusReport {
+                        task_id: task.task_id,
+                        node_id: updater.config.node_id.clone(),
+                        reported_at_unix: now_unix(),
+                        stage_state: relvo_proto::v1::UpgradeStage::Failed as i32,
+                        ..Default::default()
+                    });
+                }
+                return;
+            }
             match updater.run(&task).await {
                 Ok(outcome) => {
                     info!(
@@ -282,7 +402,14 @@ impl State {
             state_dir,
             self.config_path.clone(),
         );
-        let fetcher = ReqwestFetcher::production().map_err(|_| "package fetcher unavailable")?;
+        let base = &self
+            .agent_config
+            .enroll
+            .as_ref()
+            .ok_or("missing enrolled panel")?
+            .base_url;
+        let fetcher = ReqwestFetcher::for_panel(base, self.identity.clone())
+            .map_err(|_| "package fetcher unavailable")?;
         let init = ProdInitProbe
             .detect()
             .ok_or("init system not detected for watchdog spawner")?;

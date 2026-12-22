@@ -31,6 +31,11 @@ pub const BRIDGE_CAPACITY: usize = 256;
 pub enum BridgeEvent {
     /// A control envelope not consumed by the loop's own framing.
     Envelope(Box<ControlEnvelope>),
+    /// Only after the connection loop has checked the session phase.
+    Sync {
+        ticket: u64,
+        envelope: Box<ControlEnvelope>,
+    },
     /// Link-state transition (`true` after WS connect, before auth).
     ConnectionState(bool),
     /// A verified `EndpointsUpdate` was applied by the loop.
@@ -45,6 +50,7 @@ pub enum BridgeEvent {
 pub struct BridgeHandler {
     tx: mpsc::Sender<BridgeEvent>,
     dropped: Arc<AtomicU64>,
+    pub(super) on_link: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl BridgeHandler {
@@ -53,6 +59,7 @@ impl BridgeHandler {
         Self {
             tx,
             dropped: Arc::new(AtomicU64::new(0)),
+            on_link: None,
         }
     }
 
@@ -71,16 +78,16 @@ impl BridgeHandler {
         (Self::new(tx), rx)
     }
 
-    fn forward(&self, event: BridgeEvent, kind: &'static str, critical: bool) {
+    fn forward(&self, event: BridgeEvent, kind: &'static str, critical: bool) -> bool {
         match self.tx.try_send(event) {
-            Ok(()) => {}
+            Ok(()) => return true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 if critical {
                     tracing::error!(
                         kind,
                         dropped,
-                        "supervisor bridge queue full; dropping snapshot event (supervisor is behind; panel must resend)"
+                        "supervisor bridge queue full; dropping synchronization event (supervisor is behind)"
                     );
                 } else {
                     tracing::warn!(
@@ -96,17 +103,36 @@ impl BridgeHandler {
                     tracing::error!(
                         kind,
                         dropped,
-                        "supervisor bridge closed; dropping snapshot event"
+                        "supervisor bridge closed; dropping synchronization event"
                     );
                 } else {
                     tracing::warn!(kind, dropped, "supervisor bridge closed; dropping event");
                 }
             }
         }
+        false
     }
 }
 
 impl ControlHandler for BridgeHandler {
+    fn on_sync<'a>(
+        &'a self,
+        envelope: ControlEnvelope,
+        ticket: u64,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        let kind = envelope.payload.as_ref().map_or("none", payload_kind);
+        Box::pin(async move {
+            self.forward(
+                BridgeEvent::Sync {
+                    ticket,
+                    envelope: Box::new(envelope),
+                },
+                kind,
+                true,
+            )
+        })
+    }
+
     fn on_envelope<'a>(
         &'a self,
         envelope: ControlEnvelope,
@@ -127,6 +153,11 @@ impl ControlHandler for BridgeHandler {
         &'a self,
         connected: bool,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        // Transport admission must observe the new state even if the event
+        // queue is saturated or the supervisor is blocked on a WAL sync.
+        if let Some(update) = &self.on_link {
+            update(connected);
+        }
         Box::pin(async move {
             self.forward(
                 BridgeEvent::ConnectionState(connected),
@@ -154,4 +185,20 @@ impl ControlHandler for BridgeHandler {
             );
         })
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn link_transitions_precede_even_a_saturated_supervisor_queue() {
+    use std::sync::atomic::AtomicBool;
+
+    let (mut handler, _rx) = BridgeHandler::channel(1);
+    let online = Arc::new(AtomicBool::new(true));
+    let observer = Arc::clone(&online);
+    handler.on_link = Some(Arc::new(move |up| observer.store(up, Ordering::Release)));
+    handler.on_connection_state(false).await;
+    assert!(!online.load(Ordering::Acquire));
+    handler.on_connection_state(true).await;
+    assert_eq!(handler.dropped_count(), 1);
+    assert!(online.load(Ordering::Acquire));
 }

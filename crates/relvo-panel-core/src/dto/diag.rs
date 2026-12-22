@@ -3,11 +3,9 @@
 //! REST timestamps are RFC3339 `DateTime<Utc>` (proto carries
 //! `*_unix: i64`); ids are `Uuid` (proto carries strings).
 //!
-//! `DiagThroughputRequestDto::tunnel_credential` is a request-only
-//! secret: `skip_serializing` plus redacted `Debug`.
+//! Adjacent measurements derive the hop from the signed snapshot.
 
 use std::collections::HashMap;
-use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -15,7 +13,6 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::enums::{DiagStage, LogLevel};
-use super::secret::SecretString;
 
 /// Diagnostic probe task descriptor, mirror of `DiagTaskRequest`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -31,8 +28,8 @@ pub struct DiagTaskRequestDto {
 }
 
 /// Throughput probe descriptor, mirror of `DiagThroughputRequest`.
-/// `tunnel_credential` is hex-encoded, inbound-only, and redacted.
-#[derive(Clone, Serialize, Deserialize, ToSchema)]
+/// No client-supplied tunnel credentials are accepted.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DiagThroughputRequestDto {
     pub task_id: Uuid,
@@ -42,6 +39,15 @@ pub struct DiagThroughputRequestDto {
     pub scheme: String,
     pub duration_secs: u32,
     pub streams: u32,
+    /// tcp for an authenticated upload, udp for authenticated datagrams.
+    #[serde(default = "tcp_protocol")]
+    pub protocol: String,
+    /// Combined payload across all streams. Defaults to 64 MiB, maximum 256 MiB.
+    #[serde(default)]
+    pub max_bytes: Option<u32>,
+    /// Optional aggregate rate, in bits per second.
+    #[serde(default)]
+    pub bandwidth_bps: Option<u64>,
     #[serde(default)]
     pub via_endpoint: String,
     #[serde(default)]
@@ -49,28 +55,26 @@ pub struct DiagThroughputRequestDto {
     /// Expected SPKI SHA-256 pin, 64 lowercase hex chars; empty = no pin.
     #[serde(default)]
     pub pinned_spki_sha256: String,
-    #[serde(default, skip_serializing)]
-    pub tunnel_credential: Option<SecretString>,
 }
 
-impl fmt::Debug for DiagThroughputRequestDto {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DiagThroughputRequestDto")
-            .field("task_id", &self.task_id)
-            .field("target_node_id", &self.target_node_id)
-            .field("endpoint", &self.endpoint)
-            .field("scheme", &self.scheme)
-            .field("duration_secs", &self.duration_secs)
-            .field("streams", &self.streams)
-            .field("via_endpoint", &self.via_endpoint)
-            .field("server_name", &self.server_name)
-            .field("pinned_spki_sha256", &self.pinned_spki_sha256)
-            .field(
-                "tunnel_credential",
-                &self.tunnel_credential.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
+/// Selects a complete currently installed route, never a destination address.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DiagPathRequestDto {
+    pub task_id: Uuid,
+    pub rule_id: Uuid,
+    pub duration_secs: u32,
+    pub streams: u32,
+    #[serde(default = "tcp_protocol")]
+    pub protocol: String,
+    #[serde(default)]
+    pub max_bytes: Option<u32>,
+    #[serde(default)]
+    pub bandwidth_bps: Option<u64>,
+}
+
+fn tcp_protocol() -> String {
+    "tcp".into()
 }
 
 /// Task trigger acknowledgement. `[INFERENCE]`: handlers return this with
@@ -97,6 +101,8 @@ pub struct DiagSegmentResultDto {
     /// reported none (proto 0 = unavailable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handshake_rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_ms: Option<f64>,
 }
 
 /// Error detail carried by progress events, mirror of proto `ErrorDetail`.
@@ -119,6 +125,11 @@ pub struct DiagProgressEventDto {
     pub stage_state: Option<DiagStage>,
     pub completed: bool,
     pub throughput_mbps: f64,
+    pub bytes_transferred: u32,
+    pub packets_sent: u32,
+    pub packets_received: u32,
+    pub packet_loss_pct: f64,
+    pub jitter_ms: f64,
     #[serde(default)]
     pub segments: Vec<DiagSegmentResultDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +183,8 @@ pub struct RingLogRequestDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RingLogEntryDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<Uuid>,
     pub timestamp: DateTime<Utc>,
     pub level: LogLevel,
     pub target: String,
@@ -206,24 +219,14 @@ mod tests {
     }
 
     #[test]
-    fn throughput_credential_inbound_only_and_redacted() {
+    fn throughput_rejects_caller_supplied_tunnel_credentials() {
         let json = format!(
             r#"{{"task_id":"{}","target_node_id":"{}","endpoint":"host:9000","scheme":"tls",
                 "duration_secs":5,"streams":2,"tunnel_credential":"cafeBABE"}}"#,
             Uuid::nil(),
             Uuid::nil()
         );
-        let req: DiagThroughputRequestDto = serde_json::from_str(&json).expect("de");
-        assert_eq!(
-            req.tunnel_credential.as_ref().expect("cred").expose(),
-            "cafeBABE"
-        );
-        let out = serde_json::to_string(&req).expect("ser");
-        assert!(!out.contains("cafeBABE"), "{out}");
-        assert!(!out.contains("tunnel_credential"), "{out}");
-        let rendered = format!("{req:?}");
-        assert!(!rendered.contains("cafeBABE"), "{rendered}");
-        assert!(rendered.contains("[REDACTED]"));
+        assert!(serde_json::from_str::<DiagThroughputRequestDto>(&json).is_err());
     }
 
     #[test]
@@ -234,6 +237,11 @@ mod tests {
             stage_state: Some(DiagStage::Running),
             completed: false,
             throughput_mbps: 42.5,
+            bytes_transferred: 0,
+            packets_sent: 0,
+            packets_received: 0,
+            packet_loss_pct: 0.0,
+            jitter_ms: 0.0,
             segments: vec![DiagSegmentResultDto {
                 hop_index: 0,
                 from_node_id: Uuid::nil(),
@@ -243,6 +251,7 @@ mod tests {
                 reachable: true,
                 error_message: String::new(),
                 handshake_rtt_ms: Some(7),
+                dns_ms: None,
             }],
             error: None,
         };
@@ -275,6 +284,7 @@ mod tests {
         let snapshot = RingLogSnapshotDto {
             node_id: Uuid::nil(),
             entries: vec![RingLogEntryDto {
+                route_id: None,
                 timestamp: DateTime::from_timestamp(1_700_000_000, 0).expect("ts"),
                 level: LogLevel::Warn,
                 target: "relvo_agent".to_string(),

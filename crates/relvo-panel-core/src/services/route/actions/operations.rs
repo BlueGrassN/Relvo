@@ -4,7 +4,10 @@ use super::{
     to_response, traffic_state, validation,
 };
 use crate::{
-    dto::route::{RouteExtendRequest, RouteResponse, TrafficAdjustRequest},
+    dto::route::{
+        RouteCreateRequest, RouteExtendRequest, RouteResponse, RouteUpdateRequest,
+        TrafficAdjustRequest,
+    },
     entity::route,
     error::ApiError,
     services::route::{direct, peer},
@@ -21,6 +24,10 @@ pub struct PendingOperation {
 }
 
 impl PendingOperation {
+    pub(super) fn matches_created(&self, model: &route::Model) -> bool {
+        self.action == "created" && self.model == *model
+    }
+
     #[must_use]
     pub fn model(&self) -> &route::Model {
         &self.model
@@ -28,6 +35,52 @@ impl PendingOperation {
 }
 
 impl RouteService {
+    /// Stage an ordinary creation. Call `publish_operation` only after commit.
+    pub async fn create_in(
+        &self,
+        txn: &DatabaseTransaction,
+        req: &RouteCreateRequest,
+    ) -> Result<PendingOperation, ApiError> {
+        let input = self.prepare_create(txn, req).await?;
+        let model = helpers::create_one(txn, &input).await?;
+        self.stage_change(txn, None, &model, "created").await?;
+        Ok(PendingOperation {
+            model,
+            action: "created",
+        })
+    }
+
+    /// Apply a validated patch inside an existing transaction.
+    pub async fn update_in(
+        &self,
+        txn: &DatabaseTransaction,
+        id: Uuid,
+        req: &RouteUpdateRequest,
+    ) -> Result<PendingOperation, ApiError> {
+        let model = self
+            .edit_in_txn(
+                txn,
+                id,
+                req.expected_config_revision.as_deref(),
+                req.traffic_limit_bytes.is_some(),
+                async |_, _| Ok(()),
+                |input| {
+                    super::apply_patch(input, req);
+                    Ok(())
+                },
+            )
+            .await?;
+        Ok(PendingOperation {
+            model,
+            action: "updated",
+        })
+    }
+
+    /// Redact input-only credentials and compute the revision of this exact row.
+    pub fn response_for(model: &route::Model) -> Result<RouteResponse, ApiError> {
+        to_response(model)
+    }
+
     /// Acquire all route locks in UUID order before checking workspace access.
     /// Operations can then run in the user's order, including repeated IDs.
     pub async fn begin_operations(
@@ -54,7 +107,7 @@ impl RouteService {
         operation: PendingOperation,
         actor_id: Option<Uuid>,
     ) -> Result<RouteResponse, ApiError> {
-        let response = to_response(&operation.model)?;
+        let response = self.display(&operation.model)?;
         txn.commit().await.map_err(map_db)?;
         self.publish_operation(operation, actor_id).await;
         Ok(response)
@@ -82,7 +135,7 @@ impl RouteService {
             }
             (None, Some(exp)) => {
                 let txn = begin_immediate(&self.db).await?;
-                let operation = self.extend_locked(&txn, id, |_, _| Ok(exp)).await?;
+                let operation = self.extend_locked(&txn, id, true, |_, _| Ok(exp)).await?;
                 self.commit_operation(txn, operation, actor_id).await
             }
         }
@@ -114,7 +167,7 @@ impl RouteService {
         if seconds <= 0 {
             return Err(validation("seconds", "must be > 0"));
         }
-        self.extend_locked(txn, id, |old, now| {
+        self.extend_locked(txn, id, true, |old, now| {
             let base = old.unwrap_or(now).max(now).max(requested_at);
             Duration::try_seconds(seconds)
                 .and_then(|duration| base.checked_add_signed(duration))
@@ -123,10 +176,34 @@ impl RouteService {
         .await
     }
 
+    /// Validate and apply a new absolute or relative deadline inside a transaction.
+    pub async fn extend_in(
+        &self,
+        txn: &DatabaseTransaction,
+        id: Uuid,
+        req: &RouteExtendRequest,
+        auto_resume: bool,
+    ) -> Result<PendingOperation, ApiError> {
+        self.extend_locked(txn, id, auto_resume, |old, now| {
+            match (req.extend_days, req.expires_at) {
+                (Some(days), None) if days > 0 => Duration::try_days(i64::from(days))
+                    .and_then(|delta| old.unwrap_or(now).max(now).checked_add_signed(delta))
+                    .ok_or_else(|| validation("expires_at", "expiry overflow")),
+                (None, Some(deadline)) => Ok(deadline),
+                _ => Err(validation(
+                    "extend_days",
+                    "set positive extend_days or expires_at",
+                )),
+            }
+        })
+        .await
+    }
+
     async fn extend_locked(
         &self,
         txn: &DatabaseTransaction,
         id: Uuid,
+        auto_resume: bool,
         deadline: impl FnOnce(Option<DateTime<Utc>>, DateTime<Utc>) -> Result<DateTime<Utc>, ApiError>,
     ) -> Result<PendingOperation, ApiError> {
         let model = locked_route(txn, id).await?;
@@ -137,7 +214,7 @@ impl RouteService {
             return Err(validation("expires_at", "must be in the future"));
         }
         // Extending a route changes its own deadline only. Check the
-        // independent subscription even when its sweep has not run yet.
+        // independent activation policy even before the next expiry scan.
         let current = model.lifecycle_state;
         let next = if matches!(
             current,
@@ -145,7 +222,7 @@ impl RouteService {
         ) && !self.activation_allowed(txn, id, now).await?
         {
             Lifecycle::ExpiredSuspended
-        } else if current == Lifecycle::ExpiredSuspended {
+        } else if auto_resume && current == Lifecycle::ExpiredSuspended {
             Lifecycle::Active
         } else {
             current
@@ -157,6 +234,7 @@ impl RouteService {
             model.traffic_used_bytes,
             model.traffic_limit_bytes,
             Some(new_expiry),
+            self.capabilities.flow.as_deref().map(|flow| (id, flow)),
         )
         .await?;
         if new_state == Lifecycle::Active && model.lifecycle_state != new_state {
@@ -164,11 +242,13 @@ impl RouteService {
         }
         let input = input_from_model(&model)?;
         let affected = helpers::affected_nodes(txn, &input).await?;
-        let mut active: route::ActiveModel = model.into();
+        let mut active: route::ActiveModel = model.clone().into();
         active.expires_at = Set(Some(new_expiry));
         active.lifecycle_state = Set(new_state);
         let updated = active.update(txn).await.map_err(map_db)?;
         helpers::bump_nodes(txn, &affected).await?;
+        self.stage_change(txn, Some(&model), &updated, "extended")
+            .await?;
         Ok(PendingOperation {
             model: updated,
             action: "extended",
@@ -243,14 +323,21 @@ impl RouteService {
                 model.expires_at,
             )
             .await?;
-        let mut active: route::ActiveModel = model.into();
+        let mut active: route::ActiveModel = model.clone().into();
         active.lifecycle_state = Set(state);
         active.traffic_used_bytes = Set(new_used);
         let updated = active.update(txn).await.map_err(map_db)?;
         helpers::bump_nodes(txn, &affected).await?;
+        let action = if req.reset_used == Some(true) {
+            "traffic_reset"
+        } else {
+            "traffic_adjusted"
+        };
+        self.stage_change(txn, Some(&model), &updated, action)
+            .await?;
         Ok(PendingOperation {
             model: updated,
-            action: "traffic_adjusted",
+            action,
         })
     }
 }

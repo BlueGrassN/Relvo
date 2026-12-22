@@ -86,7 +86,7 @@ export function filenameFromContentDisposition(header: string | null | undefined
 const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
   'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'BAD_REQUEST', 'CONFLICT',
   'RATE_LIMITED', 'LOOP_DETECTED', 'QUOTA_EXCEEDED', 'SSRF_BLOCKED',
-  'VALIDATION_FAILED', 'PRO_FEATURE_REQUIRED', 'INTERNAL_ERROR',
+  'VALIDATION_FAILED', 'INTERNAL_ERROR',
   'NETWORK_ERROR', 'UNKNOWN_ERROR', 'UNAVAILABLE',
 ]);
 

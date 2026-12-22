@@ -4,7 +4,6 @@
 //! The binary supplies a [`PanelSigner`](super::signer::PanelSigner)
 //! because `CaService` exposes no general-purpose signing method.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,10 +16,10 @@ use uuid::Uuid;
 
 use super::seams::{CertRenewer, CrlSource, HintSource, NodeKeySource, TrafficSink};
 use super::snapshot_db::DbSnapshotSource;
-use crate::entity::{ca_store, node, route, workspace_member};
+use crate::entity::{node, route, workspace_member};
 use crate::error::{ApiError, ErrorCode};
 use crate::services::billing::BillingService;
-use crate::services::ca::{CaService, RENEWAL_REMAINING_THRESHOLD};
+use crate::services::ca::CaService;
 use crate::services::quota::map_db;
 use crate::state::AppState;
 
@@ -56,6 +55,9 @@ impl NodeKeySource for DbNodeKeySource {
     }
 }
 
+mod delivery;
+pub use delivery::DeliveryHealth;
+
 mod status;
 pub use status::DbRouteStatusSink;
 
@@ -73,13 +75,10 @@ impl DbTrafficSink {
         Self { service }
     }
 
-    /// Use the process-wide billing service if installed.
-    /// Otherwise, build one from `state`.
+    /// Build a new queue bound to this panel's database and event bus.
+    /// Use [`Self::with_service`] to share an existing worker and its policies.
     #[must_use]
     pub fn from_state(state: &AppState) -> Self {
-        if let Some(global) = crate::services::billing::global_service() {
-            return Self::with_service(global);
-        }
         Self::with_service(Arc::new(BillingService::with_parts(
             state.db.clone(),
             crate::services::billing::QueueConfig::default(),
@@ -98,7 +97,22 @@ impl TrafficSink for DbTrafficSink {
     ) -> Result<TrafficBatchAck, ApiError> {
         let batch = crate::services::billing::IngestBatch::from_proto(report)?;
         let ack = self.service.ingest_and_flush(authed_node, batch).await?;
-        Ok(TrafficBatchAck {
+        Ok(self.receipt(&ack))
+    }
+
+    async fn ingest_page(
+        &self,
+        authed_node: Uuid,
+        page: &relvo_proto::v1::TrafficBatchPage,
+    ) -> Result<TrafficBatchAck, ApiError> {
+        let ack = self.service.ingest_page(authed_node, page).await?;
+        Ok(self.receipt(&ack))
+    }
+}
+
+impl DbTrafficSink {
+    fn receipt(&self, ack: &crate::services::billing::TrafficBatchAck) -> TrafficBatchAck {
+        TrafficBatchAck {
             seq_id: u64::try_from(ack.seq_id).unwrap_or(u64::MAX),
             accepted_items: ack.accepted_items,
             accelerated_rule_ids: ack
@@ -107,7 +121,9 @@ impl TrafficSink for DbTrafficSink {
                 .map(Uuid::to_string)
                 .collect(),
             quota_near_limit: ack.quota_near_limit,
-        })
+            remaining_bytes: ack.remaining_bytes,
+            cumulative_accounting: self.service.cumulative_accounting(),
+        }
     }
 }
 
@@ -131,6 +147,10 @@ impl DbCrlSource {
 }
 
 impl CrlSource for DbCrlSource {
+    fn version_hint(&self) -> Option<u64> {
+        self.ca.as_ref().map(|ca| ca.crl_version())
+    }
+
     fn current(&self) -> Result<(u64, CrlUpdate), ApiError> {
         let Some(ca) = &self.ca else {
             return Err(internal("CA service not wired; CRL unavailable"));
@@ -140,19 +160,9 @@ impl CrlSource for DbCrlSource {
     }
 }
 
-/// Certificate renewal over `CaService`. The wire request carries
-/// a CSR + current serial, but `CaService::renew_if_due` needs the
-/// current cert DER (not carried on the wire), so the hub applies
-/// the same ledger checks itself against the persisted `ca_store`
-/// ledger (serial -> `node_id|expiry`, written by the CA service
-/// on every issue): revoked fails closed, unknown serial or
-/// foreign owner fails closed, and remaining validity below
-/// `RENEWAL_REMAINING_THRESHOLD` (29d) makes the cert due. Due
-/// certs are minted via `CaService::issue_node_cert` keyed by the
-/// authenticated node's enrolled DB pubkey (the CSR body is never
-/// logged and not trusted for key material); not-due requests get
-/// an explicit `Conflict` "certificate renewal not due" error
-/// (surfaced to the agent as `ErrorDetail`), never an empty cert.
+/// Issue only for an authenticated node, using its enrolled key and the
+/// same atomic ledger checks as the CA's local renewal API. Never trust
+/// a key from the request body.
 pub struct DbCertRenewer {
     ca: Option<Arc<CaService>>,
     db: DatabaseConnection,
@@ -172,6 +182,16 @@ impl DbCertRenewer {
 
 #[async_trait]
 impl CertRenewer for DbCertRenewer {
+    async fn rotate(
+        &self,
+        node: Uuid,
+        request_id: &str,
+        report: &relvo_proto::v1::CaRotation,
+    ) -> Result<Option<relvo_proto::v1::CaRotation>, ApiError> {
+        let ca = self.ca.as_ref().ok_or_else(|| internal("CA unavailable"))?;
+        ca.handle_rotation(node, request_id, report).await
+    }
+
     async fn renew(
         &self,
         authed_node: Uuid,
@@ -184,36 +204,9 @@ impl CertRenewer for DbCertRenewer {
         if serial.is_empty() {
             return Err(ApiError::bad_request("current_serial_hex required"));
         }
-        if ca.is_revoked(&serial) {
-            return Err(ApiError::unauthorized("node certificate revoked"));
-        }
-        // Ledger owner + due checks (mirror of renew_if_due).
-        let ledger_row = ca_store::Entity::find_by_id(1)
-            .one(&self.db)
-            .await
-            .map_err(map_db)?
-            .ok_or_else(|| internal("CA store not provisioned"))?;
-        let issued: HashMap<String, String> =
-            serde_json::from_str(&ledger_row.issued_serials_json).unwrap_or_default();
-        let entry = issued
-            .get(&serial)
-            .ok_or_else(|| ApiError::unauthorized("certificate serial not issued to this node"))?;
-        let mut parts = entry.split('|');
-        let owner = parts.next().unwrap_or_default();
-        if owner != authed_node.to_string() {
+        if request.node_id != authed_node.to_string() {
             return Err(ApiError::unauthorized(
                 "certificate serial not issued to this node",
-            ));
-        }
-        let expires: i64 = parts
-            .next()
-            .and_then(|v| v.parse().ok())
-            .ok_or_else(|| internal("CA ledger entry malformed"))?;
-        let now_unix = chrono::Utc::now().timestamp();
-        if expires.saturating_sub(now_unix) >= RENEWAL_REMAINING_THRESHOLD.num_seconds() {
-            return Err(ApiError::new(
-                ErrorCode::Conflict,
-                "certificate renewal not due",
             ));
         }
         let node_row = node::Entity::find_by_id(authed_node)
@@ -222,8 +215,9 @@ impl CertRenewer for DbCertRenewer {
             .map_err(map_db)?
             .ok_or_else(|| internal("authenticated node not enrolled"))?;
         let issued_cert = ca
-            .issue_node_cert(authed_node, &[], &[], &node_row.ed25519_pubkey)
-            .await?;
+            .renew_issued(authed_node, &serial, &[], &[], &node_row.ed25519_pubkey)
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::Conflict, "certificate renewal not due"))?;
         let crl = ca.current_crl_update()?;
         Ok(CertRenewResponse {
             cert_pem: issued_cert.cert_pem,
@@ -284,9 +278,7 @@ impl super::Hub {
         Self::from_state_with_traffic(state, signer, limits, DbTrafficSink::from_state(state))
     }
 
-    /// Each assembled panel owns its database and billing queue. An
-    /// explicit traffic sink avoids observing a different installation's
-    /// process-wide HTTP fallback during concurrent startup.
+    /// Share a panel's billing queue with its workers and shutdown handler.
     pub fn from_state_with_traffic(
         state: &AppState,
         signer: Arc<dyn super::PanelSigner>,
@@ -313,7 +305,9 @@ impl super::Hub {
             event_bus: state.event_bus.clone(),
             keys: Arc::new(DbNodeKeySource::new(state.db.clone())),
             snapshots: Arc::new(DbSnapshotSource::new(state.db.clone(), epoch)),
-            statuses: Arc::new(DbRouteStatusSink::new(state.db.clone())),
+            statuses: Arc::new(
+                DbRouteStatusSink::new(state.db.clone()).with_bus(state.event_bus.clone()),
+            ),
             traffic: Arc::new(traffic),
             crl: Arc::new(DbCrlSource::from_state(state)),
             certs: Arc::new(DbCertRenewer::from_state(state)),

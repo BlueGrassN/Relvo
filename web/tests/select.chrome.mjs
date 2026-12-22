@@ -62,7 +62,9 @@ export async function chrome(t) {
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--remote-debugging-pipe',
     ...(process.getuid() === 0 ? ['--no-sandbox'] : []), '--user-data-dir=' + profile, 'about:blank',
   ], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
+  let disposed = false;
   t.after(async () => {
+    disposed = true;
     if (browser.pid && browser.exitCode === null && browser.signalCode === null) {
       const exited = once(browser, 'exit');
       browser.kill();
@@ -79,7 +81,13 @@ export async function chrome(t) {
     for (const message of messages) {
       const { id, result, error, method, params } = JSON.parse(message);
       if (method === 'Fetch.requestPaused') {
-        response(params).then((reply) => send('Fetch.fulfillRequest', reply));
+        // Navigation can cancel an intercepted read while the fixture loads
+        // an asset. A late reply for a closed tab is no longer actionable.
+        response(params).then(reply => disposed ? undefined : send('Fetch.fulfillRequest', reply))
+          .catch(error => {
+            if (disposed || /^Invalid InterceptionId|^Inspected target navigated or closed/.test(error.message)) return;
+            throw error;
+          });
         continue;
       }
       const request = requests.get(id);
@@ -107,7 +115,11 @@ export async function chrome(t) {
   };
   const wait = async (condition) => {
     for (let i = 0; i < 150; i++) {
-      if (await evaluate('Boolean(' + condition + ')')) return;
+      try {
+        if (await evaluate('Boolean(' + condition + ')')) return;
+      } catch (error) {
+        if (!/^Inspected target navigated or closed|^Execution context was destroyed/.test(error.message)) throw error;
+      }
       await delay(20);
     }
     assert.fail('Timed out waiting for ' + condition);

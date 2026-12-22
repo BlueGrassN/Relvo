@@ -21,8 +21,8 @@ type RequestArgs =
   | [method: 'PUT' | 'PATCH', path: string, options: { body: unknown }]
   | [method: 'DELETE', path: string, options?: undefined];
 
-// The generated operations omit these request and response bodies. Confine
-// the cast here and keep each feature's typed DTOs at its public boundary.
+// Dynamic paths may contain encoded IDs. Keep the transport cast local while
+// each feature supplies its request and response DTOs.
 function send(...[method, ...args]: RequestArgs) {
   type Call = (...params: typeof args) => Parameters<typeof unwrapApiData>[0];
   const client = apiClient as unknown as Record<typeof method, Call>;

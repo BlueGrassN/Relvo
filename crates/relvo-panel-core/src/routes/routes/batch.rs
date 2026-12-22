@@ -15,12 +15,7 @@ use crate::services::route::RouteService;
 use crate::state::AppState;
 use crate::traits::AuthAction;
 fn err_body(err: &ApiError) -> ApiErrorBody {
-    ApiErrorBody {
-        code: err.code,
-        message: err.message.clone(),
-        params: err.params.clone(),
-        request_id: err.request_id.clone(),
-    }
+    err.body()
 }
 
 pub(super) async fn batch_routes(

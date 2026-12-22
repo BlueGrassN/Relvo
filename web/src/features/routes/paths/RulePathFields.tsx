@@ -1,7 +1,7 @@
 import { BookmarkPlus, Check, CirclePlus } from 'lucide-react';
 import { useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { MAX_HOPS, type RouteFormState } from '../routeForm';
+import { hopLimit, type RouteFormState } from '../routeForm';
 import { nameIssue } from './catalog';
 import { suggestName } from './entries';
 import { inventoryIssue, nativeTransport, nodeLeg, type NamedPath, type PathInventory } from './inventory';
@@ -9,7 +9,6 @@ import { LegFields, SetupHint } from './PathFields';
 import { draftIssue, setupIssue } from './readiness';
 import { effectivePath, pathPatch, samePath, type PathSelection } from './selection';
 import type { Catalog } from './useCatalog';
-import { WeightedFields, WeightedToggle } from './WeightedFields';
 
 interface Props {
   inventory: PathInventory;
@@ -33,13 +32,16 @@ export function RulePathFields({ inventory, scope, catalog, form, selection, ent
     name: '', group: form.ingress_group_id, pin: form.pinned_ingress_node_id, legs: [nodeLeg()],
   };
   const { legs } = path;
-  const weighted = legs[0].transport === 'weighted_tls';
+  const editor = inventory.pathEditor;
+  const custom = editor && legs.some(leg => leg.transport === editor.scheme);
   const original = selection?.path.name ? selection.path.legs.at(-1) : undefined;
   const matching = selection && paths.find(item => samePath(item, { ...path, name: item.name }));
   const valid = selection && !inventoryIssue(path, inventory);
   const ready = !inventory.pending && !inventory.retry;
-  const hint = ready && selection && (setupIssue(inventory) || draftIssue(path, inventory));
-  const canAdd = legs.length < MAX_HOPS && legs.every(leg => nativeTransport(leg.transport));
+  const hint = ready && selection && (setupIssue(inventory) || (!custom && draftIssue(path, inventory)));
+  const limit = hopLimit(form, inventory.maxHops);
+  const fixed = legs.every(leg => nativeTransport(leg.transport));
+  const canAdd = legs.length < limit && fixed;
   const apply = (next: PathSelection) => {
     setFailure(null);
     onSelect(next, pathPatch(next));
@@ -74,7 +76,7 @@ export function RulePathFields({ inventory, scope, catalog, form, selection, ent
     <div className="rt-inline-path">
       <div className="rt-rule-nodes">
         {entry}
-        {weighted ? <WeightedFields inventory={inventory} path={path} onChange={change} /> : legs.map((_, index) => {
+        {custom ? <editor.Fields inventory={inventory} path={path} onChange={change} /> : legs.map((_, index) => {
           const exit = index === legs.length - 1;
           return <LegFields key={exit ? 'exit' : index} inventory={inventory} path={path} index={index}
             rule original={exit ? original : undefined}
@@ -87,18 +89,19 @@ export function RulePathFields({ inventory, scope, catalog, form, selection, ent
         })}
       </div>
       <div className="rt-rule-tools">
-        <WeightedToggle inventory={inventory} form={form} onChange={change} />
+        {editor && <editor.Toggle inventory={inventory} form={form} onChange={change} />}
         {canAdd && <button className="rt-add-relay" type="button"
           onClick={() => change([...legs.slice(0, -1), nodeLeg(), ...legs.slice(-1)])}>
-          <CirclePlus aria-hidden />{t(legs.length > 1 ? 'addSecond' : 'addRelay')}
+          <CirclePlus aria-hidden />{t(legs.length === 2 ? 'addSecond' : 'addRelay')}
         </button>}
-        {!weighted && valid && !issue && (matching ?
+        {selection && fixed && <small>{t('hopCount', { count: legs.length, max: limit })}</small>}
+        {!custom && valid && !issue && (matching ?
           <span role="status"><Check aria-hidden />{t('savedPath')}</span> :
           <button className="rt-save-path" type="button" onClick={() => void save()}>
             <BookmarkPlus aria-hidden />{t('savePath')}
           </button>)}
       </div>
-      {hint && hint !== 'errors.address' && hint !== 'weightedHint' && <SetupHint issue={hint} />}
+      {hint && hint !== 'errors.address' && <SetupHint issue={hint} />}
       {selection?.exit && <p className="text-xs text-muted-foreground">{t('override')}</p>}
       {failure && <p className="rt-error" role="alert">{t(failure)}{' '}
         <button className="rv-btn" type="button" onClick={async () => {

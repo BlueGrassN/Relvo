@@ -2,14 +2,14 @@ use std::io::{self, Write};
 use std::time::Duration;
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Arc};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use relvo_cli::memory::MemoryProfile;
 use relvo_core::dns::{DnsResolver, valid_target_host};
 use relvo_core::engine::{Rule, RuleManager, Runtime};
 use relvo_core::guard::{GuardConfig as CoreGuardConfig, GuardModule, SourceIpPolicy};
 use relvo_core::peek::PeekPolicy;
 use relvo_core::{TargetEndpoint, sockopt::SocketOptions, tcp::TcpConfig};
-use relvo_proto::v1::{CutoffMode, DnsPolicy, PortMapMode, Protocol};
+use relvo_proto::v1::{CutoffMode, DnsPolicy, PortMapMode};
 use relvo_sys_io::PipePool;
 
 use crate::config::{self, RuleConfig};
@@ -17,15 +17,6 @@ use crate::config::{self, RuleConfig};
 /// Upper bound on draining listeners and tracked sessions during shutdown.
 /// On expiry the process exits anyway rather than hanging forever.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn parse_rule_protocol(s: &str) -> Result<Protocol> {
-    Ok(match s {
-        "tcp" => Protocol::Tcp,
-        "udp" => Protocol::Udp,
-        "tcp_udp" => Protocol::TcpUdp,
-        _ => bail!("unsupported rule protocol"),
-    })
-}
 
 impl RuleConfig {
     fn validate_rate(&self) -> Result<()> {
@@ -38,28 +29,25 @@ impl RuleConfig {
         Ok(())
     }
 
-    async fn compile(self, rt: &mut Runtime, direct_options: SocketOptions) -> Result<Rule> {
+    async fn compile(mut self, rt: &mut Runtime, direct_options: SocketOptions) -> Result<Rule> {
         self.validate_rate()?;
         let start = self.listen.port();
         let end = self.listen_port_end.unwrap_or(start);
         let scoped = matches!(self.listen, SocketAddr::V6(a) if a.scope_id() != 0);
         ensure!(!scoped, "scoped IPv6 listeners are unsupported");
         let mapping = PortMapMode::from(self.port_map_mode);
-        let protocol = parse_rule_protocol(self.protocol.as_str())?;
+        let protocol = self.transport()?;
+        let proxy = self.proxy_settings(protocol)?;
         let port = self.target_port.get();
         let target_ports = match mapping {
             PortMapMode::Range1To1 => port..=port.saturating_add(end.saturating_sub(start)),
             _ => port..=port,
         };
         ensure!(!target_ports.contains(&25), "outbound port 25 is blocked");
+        let path = self.take_path(rt.local_node, &rt.transports)?;
         let host = self.target_host;
         ensure!(valid_target_host(&host), "invalid target_host");
-        ensure!(
-            !self.udp_mux
-                || (protocol == Protocol::Udp && !self.hops.is_empty() && !self.udp_proxy),
-            "udp_mux requires a UDP tunnel without Proxy Protocol"
-        );
-        if self.hops.is_empty() {
+        if path.is_empty() {
             // Compile-time SSRF validation only: the resolved candidates are
             // discarded and the hostname is preserved as the target host.
             // Core `dial_direct` (`crates/relvo-core/src/tcp.rs`) re-resolves
@@ -73,25 +61,9 @@ impl RuleConfig {
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
         }
-        let mut path = Vec::new();
-        for (index, hop) in (0..).zip(self.hops) {
-            path.push(config::resolve_hop(index, hop)?);
-        }
         let hops = path.iter().map(|h| h.node_id).collect();
         let previous = rt.routes.insert(self.id, path);
         ensure!(previous.is_none(), "duplicate rule id");
-        // Resolve every operator rate/proxy field explicitly; nothing is
-        // left to a `..Default::default()` spread that could swallow it.
-        let trusted_proxies = config::parse_trusted_proxies(&self.trusted_proxies)?;
-        let proxy_mode = relvo_transport::proxy_proto::ProxyProtoMode::from(self.proxy_mode);
-        ensure!(
-            proxy_mode == relvo_transport::proxy_proto::ProxyProtoMode::Off
-                || !trusted_proxies.is_empty(),
-            "proxy_mode requires at least one trusted_proxies entry"
-        );
-        let carries_udp = matches!(protocol, Protocol::Udp | Protocol::TcpUdp);
-        let udp_proxy =
-            config::udp_proxy_config(carries_udp, self.udp_proxy, trusted_proxies.clone());
         Ok(Rule {
             version: 1,
             listen_ip: self.listen.ip(),
@@ -116,9 +88,9 @@ impl RuleConfig {
             )),
             tcp: TcpConfig {
                 rule_id: self.id,
-                proxy_mode,
-                outbound_proxy_mode: relvo_transport::proxy_proto::ProxyProtoMode::Off,
-                trusted_proxies,
+                proxy_mode: proxy.modes.tcp_in,
+                outbound_proxy_mode: proxy.modes.tcp_out,
+                trusted_proxies: proxy.trusted,
                 direct_options,
                 direct_targets: None,
                 peek: PeekPolicy {
@@ -140,7 +112,7 @@ impl RuleConfig {
                 rate_buckets: None,
                 metrics: None,
             },
-            udp_proxy: udp_proxy?,
+            udp_proxy: proxy.udp,
             udp_idle_override: None,
         })
     }

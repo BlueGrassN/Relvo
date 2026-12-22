@@ -130,7 +130,7 @@ export function BatchCreate({ groups, inventory, workspaceId, onClose, onDone }:
     locked.current = true;
     setBusy(true);
     try {
-      const response = await batchCreateRoutes({ mode, items: items.map(buildCreatePayload) });
+      const response = await batchCreateRoutes({ mode, items: items.map(draft => buildCreatePayload(draft)) });
       const receipt = receiptFor(mode, drafts, response);
       setResult(receipt);
       if (!receipt) setUncertain({});

@@ -18,22 +18,43 @@ fn spec(node: &str) -> RuleSpec {
     let (role, hop_index, prev) = match node {
         ENTRY => (TunnelRole::Ingress, None, None),
         RELAY => (TunnelRole::Relay, Some(0), Some(ENTRY)),
-        EXIT => (TunnelRole::Egress, Some(1), Some(RELAY)),
+        EXIT => (TunnelRole::Egress, Some(0), Some(RELAY)),
         _ => panic!("bad test node"),
     };
+    let legs: &[&str] = match node {
+        ENTRY => &[RELAY],
+        RELAY => &[RELAY, EXIT],
+        EXIT => &[EXIT],
+        _ => unreachable!(),
+    };
     RuleSpec {
+        tunnel_direction: relvo_proto::v1::TunnelDirection::Forward.into(),
+        pro_extensions: [(
+            relvo_proto::stage::CAPABILITY.into(),
+            relvo_proto::stage::Stage {
+                plan: [4; 16],
+                remaining: match node {
+                    ENTRY => 2,
+                    RELAY => 1,
+                    _ => 0,
+                },
+            }
+            .encode(),
+        )]
+        .into(),
         rule_id: RULE.into(),
         version: 4,
         protocol: Protocol::Tcp as i32,
         lifecycle_state: RouteLifecycleState::Active as i32,
-        hops: [RELAY, EXIT]
+        hops: legs
             .iter()
             .zip(0u32..)
             .map(|(node, hop_index)| HopSpec {
                 node_id: (*node).into(),
                 hop_index,
                 scheme: "tls".into(),
-                endpoint: format!("hop{hop_index}.example:443"),
+                origin: relvo_proto::v1::NodeOrigin::Local.into(),
+                endpoint: format!("hop{}.example:443", u8::from(*node == EXIT)),
                 ..Default::default()
             })
             .collect(),
@@ -73,6 +94,11 @@ fn adjacent_only_and_no_implicit_grant_or_peer_authority() {
     let signature = signing_input(&p);
     p.operation = DiagOperation::Prepare as i32;
     assert_ne!(signature, signing_input(&p));
+    assert!(
+        !allows_edge(&exit, &p, EXIT),
+        "the sender's local index is not the receiver's"
+    );
+    p.hop_index = 0;
     assert!(allows_edge(&exit, &p, EXIT));
     for key in [SIGNED_GRANT_CAPABILITY, SIGNED_PEER_CAPABILITY] {
         let mut forbidden = exit.clone();
@@ -109,7 +135,7 @@ fn rejects_paused_or_ambiguous_routes_and_scheme_confusion() {
     assert_eq!(native_scheme("wss"), Some("wss"));
     assert!(native_scheme("").is_none());
     assert!(native_scheme("raw").is_none());
-    assert!(native_scheme("cdn_wss").is_none());
+    assert_eq!(native_scheme("cdn_wss"), Some("cdn_wss"));
 }
 
 #[test]
@@ -139,5 +165,58 @@ fn signed_measurement_wire_tags() {
             ]
         );
         assert_eq!(ControlEnvelope::decode(&*wire).unwrap(), envelope);
+    }
+}
+
+#[test]
+fn projected_member_identity_keeps_every_transport_field() {
+    use relvo_proto::diag::{adjacent, same_member};
+    let mut sender = spec(RELAY);
+    let receiver = spec(EXIT);
+    let local = &receiver.hops[0];
+    let source = RELAY.parse().unwrap();
+    assert_eq!(adjacent(None, source, &sender, 1).unwrap().len(), 1);
+    sender.hops[1]
+        .pro_extensions
+        .insert("relvo.example-policy.v2".into(), vec![1, 2, 3]);
+    assert!(adjacent(None, source, &sender, 1).is_err());
+    let remote = &sender.hops[1];
+    assert_ne!(remote.hop_index, local.hop_index);
+    assert!(same_member(remote, local));
+    for changed in [
+        HopSpec {
+            via_endpoint: "other.example:443".into(),
+            ..local.clone()
+        },
+        HopSpec {
+            server_name: "other.example".into(),
+            ..local.clone()
+        },
+        HopSpec {
+            pinned_spki_sha256: "3c".repeat(32),
+            ..local.clone()
+        },
+        HopSpec {
+            endpoint: "other.example:443".into(),
+            ..local.clone()
+        },
+        HopSpec {
+            scheme: "wss".into(),
+            ..local.clone()
+        },
+        HopSpec {
+            node_id: ENTRY.into(),
+            ..local.clone()
+        },
+        HopSpec {
+            proof: Some(vec![1]),
+            ..local.clone()
+        },
+        HopSpec {
+            tunnel_credential: vec![1],
+            ..local.clone()
+        },
+    ] {
+        assert!(!same_member(remote, &changed));
     }
 }

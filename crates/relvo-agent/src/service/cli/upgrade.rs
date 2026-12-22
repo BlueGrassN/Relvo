@@ -23,6 +23,7 @@ use prost::Message;
 use relvo_crypto::Zeroizing;
 use relvo_proto::v1::UpgradeTask;
 
+pub(crate) mod authorized;
 mod target;
 
 const UNTRUSTED: &str = "expected a root-owned regular file with protected parent directories";
@@ -57,9 +58,9 @@ pub(super) fn service_for(current: &Path) -> Result<ServiceSpec, &'static str> {
     if ProcPrivilegeProbe.euid() != 0 {
         return Err("the local system administrator must run service upgrade as root");
     }
-    if ProdInitProbe.detect() != Some(InitSystem::Systemd) {
-        return Err("service upgrade requires systemd");
-    }
+    ProdInitProbe
+        .detect()
+        .ok_or("service upgrade requires a supported init system")?;
     let bad = "expected the installed relvo-agent or relvo-agent-<instance> executable";
     let name = current.file_name().and_then(|n| n.to_str()).ok_or(bad)?;
     validate_spec_name(name).map_err(|_| bad)?;
@@ -79,18 +80,17 @@ pub(super) fn service_for(current: &Path) -> Result<ServiceSpec, &'static str> {
     })
 }
 
-/// The old control loop alone can take five seconds to shut down when
-/// the panel is unavailable. Bound this first restart inside the watchdog's
-/// health interval. Rollback retains the shorter service control deadline.
-struct InitialRestart(String);
+/// Bound this first restart inside the watchdog's health interval.
+/// Rollback retains the shorter service control deadline.
+struct InitialRestart(String, InitSystem);
 
 impl RestartHook for InitialRestart {
     fn restart(&self) -> Result<(), String> {
-        let argv = restart_argv(&self.0, InitSystem::Systemd);
+        let argv = restart_argv(&self.0, self.1);
         let outcome =
             control::run_bounded(&argv, Duration::from_secs(12)).map_err(|e| e.to_string())?;
         if outcome.code != Some(0) {
-            return Err("systemd rejected the signed replacement restart".into());
+            return Err("service manager rejected the signed replacement restart".into());
         }
         Ok(())
     }
@@ -129,7 +129,11 @@ fn read_task(path: &Path) -> Result<UpgradeTask, &'static str> {
     if bytes.len() as u64 > limit {
         return Err(bad);
     }
-    UpgradeTask::decode(bytes.as_slice()).map_err(|_| bad)
+    let task = UpgradeTask::decode(bytes.as_slice()).map_err(|_| bad)?;
+    if task.encode_to_vec() != *bytes {
+        return Err(bad);
+    }
+    Ok(task)
 }
 
 fn admin_directory(dir: &Path) -> Result<File, &'static str> {
@@ -173,20 +177,19 @@ pub(super) fn install(config_path: &Path, manifest: &Path, package: &Path) -> Re
         admin.clone(),
         Some(config_path.to_owned()),
     );
-    // The watchdog has its own 22s deadline, followed by a bounded restart.
-    // Don't interrupt a rollback by racing the same timeout in the caller.
-    config.healthy_ack_timeout += Duration::from_secs(6);
-    let key = parse_release_pubkey(config.release_pubkey.as_deref()).map_err(|e| e.to_string())?;
-    let origins = config.normalized_origins().map_err(|e| e.to_string())?;
-    validate_task(&task, now(), &origins, &key).map_err(|e| e.to_string())?;
+    // The watchdog's 22s health deadline does not include the rollback
+    // restart. Let the controller observe its outcome before cancellation.
+    config.healthy_ack_timeout += control::RESTART_TIMEOUT + Duration::from_secs(1);
+    authorized::check(&config, &task)?;
+    let init = ProdInitProbe.detect().ok_or("unknown init system")?;
     let _lock = admin_directory(&admin)?;
-    target::verify(&spec.name, &current, config_path)?;
+    target::verify(&spec.name, &current, config_path, init)?;
     let updater = Updater {
         config,
         fetcher: LocalPackage(package.into()),
         self_test: CommandSelfTestRunner::default(),
-        watchdog: SelfReexecSpawner::for_system_service(state),
-        restart_hook: InitialRestart(spec.name),
+        watchdog: SelfReexecSpawner::for_system_service(state, init),
+        restart_hook: InitialRestart(spec.name, init),
         write_probe: CreateRemoveWriteProbe,
         sink: Arc::new(|report| eprintln!("signed service upgrade: {:?}", report.stage_state())),
         token_provider: Arc::new(|| None),

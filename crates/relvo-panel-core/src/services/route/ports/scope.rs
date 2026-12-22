@@ -9,7 +9,7 @@ use std::{
 use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect};
 use uuid::Uuid;
 
-use super::{ip_overlap, load_listeners, proto_overlap};
+use super::load_listeners;
 use crate::{
     entity::{node, node_group_member},
     error::ApiError,
@@ -88,7 +88,7 @@ pub async fn ingress_scope<C: ConnectionTrait>(
 }
 
 /// Share one membership set per group across the snapshot.
-pub(super) async fn group_nodes<C: ConnectionTrait>(
+pub async fn group_nodes<C: ConnectionTrait>(
     conn: &C,
 ) -> Result<HashMap<Uuid, Arc<HashSet<Uuid>>>, ApiError> {
     let members = node_group_member::Entity::find()
@@ -150,14 +150,7 @@ pub(crate) async fn check_membership<C: ConnectionTrait>(
             if other.start > rule.end {
                 break;
             }
-            if other.end >= rule.start
-                && proto_overlap(rule.protocol, other.protocol)
-                && ip_overlap(&rule.listen_ip, &other.listen_ip)
-                && !other.shares(
-                    &rule.listen_ip,
-                    rule.shared_sni.as_deref().map(|s| (rule.workspace_id, s)),
-                )
-            {
+            if rule.conflicts_with(other) {
                 return Err(conflict(
                     "group membership would cause a listen port conflict",
                 ));

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use relvo_core::types::HopGrant;
 use relvo_core::{ResolvedHop, RouteDecision, TargetEndpoint};
-use relvo_proto::v1::{DnsPolicy, HopSpec, RuleSpec, TargetSpec};
+use relvo_proto::v1::{DnsPolicy, RuleSpec, TargetSpec};
 use uuid::Uuid;
 
 fn pinned_ok(value: &str) -> bool {
@@ -16,23 +16,18 @@ fn pinned_ok(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Build engine hops from a spec, sorted by `hop_index`. Pure validation:
+/// Build the local edge(s) in signed order. Pure validation:
 /// no DNS, no dialing. Shared by engine compile, tunnel policy
 /// generation, and diag route decisions (one conversion, three users).
 pub fn build_hops(spec: &RuleSpec) -> Result<Vec<ResolvedHop>, String> {
-    let mut hops: Vec<&HopSpec> = spec.hops.iter().collect();
-    hops.sort_by_key(|hop| hop.hop_index);
-    if hops.len() > 3 {
-        return Err("route has more than 3 hops".to_owned());
+    if spec.hops.len() > 2 {
+        return Err("route must be a local assignment".to_owned());
     }
-    if hops
-        .windows(2)
-        .any(|pair| pair[0].hop_index == pair[1].hop_index)
-    {
-        return Err("duplicate hop_index".to_owned());
-    }
-    let mut resolved = Vec::with_capacity(hops.len());
-    for hop in hops {
+    let mut resolved = Vec::with_capacity(spec.hops.len());
+    for (index, hop) in spec.hops.iter().enumerate() {
+        if usize::try_from(hop.hop_index) != Ok(index) {
+            return Err("expected contiguous local hop indices".to_owned());
+        }
         let node_id = if hop.node_id.trim().is_empty() {
             Uuid::nil()
         } else {
@@ -95,6 +90,20 @@ pub fn build_hops(spec: &RuleSpec) -> Result<Vec<ResolvedHop>, String> {
                 .map(|(key, value)| (key.clone(), value.clone().into()))
                 .collect(),
         });
+    }
+    if let Some(tag) = spec.pro_extensions.get(relvo_proto::stage::CAPABILITY)
+        && spec
+            .tunnel_assignment
+            .as_ref()
+            .is_some_and(|a| a.role == i32::from(relvo_proto::v1::TunnelRole::Ingress))
+    {
+        let [first] = resolved.as_mut_slice() else {
+            return Err("expected one local next hop".into());
+        };
+        first.pro_extensions.insert(
+            relvo_proto::stage::CAPABILITY.to_owned(),
+            tag.clone().into(),
+        );
     }
     Ok(resolved)
 }

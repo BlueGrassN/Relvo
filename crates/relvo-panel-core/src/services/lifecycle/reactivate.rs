@@ -19,12 +19,13 @@ use super::sweep::panel_event;
 
 /// Within the caller's write transaction. Publish the returned events only
 /// after commit. A workspace without any grants is in per-route mode.
-pub async fn reconcile_capacity<C: ConnectionTrait>(
-    db: &C,
+pub async fn reconcile_capacity(
+    db: &sea_orm::DatabaseTransaction,
     workspace: Option<Uuid>,
     now: DateTime<Utc>,
     events: &mut Vec<PanelEvent>,
     gate: Option<&dyn crate::services::route::RouteActivationGate>,
+    flow: Option<&dyn crate::hub::flow::FlowCoordinator>,
 ) -> Result<u64, DbErr> {
     use route::Column as R;
     let changed =
@@ -35,12 +36,34 @@ pub async fn reconcile_capacity<C: ConnectionTrait>(
         .map(|row| row.workspace_id)
         .collect();
     let cutoffs = cutoff::load(db, workspaces, now).await?;
+    // Consult the same transactional decision as usage ingestion and signed
+    // snapshots. A decision can only keep an already active rule. It can
+    // never activate a suspended or expired rule or create an entitlement.
+    let mut continued = HashSet::new();
+    if let Some(provider) = flow {
+        let eligible = cutoff::exhausted(changed.iter(), &cutoffs);
+        for batch in eligible.chunks(512) {
+            let decisions = provider
+                .quota_overrides(db, batch, now)
+                .await
+                .map_err(|_| DbErr::Custom("route quota decision unavailable".into()))?;
+            continued.extend(
+                batch
+                    .iter()
+                    .map(|row| (row.workspace, row.route))
+                    .filter(|key| decisions.contains(key)),
+            );
+        }
+    }
     let mut groups = HashSet::new();
     let mut nodes = HashSet::new();
     let mut resumed = Vec::new();
     let mut suspended = Vec::new();
     for row in changed {
         if row.lifecycle_state == crate::dto::enums::RouteLifecycleState::Active {
+            if continued.contains(&(row.workspace_id, row.id)) {
+                continue;
+            }
             suspended.push(row.id);
             events.push(panel_event(
                 "quota_exceeded",

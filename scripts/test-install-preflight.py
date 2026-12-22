@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Test the repository installer in verification-only mode against a private HTTPS fixture.
-No service manager, host changes, remote services, release keys, or executable packages.
+No service manager, host changes, external endpoints or release keys. Never runs a package.
 Run from any directory: python3 /path/to/Relvo/scripts/test-install-preflight.py
 """
+import argparse
 import hashlib
 import http.server
 import io
@@ -11,6 +12,7 @@ import platform
 import shutil
 import ssl
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -73,7 +75,41 @@ def verify_mirror(base, root, env, bodies, requests, arch_agent):
     attempt([manifest, archive], "download failed")
 
 
+def verify_release(release, base, root, env, bodies, requests):
+    """Check the exact archives presented to both installer architecture branches."""
+    subprocess.run([sys.executable, "-I", "-B", SCRIPT.parent.parent / "scripts/release-preflight.py",
+                    "verify", "--release-dir", release], check=True, timeout=180)
+    tools = root / "arch-tools"
+    tools.mkdir()
+    client = dict(env, PATH=str(tools) + os.pathsep + env["PATH"])
+    for arch, machine in (("amd64", "x86_64"), ("arm64", "aarch64")):
+        uname = tools / "uname"
+        uname.write_text(f'#!/bin/sh\n[ "$1" = -m ] || exit 2\necho {machine}\n')
+        uname.chmod(0o700)
+        files = ["SHA256SUMS.txt"] + [
+            f"{binary}-linux-{arch}.tar.gz" for binary in ("relvo", "relvo-panel", "relvo-agent")]
+        wanted = ["/releases/" + name for name in files]
+        for name, url in zip(files, wanted, strict=True):
+            bodies[url] = (release / name).read_bytes()
+        for flag, location in [("--mirror", base + "/releases"), ("--offline", release)]:
+            requests.clear()
+            reply = subprocess.run(["sh", SCRIPT, "--verify-only", "--component", "all", flag, location],
+                                   env=client, capture_output=True, text=True, timeout=180)
+            assert reply.returncode == 0 and "no installation performed" in reply.stdout, reply.stderr
+            assert all("verified " + name + " against SHA256SUMS.txt" in reply.stdout for name in files[1:])
+            assert requests == (wanted if flag == "--mirror" else []), requests
+            assert not list(Path(env["TMPDIR"]).iterdir()), "left behind staged release data"
+            print(f"PASS {arch} {flag} CLI, panel, bundled cache and Agent checked without execution")
+        for url in wanted:
+            del bodies[url]
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release-dir", type=Path, help="also check a verified set of six real archives")
+    args = parser.parse_args()
+    if not __debug__:
+        raise SystemExit("installer checks require Python assertions")
     arch = {"x86_64": "amd64", "aarch64": "arm64"}[platform.machine()]
     arch_agent = "relvo-agent-linux-" + arch
     bodies = {}
@@ -153,6 +189,9 @@ exec "$SYSTEM_RM" "$@"
 
             try:
                 verify_mirror(base.removesuffix("/hidden"), root, env, bodies, requests, arch_agent)
+                if args.release_dir:
+                    verify_release(args.release_dir.resolve(strict=True), base.removesuffix("/hidden"),
+                                   root, env, bodies, requests)
                 # Same source bytes and independent compile-time digest as the
                 # user-visible command; only the reviewed installer can run.
                 # Its verify-only mode will not execute any downloaded package.

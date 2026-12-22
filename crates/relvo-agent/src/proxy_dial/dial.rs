@@ -1,7 +1,7 @@
 //! Plain-TCP staging dialer: direct, HTTP `CONNECT`, SOCKS5.
 //!
 //! Extracted from `proxy_dial.rs` to keep each file within the line
-//! cap; behavior is unchanged (cumulative timeout, bounded reads).
+//! cap. All handshakes share a cumulative timeout and bounded reads.
 
 use std::fmt::Write as _;
 use std::future::Future;
@@ -65,9 +65,14 @@ impl TcpControlDialer {
                 Some(proxy) => dial_via_proxy(proxy, host, port).await,
             }
         };
-        tokio::time::timeout(self.timeout, stage)
+        let stream = tokio::time::timeout(self.timeout, stage)
             .await
-            .map_err(|_| ProxyDialError::Timeout)?
+            .map_err(|_| ProxyDialError::Timeout)??;
+        // Receipt, bind and activation are separate small WSS frames. A
+        // pending TCP ACK must not hold the next status until delayed ACK
+        // expiry, including on a local HTTP CONNECT or SOCKS5 hop.
+        stream.set_nodelay(true)?;
+        Ok(stream)
     }
 }
 

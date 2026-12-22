@@ -187,6 +187,8 @@ def check_checkout(revision):
 
 def inspect(revision, *, run_native):
     check_checkout(revision)
+    pin = os.environ.get("RELVO_RELEASE_PUBKEY", "")
+    require(not pin or re.fullmatch("[0-9a-f]{64}", pin), "unexpected release verification key format")
     version = tomllib.loads(bounded(Path("Cargo.toml"), 1 << 20).decode())["workspace"]["package"]["version"]
     assets = web_assets()
     binaries = {}
@@ -194,6 +196,8 @@ def inspect(revision, *, run_native):
         for name in NAMES:
             path = TARGET / triple / "release" / name
             raw = bounded(path, 256 << 20)
+            if pin and name in {"relvo-panel", "relvo-agent"}:
+                require(pin.encode() in raw, f"release verification key missing from {name}/{arch}")
             require(b"(NEEDED)" not in command("readelf", "-d", path),
                     f"unexpected shared object dependency in {name}/{arch}")
             if name == "relvo-panel":
@@ -205,6 +209,7 @@ def inspect(revision, *, run_native):
             binaries[f"{name}-linux-{arch}"] = {"bytes": len(raw), "sha256": sha(raw)}
     return {
         "revision": revision, "version": version,
+        "release_key_sha256": sha(bytes.fromhex(pin)) if pin else None,
         "profile": "Linux musl, release, locked, mimalloc, per-product",
         "rustc": command("rustc", "--version").decode(),
         "cargo": command(os.fsdecode(command("rustup", "which", "cargo")), "--version").decode(),

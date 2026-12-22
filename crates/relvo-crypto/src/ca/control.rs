@@ -41,26 +41,28 @@ impl RootCa {
         host: &str,
         now: DateTime<Utc>,
     ) -> Result<NodeCertificate, CryptoError> {
-        self.issue_control_server_during_move(master, epoch, host, None, now)
+        self.issue_control_server_with_aliases(master, epoch, host, &[], now)
     }
 
-    /// During an address-only move both names reach the same listener. Keep
-    /// the previous name valid for a bounded window so disconnected nodes
-    /// can authenticate, receive a signed update, and switch to the new name.
-    pub fn issue_control_server_during_move(
+    /// All configured names reach the same private listener. The caller can
+    /// include the previous generation during a bounded address handover.
+    pub fn issue_control_server_with_aliases(
         &self,
         master: &[u8; 32],
         epoch: &str,
         host: &str,
-        previous_host: Option<&str>,
+        aliases: &[&str],
         now: DateTime<Utc>,
     ) -> Result<NodeCertificate, CryptoError> {
         if epoch.is_empty() {
             return Err(tls("invalid control server identity"));
         }
         let mut names = vec![control_san(host)?];
-        if let Some(previous) = previous_host.filter(|name| *name != host) {
-            names.push(control_san(previous)?);
+        for alias in aliases {
+            let san = control_san(alias)?;
+            if !names.contains(&san) {
+                names.push(san);
+            }
         }
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"relvo-private-control-tls-v1");
         let mut seed = Zeroizing::new([0_u8; 32]);

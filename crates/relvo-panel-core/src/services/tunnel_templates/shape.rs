@@ -8,7 +8,6 @@ use uuid::Uuid;
 
 use crate::dto::tunnel_template::TunnelTemplate;
 use crate::error::ApiError;
-use crate::services::loop_check::MAX_STATIC_HOPS;
 use crate::services::quota::validation;
 use crate::services::route::endpoint::{valid_endpoint, valid_hostname};
 
@@ -43,6 +42,31 @@ pub(super) fn address(endpoint: &str) -> bool {
         && valid_hostname(host.strip_suffix('.').unwrap_or(host))
 }
 
+pub(super) fn authority<'a>(transport: &str, endpoint: &'a str) -> Option<&'a str> {
+    if !matches!(transport, "cdn_wss" | "wss") {
+        return address(endpoint).then_some(endpoint);
+    }
+    let host = endpoint.split('/').next()?;
+    if !address(host)
+        || endpoint.len() > 512
+        || endpoint.contains('|')
+        || !endpoint.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    let target = relvo_core::TunnelEndpoint {
+        scheme: transport.into(),
+        endpoint: endpoint.into(),
+        via_endpoint: None,
+        server_name: None,
+        pinned_spki_sha256: None,
+        auth_credential: None,
+        pro_extensions: std::collections::HashMap::new(),
+    };
+    relvo_core::tunnel_server::validate_builtin_address(&target).ok()?;
+    Some(host)
+}
+
 fn scheme(name: &str) -> bool {
     name.len() <= 32
         && name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -65,7 +89,7 @@ pub(super) fn check(paths: &[TunnelTemplate]) -> Result<(), ApiError> {
         {
             return Err(validation("name", "invalid or duplicate template name"));
         }
-        if path.group.is_nil() || !(1..=MAX_STATIC_HOPS).contains(&path.legs.len()) {
+        if path.group.is_nil() || !(1..=usize::from(u8::MAX)).contains(&path.legs.len()) {
             return Err(validation("legs", "invalid ingress group or hop count"));
         }
         let mut used = HashSet::new();
@@ -74,7 +98,7 @@ pub(super) fn check(paths: &[TunnelTemplate]) -> Result<(), ApiError> {
             if leg.node_id.is_nil()
                 || !used.insert(leg.node_id)
                 || !scheme(&leg.transport)
-                || !address(&leg.endpoint)
+                || authority(&leg.transport, &leg.endpoint).is_none()
             {
                 return Err(validation("legs", "invalid node, transport or address"));
             }

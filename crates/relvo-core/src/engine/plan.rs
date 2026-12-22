@@ -11,15 +11,33 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 impl RuleManager {
-    fn validate_plan(&self, rule: &super::Rule) -> io::Result<()> {
-        // Tunnel UDP is supported (dispatcher dials `UdpStream` legs), so
-        // hops no longer make UDP unsupported. The ForceTerminate cutoff
-        // still rejects UDP: UDP associations cannot be force-killed.
-        let udp_unsupported = rule.cutoff == CutoffMode::ForceTerminate;
+    // Only signed edges with explicit selection metadata opt into channel
+    // selection. Static paths ignore unrelated selectors.
+    fn udp_selector(
+        &self,
+        mux: bool,
+        hops: &[crate::ResolvedHop],
+    ) -> Option<&Arc<super::SelectorFactory>> {
+        self.selector_factory
+            .as_ref()
+            .filter(|_| !mux || hops.iter().any(crate::ResolvedHop::selects_stage))
+    }
+
+    fn validate_plan(&self, rule: &super::Rule, hops: &[crate::ResolvedHop]) -> io::Result<()> {
+        use relvo_transport::proxy_proto::ProxyProtoMode::{AutoAccept, Off, V1Only};
+        if rule.tcp.outbound_proxy_mode == AutoAccept
+            || (rule.protocol != Protocol::Tcp
+                && (rule.tcp.proxy_mode == V1Only || rule.tcp.outbound_proxy_mode == V1Only))
+            || (rule.tcp.outbound_proxy_mode != Off || rule.udp_proxy.send_v2)
+                && hops.iter().any(|h| h.node_id.is_nil() || h.grant.is_some())
+        {
+            return Err(invalid(
+                "invalid outbound proxy mode or unauthenticated path",
+            ));
+        }
         if rule.protocol == Protocol::Unspecified
             || rule.cutoff == CutoffMode::Unspecified
             || rule.target.host.trim().is_empty()
-            || (rule.protocol != Protocol::Tcp && udp_unsupported)
         {
             return Err(invalid("unsupported route or cutoff"));
         }
@@ -50,22 +68,20 @@ impl RuleManager {
             if rule.protocol != Protocol::Udp
                 || (!signed && self.selector_factory.is_some())
                 || self.route_matcher.is_some()
-                || !(1..=3).contains(&hops.len())
+                || hops.len() != 1
                 || hops.iter().any(|hop| {
+                    let scheme =
+                        crate::tunnel_server::return_transport(&hop.scheme).unwrap_or(&hop.scheme);
                     hop.node_id.is_nil()
                         || hop.grant.is_some()
-                        || !matches!(
-                            hop.scheme.as_str(),
-                            "tls" | "wss" | crate::tunnel_server::RETURN_TLS
-                        )
+                        || !(self.rt.transports.supports_native_route(scheme)
+                            || (signed && self.rt.transports.is_assigned_udp(scheme)))
                 })
-                || rule.udp_proxy.send_v2
-                || rule.udp_proxy.trusted_proxies.is_some()
                 || rule.tcp.proxy_mode != ProxyProtoMode::Off
                 || rule.tcp.outbound_proxy_mode != ProxyProtoMode::Off
             {
                 return Err(invalid(
-                    "udp_mux requires a static UDP route with 1–3 authenticated TLS/WSS hops, no grants or Proxy Protocol",
+                    "udp_mux requires a static UDP route with one authenticated UDP-capable edge, no grants and no TCP proxy settings",
                 ));
             }
         }
@@ -79,7 +95,12 @@ impl RuleManager {
     ) -> io::Result<()> {
         let rule = &active.rule;
         let hops = rule.route(&self.rt, &active.path)?;
-        self.validate_plan(rule)?;
+        if hops.iter().any(|h| {
+            h.selects_stage() && (self.selector_factory.is_none() || !h.valid_stage_metadata())
+        }) {
+            return Err(invalid("unregistered or unbound route selector"));
+        }
+        self.validate_plan(rule, hops)?;
         let mux = self.mux_enabled(rule, hops)?;
         let ports = RuleSpec {
             listen_port_start: u32::from(*rule.ports.start()),
@@ -151,7 +172,10 @@ impl RuleManager {
                             allow_private_lan: rule.target.allow_private_lan,
                             egress_bind_ip: source,
                             peek: rule.tcp.peek.clone(),
-                            rate_buckets: super::rates::udp_pair(active),
+                            // Keep the live pair even while both directions
+                            // are unlimited. A later cap must reach an idle
+                            // association receiving only downstream traffic.
+                            rate_buckets: active.rates.clone(),
                             metrics: Some(active.metrics.clone()),
                             idle_override: rule.udp_idle_override,
                             proxy: UdpProxyConfig {
@@ -175,14 +199,7 @@ impl RuleManager {
                         hops,
                         target,
                         self.route_matcher.clone(),
-                        // An authenticated UDP command is pinned to this exact
-                        // signed path. A selector for a separate service
-                        // cannot replace its target or add a grant.
-                        if mux {
-                            None
-                        } else {
-                            self.selector_factory.as_ref()
-                        },
+                        self.udp_selector(mux, hops),
                     );
                     if mux {
                         Plan::UdpMux(Arc::new(handler))

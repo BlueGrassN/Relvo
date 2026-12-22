@@ -33,7 +33,7 @@ use relvo_proto::v1::{
     DiagProgressEvent, DiagSegmentResult, DiagStage, DiagTaskRequest, DiagThroughputRequest,
     ErrorDetail, ReachabilityProbeRequest, ReachabilityProbeResult,
 };
-use relvo_transport::registry::TransportRegistry;
+use relvo_transport::{TransportError, registry::TransportRegistry};
 use uuid::Uuid;
 
 use super::grant::{endpoint_for, issue_throughput_grant, matching_hop_index};
@@ -158,6 +158,7 @@ impl DiagJobs {
             segments,
             error,
             stage_state: stage_state as i32,
+            ..Default::default()
         };
         *seq = seq.saturating_add(1);
         (self.sink)(ctx.envelope(Payload::DiagProgressEvent(event)));
@@ -193,6 +194,7 @@ impl DiagJobs {
     /// first node id (the node before hop 0). Each leg dials its snapshot
     /// hop with node binding (`ConnectedLeg::connect_hop`), so the
     /// transport-authenticated peer must be the snapshot hop node.
+    /// Notify local consumers before the final result can be acted upon.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_echo(
         &self,
@@ -201,6 +203,7 @@ impl DiagJobs {
         route: &RouteDecision,
         ingress: &str,
         local: &str,
+        on_measured: impl FnOnce(&[DiagSegmentResult]),
     ) -> Result<Vec<DiagSegmentResult>, CoreError> {
         let mut seq = 0_u32;
         self.emit_progress(
@@ -215,6 +218,7 @@ impl DiagJobs {
         let (segments, error) = self.run_echo_legs(req, route, ingress, local).await;
         match error {
             None => {
+                on_measured(&segments);
                 self.emit_progress(
                     ctx,
                     &req.task_id,
@@ -265,7 +269,14 @@ impl DiagJobs {
         for hop in &route.hops {
             let step = async {
                 self.state.admit_peer(hop.node_id)?;
-                let leg = (self.dial)(hop.clone()).await?;
+                let started = Instant::now();
+                let leg = tokio::time::timeout(
+                    Duration::from_millis(u64::from(req.timeout_ms)),
+                    (self.dial)(hop.clone()),
+                )
+                .await
+                .map_err(|_| TransportError::Timeout)??;
+                let established = started.elapsed();
                 require_authenticated_hop(&leg, hop)?;
                 let scope = DiagnosticScope::bind_with_gate(
                     route,
@@ -277,7 +288,8 @@ impl DiagJobs {
                     &metrics,
                 )?;
                 let probe = scope.echo(req).await?;
-                let handshake_rtt_ms = duration_ms(probe.handshake_rtt());
+                let handshake_rtt_ms =
+                    duration_ms(probe.handshake_rtt().map(|ack| established + ack));
                 let mut segment = probe.segment().clone();
                 segment.handshake_rtt_ms = handshake_rtt_ms;
                 self.state.record_probe(probe)?;
@@ -289,7 +301,27 @@ impl DiagJobs {
                     segments.push(segment);
                     current = hop.node_id.to_string();
                 }
-                Err(error) => return (segments, Some(error)),
+                Err(error) => {
+                    // A failed network exchange is an observation. A rejected
+                    // identity, unavailable permit or malformed rule is not.
+                    if matches!(
+                        error,
+                        CoreError::Transport(
+                            TransportError::Io(_)
+                                | TransportError::Closed
+                                | TransportError::Timeout
+                        ) | CoreError::Io(_)
+                    ) {
+                        segments.push(DiagSegmentResult {
+                            from_node_id: current,
+                            to_label: hop.node_id.to_string(),
+                            packet_loss_pct: 100.0,
+                            error_message: "tunnel connection failed".into(),
+                            ..Default::default()
+                        });
+                    }
+                    return (segments, Some(error));
+                }
             }
         }
         (segments, None)

@@ -35,6 +35,8 @@ fn counters_belong_to_this_network_stack() {
     let actual = sample.collect("isolated", 0, 1);
     let after = kernel();
     let totals = [actual.nic_rx_bytes_total, actual.nic_tx_bytes_total];
+    assert!(actual.interface_counters_valid);
+    assert_eq!(actual.interface_counter_epoch, 1);
     for i in 0..2 {
         assert!((before[i]..=after[i]).contains(&totals[i]));
     }

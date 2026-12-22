@@ -154,6 +154,27 @@ class OfflineRelease(unittest.TestCase):
         self.verify('invalid native executable header')
         self.verify('unsupported architecture', machine='unknown')
 
+    def test_missing_header_reader(self):
+        (self.tools / 'od').unlink()
+        self.verify('od or hexdump is required')
+
+    @unittest.skipUnless(shutil.which('hexdump'), 'requires hexdump')
+    def test_hexdump_only_checks_the_same_elf_fields(self):
+        (self.tools / 'od').unlink()
+        (self.tools / 'hexdump').symlink_to(shutil.which('hexdump'))
+        self.verify()
+        self.package([(self.agent, self.binary[:16] + b'\x03' + self.binary[17:] + b'payload')])
+        self.verify()
+        for header, error in (
+            (self.binary[:19], 'invalid native executable header'),
+            (b'!' + self.binary[1:], 'expected a 64-bit little-endian ELF'),
+            (self.binary[:16] + b'\x01' + self.binary[17:], 'invalid ELF executable type'),
+            (self.elf('arm64'), 'architecture mismatch'),
+        ):
+            with self.subTest(error=error):
+                self.package([(self.agent, header)])
+                self.verify(error)
+
     def test_bundled_agents_and_sidecars(self):
         entries = [('relvo-panel', self.binary)]
         for arch in ('amd64', 'arm64'):

@@ -6,6 +6,8 @@
 //! owns spawning via [`BackupScheduler::start`] and shutdown via
 //! [`SchedulerHandle::stop`].
 
+pub mod status;
+
 use super::s3::S3Config;
 use super::tg::TgConfig;
 use super::webdav::WebdavConfig;
@@ -68,6 +70,7 @@ pub struct BackupScheduler {
     s3: Option<S3Config>,
     webdav: Option<WebdavConfig>,
     ticks: Arc<AtomicU64>,
+    alerts: Option<Arc<dyn crate::traits::EventBus>>,
 }
 impl BackupScheduler {
     #[must_use]
@@ -87,8 +90,15 @@ impl BackupScheduler {
             s3,
             webdav,
             ticks: Arc::new(AtomicU64::new(0)),
+            alerts: None,
         }
     }
+    #[must_use]
+    pub fn with_alerts(mut self, alerts: Arc<dyn crate::traits::EventBus>) -> Self {
+        self.alerts = Some(alerts);
+        self
+    }
+
     #[must_use]
     pub fn tick_count(&self) -> u64 {
         self.ticks.load(Ordering::SeqCst)
@@ -97,6 +107,14 @@ impl BackupScheduler {
     /// prune to `keep_last`. Export failure is the only `Err` —
     /// sink/prune failures are reported, never hidden.
     pub async fn run_once(&self, passphrase: &[u8]) -> Result<SchedulerReport, ApiError> {
+        let result = self.export_and_push(passphrase).await;
+        self.service
+            .record_schedule(self.alerts.as_deref(), result.as_ref().ok())
+            .await;
+        result
+    }
+
+    async fn export_and_push(&self, passphrase: &[u8]) -> Result<SchedulerReport, ApiError> {
         self.config.validate()?;
         ensure_dir_0700(&self.backup_dir)?;
         let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
@@ -153,16 +171,12 @@ impl BackupScheduler {
             // later run waits for its tick first.
             ticker.tick().await;
             if this.config.run_on_start {
-                if this.run_once(&passphrase).await.is_err() {
-                    tracing::warn!("scheduled backup failed");
-                }
+                let _ = this.run_once(&passphrase).await;
                 this.ticks.fetch_add(1, Ordering::SeqCst);
             }
             loop {
                 ticker.tick().await;
-                if this.run_once(&passphrase).await.is_err() {
-                    tracing::warn!("scheduled backup failed");
-                }
+                let _ = this.run_once(&passphrase).await;
                 this.ticks.fetch_add(1, Ordering::SeqCst);
             }
         });

@@ -59,9 +59,11 @@ vi.mock('../../api/client', async (importOriginal) => {
 import {
   MAX_ROLLUP_FANOUT,
   fetchAggregatedRollups,
+  fetchNodeInterfaces,
   fetchAllGrants,
   fetchAllPages,
   fetchAllRoutes,
+  fetchLinkObservations,
 } from './dashboardApi';
 
 function page(items: unknown[], total: number, pageNum: number, perPage: number): StubResult {
@@ -80,6 +82,21 @@ const rollupParams = { bucketType: 'day' as const, from: '2026-05-01T00:00:00Z',
 beforeEach(() => {
   wire.calls.length = 0;
   wire.handler = null;
+});
+
+it('keeps directed history separate, preserving lost samples and rejecting invalid timelines', async () => {
+  const link = {
+    from_node_id:'src', to_node_id:'dst', reachable:false, packet_loss_pct:100, latency_ms:null, age_secs:1,
+    samples:1, min_ms:15, avg_ms:15, p95_ms:15, max_ms:15, jitter_ms:0, loss_pct:50,
+    history:[{age_secs:4,latency_ms:15,packet_loss_pct:0},{age_secs:1,latency_ms:null,packet_loss_pct:100}],
+  };
+  wire.handler = () => ({ data: { data: [link,{ ...link,to_node_id:'alt', history:[...link.history].reverse() },
+    { ...link,age_secs:3600 }] } });
+  const rows = await fetchLinkObservations();
+  expect(rows).toHaveLength(2);
+  expect(rows[0].stats?.history.map(h => h.latency_ms)).toEqual([15, null]);
+  expect(rows[0].stats?.loss_pct).toEqual(50);
+  expect(rows[1].stats).toBeUndefined();
 });
 
 describe('fetchAllPages cap behavior', () => {
@@ -213,5 +230,23 @@ describe('workspace scoping (B4)', () => {
     wire.handler = (call) => page([], 0, Number(call.query?.page ?? 1), 200);
     await fetchAllRoutes(null);
     expect(wire.calls[0]?.query?.workspace_id).toBeUndefined();
+  });
+});
+
+describe('selected-node interface samples', () => {
+  it('uses the UTC rollup window, follows pages and does not request other nodes', async () => {
+    wire.handler = call => page([{ node_id: 'n' }], 2, Number(call.query?.page), 200);
+    const args = { bucketType: 'minute' as const, from: '2026-06-29T00:00:00Z', to: '2026-06-30T00:00:00Z' };
+    const rows = await fetchNodeInterfaces('n', args, new AbortController().signal);
+    expect(rows).toHaveLength(2);
+    expect(wire.calls).toEqual([1, 2].map(number => ({
+      url: '/api/v1/traffic/nodes/n/interfaces',
+      query: { bucket_type: 'minute', from: args.from, to: args.to, page: number, per_page: 200 },
+    })));
+  });
+  it('does not present an incomplete response as complete coverage', async () => {
+    wire.handler = () => page([], 1, 1, 200);
+    await expect(fetchNodeInterfaces('n', { bucketType: 'day', from: 'a', to: 'b' }, new AbortController().signal))
+      .rejects.toThrow('Incomplete');
   });
 });

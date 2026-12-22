@@ -25,7 +25,11 @@
 
 ## Quick install
 
-Run this command as root on an **AMD64 or ARM64 Linux** host. The installer detects the architecture, downloads and verifies the latest stable release, and starts the panel.
+[v0.2.0 release notes](docs/releases/v0.2.0.md)
+
+> **Running v0.1.0?** v0.2.0 changes the control protocol from revision 2 to 5. Panels and Agents from these releases cannot work together. Verify a full backup, deploy with an empty database and separate directories, then enroll your nodes again. Do not run the command below over an existing installation. See [deployment and rollback](deploy/UPGRADING.md#moving-to-v020).
+
+For a fresh install, run this command as root on **AMD64 or ARM64 Linux** with systemd, OpenRC or procd. The installer detects the architecture, downloads the latest stable panel, checks its SHA-256 digest and starts the service. You can also [build from source](https://relvo.boot.im/docs/community/#build).
 
 ```sh
 curl -fsSL https://relvo.boot.im/install.sh | sh
@@ -42,15 +46,15 @@ Start with one rule to put a website behind a new public server or reach a servi
 ### Connect your services
 
 - **Port forwarding.** Forward TCP or UDP traffic to a service. For example, route port `23001` on the entry node to port `443` on your web server. [Create your first rule](https://relvo.boot.im/docs/community/#rule)
-- **Hostname routing.** Share a single port across HTTPS sites. Relvo reads the hostname in the TLS handshake, and each site keeps its own certificate. [Set up SNI routing](https://relvo.boot.im/docs/community/#sni)
-- **Encrypted tunnels.** Connect entry, relay, and exit nodes over TLS or WSS with up to three hops. [Choose a route](https://relvo.boot.im/docs/community/#routes)
-- **Reverse connections.** Let an exit node on a private network connect back to a public entry node without opening an inbound tunnel port. [Connect a private service](https://relvo.boot.im/docs/community/#reverse)
+- **Hostname routing.** Direct TCP rules with one target each can share an address and port in the same workspace. Relvo matches the exact TLS server name. Each site keeps its own certificate. [Set up SNI routing](https://relvo.boot.im/docs/community/#sni)
+- **Encrypted tunnels.** Connect entry, relay, and exit nodes over TLS, WSS, or CDN-WSS with up to three hops. [Choose a route](https://relvo.boot.im/docs/community/#routes)
+- **Reverse connections.** Let an exit node on a private network connect back to a public entry node over a single TLS hop without opening an inbound tunnel port. [Connect a private service](https://relvo.boot.im/docs/community/#reverse)
 
 ### Manage nodes and traffic
 
-- **Node management.** Group servers by purpose and track node health, rule synchronization, and active connections.
+- **Node management.** Group servers by purpose and track node health, rule synchronization, and active connections. [Check listeners, measure latency and test tunnel throughput](docs/diagnostics.md).
 - **Rate limits and quotas.** Set upload and download limits independently for each rule. Assign recurring quotas and track usage over time.
-- **Rule migration.** Preview supported direct rules from realm, gost, JSON, or CSV before importing them.
+- **Rule migration.** Preview [supported direct rules](docs/import-examples.md) from realm, GOST v3, Flux / FLVX, Aurora, NyanPass or generic JSON / CSV before importing.
 - **Encrypted backups.** Schedule backups to S3, WebDAV, or Telegram and verify them before restoring.
 
 ---

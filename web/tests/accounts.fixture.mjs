@@ -3,7 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chrome } from './select.chrome.mjs';
 
-function install({ role, scopes, tenant, mode, locale, denied, overview, access, capabilities }) {
+function install({ role, scopes, tenant, mode, locale, denied, overview, access, capabilities, alerts }) {
   localStorage.setItem('relvo.locale', locale);
   const user_id = 'ad63c7c9-622f-4f10-bad7-7ba5ec7a8371';
   const tenant_id = tenant ? '931a7c16-0b07-48ba-9166-2393a8421b28' : null;
@@ -13,7 +13,7 @@ function install({ role, scopes, tenant, mode, locale, denied, overview, access,
   const expires_at = '2099-10-31T08:20:00Z';
   const code = 'one-time-fixture';
   const policy = { registration_mode: mode, invite_ttl_hours: 24, alert_smtp_port: 587,
-    alert_tg_enabled: false, alert_webhook_enabled: false, alert_smtp_enabled: false };
+    alert_tg_enabled: false, alert_webhook_enabled: false, alert_smtp_enabled: false, ...alerts };
   const invites = [
     { id: 'dd599164-b8d6-4b55-94cf-6a6b676124ad', created_at, expires_at },
     { id: '076982a5-2e48-4dcc-861a-21f2bf765b95', created_at, used_by: otherId, used_at: created_at, expires_at },
@@ -59,6 +59,14 @@ function install({ role, scopes, tenant, mode, locale, denied, overview, access,
     const me = { user_id, tenant_id, role, scopes, auth_method: 'cookie-session' };
     switch (path) {
       case '/auth/me': return signedIn ? ok(me) : fail('UNAUTHORIZED', 401);
+      case '/security/ca':
+        return ok({ phase:'stable', generation:'1', active_sha256:'a'.repeat(64), secondary_sha256:null, enrolled:0, waiting:[] });
+      case '/auth/alerts/test':
+        if (method !== 'POST' || !alerts) return fail('FORBIDDEN', 403);
+        window.calls.at(-1).channel = body.channel;
+        if (body.channel === 'smtp') return fail('RATE_LIMITED', 429);
+        return ok({ channel: body.channel, audit_id: crypto.randomUUID(),
+          status: body.channel === 'telegram' ? 'accepted' : 'unavailable' });
       case '/auth/security-settings':
         if (denied) return fail('FORBIDDEN', 403);
         if (method === 'PUT') Object.assign(policy, body);

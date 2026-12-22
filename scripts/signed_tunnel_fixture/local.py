@@ -56,19 +56,19 @@ def wait_until(label, predicate, seconds=25):
             out = predicate()
             if out:
                 return out
-        except (ConnectionError, TimeoutError, http.client.RemoteDisconnected) as exc:
+        except (ConnectionError, TimeoutError, http.client.RemoteDisconnected, ssl.SSLEOFError) as exc:
             last = type(exc).__name__
         time.sleep(0.12)
     raise AssertionError(f"timed out: {label}" + (f" ({last})" if last else ""))
 
 
-def tls_material(root):
+def tls_material(root, *, days=1):
     """An independent, local operator CA for HTTPS enrollment only. WSS uses the private panel CA."""
     def openssl(*args, data=None):
         return subprocess.run(["openssl", *args], cwd=root, input=data,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
-            "-nodes", "-days", "1", "-subj", "/CN=Relvo ephemeral test issuer",
+            "-nodes", "-days", str(days), "-subj", "/CN=Relvo ephemeral test issuer",
             "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", "ca.key", "-out", "ca.pem")
     openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
@@ -76,7 +76,7 @@ def tls_material(root):
     (root / "leaf.ext").write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\n"
                                    "extendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:left.sni.test,DNS:right.sni.test\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-            "-days", "1", "-sha256", "-extfile", "leaf.ext", "-out", "https.pem")
+            "-days", str(days), "-sha256", "-extfile", "leaf.ext", "-out", "https.pem")
     pub = openssl("pkey", "-in", "https.key", "-pubout", "-outform", "DER")
     return hashlib.sha256(pub).hexdigest()
 
@@ -88,8 +88,8 @@ class Api:
         self.cookies = {}
         self.origin = f"https://{LO}:{port}"
 
-    def call(self, method, suffix, body=None, status=200):
-        conn = http.client.HTTPSConnection(LO, self.port, context=self.context, timeout=4)
+    def call(self, method, suffix, body=None, status=200, *, timeout=4):
+        conn = http.client.HTTPSConnection(LO, self.port, context=self.context, timeout=timeout)
         headers = {"Origin": self.origin, "Content-Type": "application/json"}
         if self.cookies:
             headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
@@ -102,7 +102,7 @@ class Api:
                 # Only error code/field: never print a token, password or cookie.
                 try:
                     err = json.loads(content).get("error", {})
-                    detail = [err.get("code"), err.get("message"), err.get("params", {}).get("field")]
+                    detail = [err.get("code"), err.get("message"), err.get("details", {}).get("field")]
                 except (ValueError, AttributeError):
                     detail = []
                 raise AssertionError(f"{method} {suffix}: HTTP {r.status}, expected {status}; {detail}")
@@ -110,6 +110,11 @@ class Api:
                 if k.lower() == "set-cookie":
                     name, value = v.split(";", 1)[0].split("=", 1)
                     self.cookies[name] = value
+            if r.status >= 400:
+                return json.loads(content)
+            if suffix == "/backup/export":
+                assert r.getheader("Content-Type") == "application/octet-stream"
+                return content
             return json.loads(content)["data"] if content else None
         finally:
             conn.close()

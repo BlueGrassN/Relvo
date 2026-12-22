@@ -1,3 +1,4 @@
+import { useRoutePathOptions } from '../../app/plugins';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -31,7 +32,8 @@ export function BillingFormulaPreview({ form, ingressGroup, allGroups, members }
   const { t, i18n } = useTranslation('routes');
   const { t: tBilling } = useTranslation('billing');
   const [sample, setSample] = useState(String(SAMPLE_BASE_BYTES));
-  const factors = billingFactors(form, ingressGroup ?? null, { allGroups: allGroups ?? [], members: members ?? [] });
+  const { pathEditor } = useRoutePathOptions();
+  const factors = billingFactors(form, ingressGroup ?? null, { pathEditor, allGroups: allGroups ?? [], members: members ?? [] });
   const isEstimate = !factors.exact && factors.estimateBps != null;
   const m = factors.exact ? factors.effectiveBps : factors.estimateBps;
   const sampleNum = /^\d+$/.test(sample.trim()) ? Number(sample.trim()) : NaN;

@@ -9,6 +9,7 @@ import {
   reduceProgress,
   upsertMatrix,
 } from './events';
+import { startRun, applyProgress } from './run';
 import { canRunThroughput } from './forms';
 
 function seg(hop: number, latency: number): DiagSegmentResultDto {
@@ -33,6 +34,21 @@ function progress(seq: number, extra: Record<string, unknown> = {}): DiagProgres
 }
 
 describe('parseProgressEvent', () => {
+  it('does not lose fractional DNS duration when SSE completes before HTTP', () => {
+    const event = { completed:true,stage_state:3,segments:[{ ...seg(2,35),handshake_rtt_ms:2 }] };
+    const first = applyProgress(startRun('task-1'), progress(2, event));
+    const final = applyProgress(first,progress(2,{...event,segments:[{...seg(2,12),dns_ms:0.018,handshake_rtt_ms:4}]}));
+    expect(final.matrix[0]).toMatchObject({latencyMs:35,handshakeRttMs:2,dnsMs:0.018});
+  });
+  it('keeps fractional DNS timings separate from handshake and terminal latency', () => {
+    const parsed = progress(2, { segments: [{ ...seg(1, 25.2), dns_ms: 0.47, handshake_rtt_ms: 3 },
+      { ...seg(2, 11), dns_ms: -1 }, { ...seg(3, 8), packet_loss_pct: 110 }] });
+    expect(upsertMatrix([], parsed.segments)).toMatchObject([
+      { dnsMs:0.47, handshakeRttMs:3, latencyMs:25.2 },{ dnsMs:undefined, latencyMs:11 }]);
+    for (const bad of [{ bytes_transferred:1.5 }, { packets_sent:-1 }, { packets_received:Infinity },
+      { jitter_ms:-1 }, { packet_loss_pct:101 }]) expect(parseProgressEvent({ ...parsed, ...bad })).toBeNull();
+  });
+
   it('reads measurements and structured errors only', () => {
     const parsed = progress(3, { throughput_mbps: 42.5 });
     expect(parsed.throughput_mbps).toBe(42.5);
@@ -178,9 +194,9 @@ describe('reachability + capability gates', () => {
     expect(canRunThroughput(['diag.reachability'])).toBe(false);
   });
 
-  it('maps frozen codes; PRO_FEATURE_REQUIRED never becomes a lock', () => {
+  it('maps network denials and handles unknown codes', () => {
     expect(diagErrorKey('SSRF_BLOCKED')).toBe('errors.ssrfBlocked');
-    expect(diagErrorKey('PRO_FEATURE_REQUIRED')).toBe('errors.forbidden');
+    expect(diagErrorKey('FORBIDDEN')).toBe('errors.forbidden');
     expect(diagErrorKey('SOMETHING_NEW')).toBe('errors.generic');
   });
 });

@@ -17,8 +17,11 @@ pub struct Model {
     pub wire_rx_bytes: i64,
     pub wire_tx_bytes: i64,
     pub diag_bytes: i64,
-    pub applied_multiplier_bps: i32,
-    pub applied_overhead_bps: i32,
+    /// Scalars for a single base price. Across a price change the
+    /// segment list carries both coefficients for each original sample.
+    pub applied_multiplier_bps: Option<i32>,
+    pub applied_overhead_bps: Option<i32>,
+    pub rate_segments: Option<Json>,
     pub billed_bytes: i64,
 }
 

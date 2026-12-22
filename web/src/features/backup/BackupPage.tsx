@@ -208,7 +208,7 @@ function ManualBackupForms({ scope }: { scope: ReturnType<typeof useBackupSchedu
   const submitStage = async () => {
     if (!isCurrent()) return;
     setRestoreError(null);
-    if (!restoreFile || !report?.ca_verified || !confirmStage) return;
+    if (!restoreFile || !report?.ca_verified || report.requires_offline_import || !confirmStage) return;
     const problem = passwordProblem(restorePassword);
     if (problem) {
       setRestoreError(problem);

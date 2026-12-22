@@ -67,5 +67,5 @@ export const SERVER_FIELDS: ReadonlySet<string> = new Set<keyof RouteFormState>(
 export function linkModePatch(form: RouteFormState, mode: RouteFormState['link_mode']): Partial<RouteFormState> {
   if (mode === 'direct') return { link_mode: mode, hops: [] };
   if (mode === 'single') return { link_mode: mode, hops: form.hops.length ? form.hops.slice(0, 1) : [emptyHop()] };
-  return { link_mode: mode, hops: form.hops.length >= 2 ? form.hops : [...form.hops, emptyHop(), emptyHop()].slice(0, 3) };
+  return { link_mode: mode, hops: form.hops.length >= 2 ? form.hops : [form.hops[0] ?? emptyHop(), emptyHop()] };
 }

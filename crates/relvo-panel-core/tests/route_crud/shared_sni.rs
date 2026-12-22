@@ -25,7 +25,7 @@ async fn only_distinct_exact_names_in_same_workspace_share_a_listener() {
     tenant.workspace_id = Uuid::new_v4();
     seed_workspace(&w.db, tenant.workspace_id, "other").await;
     let mut proxy = exact(&w, "proxy.example");
-    proxy.inbound_proxy_protocol = ProxyProtoMode::V1Only;
+    proxy.inbound_proxy_protocol = ProxyProtoMode::V1;
     proxy.trusted_proxies = vec!["10.0.0.0/8".into()];
     let mut specific = exact(&w, "specific.example");
     specific.listen_ip_override = Some("1.1.1.2".into());

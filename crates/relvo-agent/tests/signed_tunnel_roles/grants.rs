@@ -1,7 +1,7 @@
 //! The factory in these tests only models authentication of the opaque grant.
 //! The panel signature, role checks, snapshot store and runtime are real.
 use super::*;
-use relvo_agent::runtime::{GrantAuthorization, GrantFactory};
+use relvo_agent::runtime::{GrantAccess, GrantAuthorization, GrantFactory, GrantProvider};
 use relvo_core::{CoreError, PeerGrantVerifier, VerifiedPeerGrant};
 use relvo_proto::SIGNED_GRANT_CAPABILITY as KEY;
 use relvo_transport::frame::{FLAG_HAS_GRANT, GrantAuth};
@@ -39,8 +39,22 @@ impl PeerGrantVerifier for Verifier {
     }
 }
 
-fn factory(expiry: i64) -> Arc<GrantFactory> {
-    Arc::new(move |epoch, local, spec| {
+impl GrantAccess for Verifier {
+    fn continuity(&self) -> Option<&[u8]> {
+        Some(b"fixture")
+    }
+}
+
+struct Fixture(i64);
+
+impl GrantProvider for Fixture {
+    fn authorize(
+        &mut self,
+        epoch: &str,
+        local: Uuid,
+        spec: &RuleSpec,
+    ) -> Result<GrantAuthorization, &'static str> {
+        let expiry = self.0;
         if epoch != "signed-role-tests"
             || spec.tunnel_assignment.as_ref().unwrap().recipient_node_id != local.to_string()
         {
@@ -54,12 +68,13 @@ fn factory(expiry: i64) -> Arc<GrantFactory> {
         };
         Ok(GrantAuthorization {
             verifier: Arc::new(Verifier(deadline)),
-            max_bytes_total: 4096,
-            rate_bps: 2048,
             expires_at_unix: deadline,
-            grant_expires_at_unix: expiry,
         })
-    })
+    }
+}
+
+fn factory(expiry: i64) -> Arc<GrantFactory> {
+    Arc::new(move |_| Box::new(Fixture(expiry)))
 }
 
 fn configured(
@@ -109,7 +124,8 @@ fn grant_rule(local: u128, envelope: u8, listen: u16) -> RuleSpec {
         },
         listen,
     );
-    spec.hops.truncate(1);
+    spec.pro_extensions.clear();
+    spec.hops[0].scheme = "tls".into();
     spec.hops[0].node_id = id(EXIT).to_string();
     spec.hops[0].grant_id = Some(id(GRANT).to_string());
     spec.hops[0].proof = Some(vec![9; 64]);
@@ -132,6 +148,7 @@ fn snapshot(key: &SigningKey, spec: RuleSpec, egress: bool) -> FullSnapshot {
 
 fn granted() -> RvFrameHeader {
     let mut header = frame(false);
+    header.plan = None;
     header.flags = FLAG_HAS_GRANT;
     header.grant = Some(GrantAuth {
         grant_id: id(GRANT),
@@ -196,7 +213,7 @@ async fn grant_cannot_be_omitted_substituted_or_used_outside_the_signed_tcp_edge
         |h| h.grant.as_mut().unwrap().grant_id = id(RULE),
         |h| h.grant.as_mut().unwrap().proof[0] ^= 1,
         |h| h.target = "app.example.test:8444".into(),
-        |h| h.remaining_hops = frame(true).remaining_hops,
+        |h| h.plan = Some([5; 16]),
         |h| h.cmd = FrameCmd::DiagThroughput,
         |h| h.cmd = FrameCmd::DiagEcho,
         |h| h.cmd = FrameCmd::UdpStream,
@@ -346,75 +363,6 @@ async fn disconnected_ingress_releases_listener_when_lease_expires() {
     assert!(!replay.changed);
     assert_eq!(replay.statuses[0].sync_state, i32::from(SyncState::Failed));
     drop(listener);
-    node.shutdown_and_flush().await.unwrap();
-}
-
-#[tokio::test]
-async fn retained_grant_checks_new_predecessors_and_releases_removed_peers() {
-    let key = generate_keypair().unwrap();
-    let dir = Temp::new();
-    let mut node = configured(&key, &dir.0, EXIT, Some(factory(now() + 3600)));
-    let mut view = snapshot(&key, grant_rule(EXIT, 1, 3041), true);
-    // Fill B's share with other grants. The original grant only charges A.
-    for i in 0..4096 {
-        let mut spec = view.rules[0].clone();
-        let mut policy = view.egress_policies[0].clone();
-        spec.rule_id = id(10000 + i).to_string();
-        policy.rule_id = spec.rule_id.clone();
-        spec.hops[0].grant_id = Some(id(20000 + i).to_string());
-        spec.tunnel_assignment
-            .as_mut()
-            .unwrap()
-            .predecessor_node_ids = vec![id(B).to_string()];
-        view.rules.push(spec);
-        view.egress_policies.push(policy);
-    }
-    view.snapshot_hash = full_snapshot_hash(&view).to_vec();
-    view.panel_signature = sign(&key, &view.snapshot_hash).to_vec();
-    let report = node.apply_full_snapshot(&view, now()).await.unwrap();
-    assert_eq!(report.statuses.len(), 4097);
-    assert!(
-        report
-            .statuses
-            .iter()
-            .all(|s| s.sync_state == i32::from(SyncState::Applied))
-    );
-
-    // Absent grants retain their budgets until expiry. Renewing one of B's
-    // grants is legal at the limit, adding B to another grant must fail.
-    for (version, index, peers, state) in [
-        (2, 1, vec![B], SyncState::Applied),
-        (3, 0, vec![A, B], SyncState::Failed),
-        (4, 1, vec![A], SyncState::Applied),
-        (5, 0, vec![A, B], SyncState::Applied),
-        (6, 1, vec![B], SyncState::Failed),
-    ] {
-        let mut spec = view.rules[index].clone();
-        spec.version = version;
-        spec.tunnel_assignment
-            .as_mut()
-            .unwrap()
-            .predecessor_node_ids = peers.into_iter().map(|peer| id(peer).to_string()).collect();
-        let report = node
-            .apply_full_snapshot(&snapshot(&key, spec, true), now())
-            .await
-            .unwrap();
-        assert_eq!(
-            report.statuses[0].sync_state,
-            i32::from(state),
-            "version {version}"
-        );
-        assert_eq!(
-            node.tunnel_policy().unwrap().egress_entry_count(),
-            usize::from(state == SyncState::Applied)
-        );
-        if state == SyncState::Failed {
-            assert_eq!(
-                report.statuses[0].error.as_ref().unwrap().message,
-                "grant accounting capacity reached"
-            );
-        }
-    }
     node.shutdown_and_flush().await.unwrap();
 }
 

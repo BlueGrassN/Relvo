@@ -122,6 +122,20 @@ describe('diag wire calls', () => {
     }
   });
 
+  it('sends only signed identifiers for the ingress check and validates both node identities', async () => {
+    const body = {rule_id:SEGMENT_REQ.rule_id,task_id:SEGMENT_REQ.task_id};
+    const check = () => diagApi.checkListener(NODE, body.rule_id, body.task_id);
+    const valid = {node_id:NODE,rule_id:body.rule_id,listening:true,reachable:false,latency_ms:0,checked_from_node_id:PROBER};
+    wire.handler = () => envelope(valid);
+    await expect(check()).resolves.toEqual(valid);
+    expect(wire.calls).toEqual([{method:'POST',url:'/api/v1/nodes/' + NODE + '/diag-listener',init:{body}}]);
+    for (const update of [{rule_id:NODE},{node_id:PROBER},{checked_from_node_id:NODE},
+      {latency_ms:-1},{reachable:'true'},{listening:null}]) {
+      wire.handler = () => envelope({...valid,...update});
+      await expect(check()).rejects.toThrow();
+    }
+  });
+
   it('triggerSegment POSTs the DTO to /nodes/{id}/diag-segment (node only in path)', async () => {
     wire.handler = () => envelope(receipt);
     await expect(diagApi.triggerSegment(NODE, SEGMENT_REQ)).resolves.toEqual(receipt);

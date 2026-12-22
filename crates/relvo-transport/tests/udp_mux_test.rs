@@ -12,14 +12,14 @@ fn header(cmd: FrameCmd) -> RvFrameHeader {
         hop_ttl: DEFAULT_HOP_TTL,
         rule_id: Uuid::from_u128(1),
         cmd,
-        remaining_hops: vec![],
+        plan: None,
         target: "example.test:53".into(),
         grant: None,
     }
 }
 
 #[tokio::test]
-async fn command_is_distinct_and_legacy_bytes_are_unchanged() {
+async fn udp_stream_and_udp_mux_have_distinct_command_bytes() {
     let mut old = vec![];
     write_header(&mut old, &header(FrameCmd::UdpStream))
         .await

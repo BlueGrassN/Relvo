@@ -45,6 +45,7 @@ fn signed_delta_batch_with_pro_extensions_roundtrips() {
             cluster_epoch: "epoch-1".to_owned(),
             base_version: 41,
             target_version: 42,
+            advance_row_versions: true,
             ops: vec![RuleDeltaOp {
                 op: Some(Op::Rule(rule)),
             }],
@@ -231,6 +232,10 @@ fn control_messages_roundtrip() {
         server_name: "node.example".into(),
         pinned_spki_sha256: "b".repeat(64),
         tunnel_credential: vec![5; 32],
+        protocol: "tcp".into(),
+        max_bytes: 65536,
+        bandwidth_bps: 1_000_000,
+        rule_id: String::new(),
     };
     let decoded =
         DiagThroughputRequest::decode(req.encode_to_vec().as_slice()).expect("diag decode");

@@ -36,7 +36,19 @@ impl Audience {
         let deleted =
             e.payload.get("action").and_then(serde_json::Value::as_str) == Some("deleted");
         Some(match e.event_type.as_str() {
-            "route.changed" | "route.status" | "route_reactivated" | "quota_alert"
+            "route.rate" => {
+                // Only an authenticated node's rule sample with a server-resolved
+                // owner is eligible. Recheck the winning tenant before delivery.
+                if e.actor_id != Some(id("node_id")?) {
+                    return None;
+                }
+                Self::Route(id("route_id")?, Some(id("workspace_id")?), false)
+            }
+            "route.changed"
+            | "route.status"
+            | "route.stage_changed"
+            | "route_reactivated"
+            | "quota_alert"
             | "quota_exceeded" => Self::Route(
                 id("route_id")?,
                 workspace()?,

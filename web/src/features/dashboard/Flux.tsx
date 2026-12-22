@@ -1,3 +1,4 @@
+import { useSiteName } from '../../app/siteIdentity';
 import { useTranslation } from 'react-i18next';
 import { useState, useRef, useEffect } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
@@ -6,6 +7,7 @@ import { flagUrl } from './StudioRanking';
 import { dashboardKeys } from './dashboardApi';
 import { validPair } from './designData';
 import { resumeRoute, suspendRoute } from '../routes/routesApi';
+import { canToggleRule } from '../routes/routeAccess';
 import { navButtonProps, type DesignDashboardProps, type DesignFrameProps, type DesignNode, type DesignRule } from './designModel';
 import './Flux.css';
 import {
@@ -24,6 +26,7 @@ import {
 } from 'lucide-react'
 
 export function FluxFrame({ go, open, page, dark, toggleTheme, nav, userName, children, zh }: DesignFrameProps) {
+  const siteName = useSiteName();
   const { t } = useTranslation('settings');
   const [mobile, show] = useState(false);
   const header = useRef<HTMLElement>(null);
@@ -50,8 +53,8 @@ export function FluxFrame({ go, open, page, dark, toggleTheme, nav, userName, ch
       onKeyDown={e => { if (e.key === 'Escape' && mobile) { show(false); menu.current?.focus(); } }}
       onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) show(false); }}>
       <div className="fx-frame">
-        <button className="fx-brand" onClick={() => { show(false); go('home'); }} aria-label="Relvo">
-          <Brand compact className="studio-mark" />Relvo
+        <button className="fx-brand" onClick={() => { show(false); go('home'); }} aria-label={siteName}>
+          <Brand compact className="studio-mark" /><span className="rv-sitename">{siteName}</span>
         </button>
         <nav id="rv-sidebar" className={mobile ? 'shown' : ''} aria-label={t('common:nav.menu')}>
           {nav.map(([k, label, Icon]) => <button key={k} type="button" {...navButtonProps(k, label, zh)}
@@ -296,7 +299,7 @@ function Rules({ rules, open, go, routeState, retry }: DesignDashboardProps) {
   const client = useQueryClient();
   const change = useMutation({
     mutationFn: (rule: DesignRule) => rule.enabled ? suspendRoute(rule.id) : resumeRoute(rule.id),
-    onSuccess: async () => {
+    onSettled: async () => {
       await Promise.all([client.invalidateQueries({ queryKey: dashboardKeys.routes }), client.invalidateQueries({ queryKey: ['routes'] })]);
     },
   });
@@ -323,7 +326,7 @@ function Rules({ rules, open, go, routeState, retry }: DesignDashboardProps) {
       <span className={r.enabled ? 'ok' : ''}>{r.enabled ? t('common:status.active') :
         r.lifecycle_state === 'suspended' ? t('common:status.paused') : t('dashboard.design.disabled')}</span>
       <button role="switch" aria-label={r.name} aria-checked={r.enabled}
-        disabled={change.isPending || (!r.enabled && r.lifecycle_state !== 'suspended')}
+        disabled={change.isPending || !canToggleRule(r)}
         onClick={() => change.mutate(r)} />
     </div>)}
   </div>;

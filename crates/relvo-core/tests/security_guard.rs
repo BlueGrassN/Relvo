@@ -74,7 +74,7 @@ fn header(target: impl Into<String>) -> RvFrameHeader {
         hop_ttl: 1,
         rule_id: RULE,
         cmd: FrameCmd::TcpConnect,
-        remaining_hops: Vec::new(),
+        plan: None,
         target: target.into(),
         grant: None,
     }

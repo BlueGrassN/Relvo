@@ -79,13 +79,9 @@ impl fmt::Debug for EnrollRequest {
 }
 
 /// Enroll response mirror of panel-core `dto::node::EnrollResponse`.
-/// Unknown fields are tolerated for forward compatibility (the
-/// panel DTO is the frozen side; this client mirrors its fields).
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnrollResponse {
-    /// Optional signed, node-scoped grant. Renewed on the mTLS control link.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_grant: Option<String>,
     pub node_id: Uuid,
     pub cert_pem: String,
     pub ca_bundle_pem: String,
@@ -98,8 +94,11 @@ pub struct EnrollResponse {
 
 /// Panel success envelope (`ApiResponse<T>`), for unwrapping.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Enveloped<T> {
     pub(super) data: T,
+    #[serde(rename = "request_id")]
+    _request_id: Option<String>,
 }
 /// Material persisted by a successful enrollment.
 pub struct PersistedIdentity {
@@ -153,7 +152,13 @@ struct CertState {
 pub struct EnrolledIdentity {
     pub node_id: Uuid,
     pub signing_key: SigningKey,
-    cert_state: RwLock<Arc<CertState>>,
+    cert_state: Arc<RwLock<Arc<CertState>>>,
+    pub(crate) connectivity: relvo_crypto::ca::MtlsConnectivity,
+    pub(super) renewal: std::sync::Mutex<()>,
+    pub(crate) inspection: std::sync::OnceLock<Arc<dyn crate::inspection::InspectionClient>>,
+    pub(crate) flow: std::sync::OnceLock<Arc<dyn crate::flow::FlowClient>>,
+    pub(crate) diagnostic_members: std::sync::OnceLock<Arc<dyn relvo_proto::diag::Members>>,
+    pub(crate) reports: Arc<RwLock<std::sync::Weak<crate::supervisor::LateBoundSink>>>,
     session_extension:
         std::sync::OnceLock<(&'static str, tokio::sync::watch::Sender<Option<Vec<u8>>>)>,
     pub agent_endpoints: Vec<String>,
@@ -182,6 +187,57 @@ impl fmt::Debug for EnrolledIdentity {
 }
 
 impl EnrolledIdentity {
+    /// Send bounded, extension-only notifications through this identity's
+    /// authenticated control session. No request handler or replay queue.
+    #[must_use]
+    pub fn report_sender(&self, key: &'static str) -> Arc<dyn Fn(Vec<u8>) + Send + Sync> {
+        let reports = self.reports.clone();
+        Arc::new(move |data| {
+            if key.is_empty() || key.len() > 128 || data.len() > 4096 {
+                return;
+            }
+            let current = reports
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .upgrade();
+            if let Some(sink) = current {
+                sink.send(relvo_proto::v1::ControlEnvelope {
+                    msg_id: Uuid::new_v4().to_string(),
+                    sent_at_unix: crate::conn::now_unix(),
+                    pro_extensions: [(key.to_owned(), data)].into(),
+                    ..Default::default()
+                });
+            }
+        })
+    }
+
+    pub fn set_inspection_client(
+        &self,
+        client: Arc<dyn crate::inspection::InspectionClient>,
+    ) -> Result<(), &'static str> {
+        self.inspection
+            .set(client)
+            .map_err(|_| "inspection client already installed")
+    }
+
+    pub fn set_diagnostic_members(
+        &self,
+        provider: Arc<dyn relvo_proto::diag::Members>,
+    ) -> Result<(), &'static str> {
+        self.diagnostic_members
+            .set(provider)
+            .map_err(|_| "diagnostic members already installed")
+    }
+
+    pub fn set_flow_client(
+        &self,
+        client: Arc<dyn crate::flow::FlowClient>,
+    ) -> Result<(), &'static str> {
+        self.flow
+            .set(client)
+            .map_err(|_| "flow client already installed")
+    }
+
     /// Receive edition-specific updates only over an authenticated control link.
     pub fn subscribe_session_extension(
         &self,
@@ -272,13 +328,60 @@ impl EnrolledIdentity {
             node_id,
             signing_key,
             session_extension: std::sync::OnceLock::new(),
-            cert_state: RwLock::new(Arc::new(CertState {
+            connectivity: relvo_crypto::ca::MtlsConnectivity::default(),
+            inspection: std::sync::OnceLock::new(),
+            flow: std::sync::OnceLock::new(),
+            diagnostic_members: std::sync::OnceLock::new(),
+            reports: Arc::default(),
+            renewal: std::sync::Mutex::new(()),
+            cert_state: Arc::new(RwLock::new(Arc::new(CertState {
                 certificate: Arc::new(certificate),
                 ca_bundle_pem: Arc::new(ca_bundle_pem),
                 serial_hex,
                 expires_at_unix,
-            })),
+            }))),
             agent_endpoints,
+        }
+    }
+
+    /// Read both halves of a single trust generation, including during
+    /// renewal. Never pair independent reads across a concurrent swap.
+    #[must_use]
+    pub fn credentials(&self) -> (Arc<NodeCertificate>, Arc<String>) {
+        let state = self.cert_state_snapshot();
+        (state.certificate.clone(), state.ca_bundle_pem.clone())
+    }
+
+    /// Mint a separate verifier for a transport on this identity's control link.
+    /// Other identities, even with the same CRL store, do not share its deadline.
+    #[must_use]
+    pub fn peer_policy(
+        &self,
+        crl: Arc<relvo_crypto::crl::CrlVerifier>,
+    ) -> relvo_crypto::ca::MtlsPeerPolicy {
+        self.connectivity.policy(crl)
+    }
+
+    /// Bind both private TLS and WSS to the atomic certificate cell.
+    /// The transport never needs a copy of the enrollment signing key.
+    pub fn tunnel_tls(
+        &self,
+        policy: &relvo_crypto::ca::MtlsPeerPolicy,
+    ) -> Result<relvo_transport::tls::TlsTransportModule, relvo_transport::TransportError> {
+        relvo_transport::tls::TlsTransportModule::renewing(policy, self.credential_reader())
+    }
+
+    /// Retain only the shared credential cell for transports that outlive
+    /// assembly. Both Arcs are stable until a validated renewal is published.
+    pub fn credential_reader(
+        &self,
+    ) -> impl Fn() -> (Arc<NodeCertificate>, Arc<String>) + Send + Sync + Clone + 'static {
+        let cell = self.cert_state.clone();
+        move || {
+            let state = cell
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (state.certificate.clone(), state.ca_bundle_pem.clone())
         }
     }
 
@@ -310,6 +413,17 @@ impl EnrolledIdentity {
     #[must_use]
     pub fn expires_at_unix(&self) -> i64 {
         self.cert_state_snapshot().expires_at_unix
+    }
+
+    /// Caller holds the renewal lock and has already persisted this bundle.
+    pub(super) fn swap_trust(&self, bundle: String) {
+        let current = self.cert_state_snapshot();
+        self.store_cert_state(Arc::new(CertState {
+            certificate: current.certificate.clone(),
+            serial_hex: current.serial_hex.clone(),
+            expires_at_unix: current.expires_at_unix,
+            ca_bundle_pem: Arc::new(bundle),
+        }));
     }
 
     /// Atomically swap in a validated renewal's cert material.

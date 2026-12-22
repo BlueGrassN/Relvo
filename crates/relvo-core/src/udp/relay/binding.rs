@@ -79,6 +79,11 @@ impl UdpRelay {
             addr = socket.local_addr()?;
             sockets.push(socket);
         }
+        if let Some(listener) = &config.guard.listener {
+            for socket in &sockets {
+                listener.configure_udp(socket)?;
+            }
+        }
         let relay = Self {
             sockets,
             routes,

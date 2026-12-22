@@ -30,7 +30,7 @@ const policy: QuotaPolicyResponse = {
   allowed_ingress_group_ids: ['group-a'], allowed_egress_group_ids: ['group-b'],
 };
 const grant: QuotaGrantResponse = {
-  id: 'grant/a', workspace_id: 'workspace-a', policy_id: policy.id, total_bytes: 1000, used_bytes: 300,
+  id: 'grant/a', workspace_id: 'workspace-a', read_only: false, policy_id: policy.id, total_bytes: 1000, used_bytes: 300,
 };
 const scope: GrantPolicyChoice = {
   key: 'admin', current: () => [], options: [], status: 'ready', ownsDraft: () => true, canWrite: () => true,
@@ -126,7 +126,7 @@ describe('quota writes against the panel contract', () => {
     },
   );
 
-  it.each([{ id: 'grant-b' }, { workspace_id: 'workspace-b' }, { policy_id: 'policy-b' }, { total_bytes: 2 }])(
+  it.each([{ id: 'grant-b' }, { workspace_id: 'workspace-b' }, { policy_id: 'policy-b' }, { total_bytes: 2 }, { read_only: true }, { read_only: undefined }])(
     'refuses a grant removal on changed fields %j', async (change) => {
       api.GET.mockResolvedValueOnce(ok({ ...grant, ...change }));
       await expect(removeGrant(grant, current)).rejects.toBeInstanceOf(QuotaChangedError);

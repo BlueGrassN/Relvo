@@ -33,6 +33,35 @@ fn intervals(
     Ok((periods, end))
 }
 
+pub(crate) fn route_reset(
+    id: Uuid,
+    previous: i64,
+    next: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> crate::traits::PanelEvent {
+    super::sweep::panel_event(
+        "route_counter_reset",
+        serde_json::json!({
+            "route_id":id, "previous_bytes":previous, "next_reset_at":next,
+        }),
+        now,
+    )
+}
+
+pub(crate) fn grant_reset(
+    id: Uuid,
+    next: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> crate::traits::PanelEvent {
+    super::sweep::panel_event(
+        "grant_counter_reset",
+        serde_json::json!({
+            "grant_id":id,"next_reset_at":next,
+        }),
+        now,
+    )
+}
+
 pub(crate) async fn close_route(
     db: &impl ConnectionTrait,
     id: Uuid,
@@ -121,6 +150,7 @@ async fn archive_grant(
             end_unix: Set(end),
             total_bytes: Set(grant.total_bytes),
             used_bytes: Set(if index == 0 { grant.used_bytes } else { 0 }),
+            expires_at: Set(grant.expires_at),
         })
         .collect::<Vec<_>>();
     for chunk in periods.chunks(200) {

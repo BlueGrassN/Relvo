@@ -46,6 +46,17 @@ impl Drop for Reservation {
     }
 }
 
+/// The current port of a moving listener may be disjoint from the
+/// requested range while its rollback port still overlaps.
+pub(super) fn active_ids() -> Vec<Uuid> {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .copied()
+        .collect()
+}
+
 pub(in crate::services::route) fn retained(existing: &[ExistingRoute]) -> Vec<ExistingRoute> {
     let entries = IN_FLIGHT
         .lock()

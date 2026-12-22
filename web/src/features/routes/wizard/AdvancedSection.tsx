@@ -8,7 +8,7 @@ const defaults = emptyRouteForm();
 const fields: (keyof RouteFormState)[] = [
   'inbound_proxy_protocol', 'outbound_proxy_protocol', 'trusted_proxies_text',
   'guard_block_port_25', 'guard_block_ssrf_private', 'guard_src_allow_text', 'guard_src_deny_text',
-  'guard_require_tls', 'guard_block_plain_http', 'guard_peek_timeout_ms',
+  'guard_require_tls', 'guard_block_plain_http', 'guard_reject_empty_sni', 'guard_allow_http_websocket', 'guard_peek_timeout_ms',
   'guard_max_concurrent_conns', 'guard_max_concurrent_per_ip', 'guard_sni_whitelist_text',
   'guard_sni_blacklist_text', 'guard_block_http_bittorrent',
   'rate_burst_bytes', 'rate_max_conns', 'bandwidth_up_bps', 'bandwidth_down_bps',

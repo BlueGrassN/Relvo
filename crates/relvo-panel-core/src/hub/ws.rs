@@ -30,6 +30,8 @@ use prost::Message as _;
 use relvo_proto::v1::ControlEnvelope;
 use tokio::sync::mpsc;
 
+mod traffic;
+
 use super::Hub;
 use crate::services::ca::control::ControlPeer;
 
@@ -186,6 +188,10 @@ async fn handle_socket(
         while let Ok(permit) = in_tx.reserve().await {
             match receiver.next().await {
                 Some(Ok(Message::Binary(bytes))) => {
+                    if !traffic::bounded(bytes.as_ref()) {
+                        tracing::warn!("agent sent malformed or oversized traffic frame; closing");
+                        break;
+                    }
                     let Ok(envelope) = ControlEnvelope::decode(bytes.as_ref()) else {
                         tracing::warn!("agent sent non-protobuf WS frame; closing");
                         break;

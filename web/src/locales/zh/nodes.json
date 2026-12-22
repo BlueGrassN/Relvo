@@ -1,5 +1,15 @@
 {
   "title": "节点管理",
+  "userRate": {
+    "title": "用户共享限速",
+    "user": "用户 ID",
+    "load": "读取限速",
+    "invalidId": "请填写完整的用户 UUID。",
+    "upload": "上行速率（bit/s）",
+    "download": "下行速率（bit/s）",
+    "hint": "此用户在该节点的所有入口规则共享限速。每个方向可填 8 的正整数倍，填 0 取消该方向的限制。",
+    "invalidRate": "请填写 0 或 8 的正整数倍。"
+  },
   "columns": {
     "name": "节点",
     "region": "区域 / 组",
@@ -13,6 +23,50 @@
     "usage": "本月流量",
     "configVersion": "配置版本",
     "actions": "操作"
+  },
+  "ports": {
+    "title": "可用端口",
+    "protocol": "协议",
+    "listenIp": "监听 IP",
+    "apply": "查询",
+    "changed": "请查询修改后的监听 IP，查看可用端口。",
+    "loading": "正在核对组内成员的端口…",
+    "denied": "查看端口需要节点和节点组的读取权限。",
+    "invalid": "请确认该组可作为入口，并填写不带端口的 IPv4 或 IPv6 地址。",
+    "error": "无法确认端口是否可用，请刷新重试。",
+    "emptyGroup": "此组暂无成员。添加成员后即可查看共同可用的端口。",
+    "emptyPool": "组内成员没有共同的端口范围。",
+    "members": "成员 {{members}} · 维护中 {{maintenance}} · 离线 {{offline}}",
+    "noService": "当前没有能提供服务的在线成员。",
+    "snapshot": "{{time}} 已按 {{ip}} 核对全部成员的端口分配记录，含备用节点。保存规则时会再次检查。",
+    "check": "查询端口号",
+    "full": "当前协议和监听 IP 下没有可用端口。",
+    "available": "可手动指定",
+    "automatic": "可自动分配",
+    "pool": "共同端口池",
+    "reserved": "已保留",
+    "occupied": "已占用",
+    "explanation": "自动分配会跳过 1–1023 和 32768–60999。进度条表示各自占共同端口池的比例。已保留和已占用的端口可能重叠。",
+    "lookup": {
+      "invalid": "请输入 1 到 65535 之间的端口号。",
+      "outside": "不在共同端口池内",
+      "both": "已保留且已占用",
+      "reserved": "已保留",
+      "occupied": "已占用",
+      "unavailable": "不可分配",
+      "manual": "仅可手动指定",
+      "automatic": "可手动指定或自动分配"
+    }
+  },
+  "sources": {
+    "title": "来源网络",
+    "hint": "每行填写一个 IP 或 CIDR，每份名单最多 128 项。若节点组和规则都配置了允许名单，来源必须同时匹配。任何一方拒绝都将阻止访问。空名单不增加限制。",
+    "allow": "允许的来源",
+    "deny": "拒绝的来源",
+    "loading": "正在读取当前来源网络…",
+    "error": "无法确认策略，请检查地址格式与操作权限。",
+    "conflict": "其他管理员已调整策略，请重新加载后再编辑。",
+    "reload": "重新加载已保存策略"
   },
   "actions": {
     "install": "安装",
@@ -70,11 +124,11 @@
   },
   "billing": {
     "direction": {
-      "nic_tx_only": "仅统计网卡上行",
-      "nic_max_rx_tx": "网卡上下行取最大值",
-      "nic_bidir_rx_plus_tx": "网卡上下行相加"
+      "nic_tx_only": "仅统计发送量",
+      "nic_max_rx_tx": "接收与发送取大值",
+      "nic_bidir_rx_plus_tx": "接收与发送相加"
     },
-    "directionLabel": "计费口径（网卡）",
+    "directionLabel": "转发流量计费口径",
     "limit": "月流量上限（字节）",
     "resetDay": "月结日（1–28）",
     "timezone": "计费时区（IANA）",
@@ -83,7 +137,7 @@
     "ofLimit": "占上限",
     "exhausted": "流量已用尽",
     "unlimited": "不限流量",
-    "wire": "网卡原始流量",
+    "wire": "节点转发流量",
     "counted": "计费流量",
     "limitHint": "留空不限流量，填 0 表示已耗尽。1 GiB = 1073741824 字节。"
   },
@@ -150,6 +204,7 @@
     "natJsonInvalid": "NAT 映射不是合法 JSON",
     "natShapeInvalid": "NAT 映射须为 JSON 对象或数组",
     "expiresInvalid": "到期时间格式不正确",
+    "bpsNonnegative": "请输入非负整数，10000 表示 1 倍，0 表示免费。",
     "bpsPositive": "请输入正整数，10000 表示 1 倍",
     "weightPositive": "成员权重必须为大于 0 的整数",
     "priorityInvalid": "优先级须为整数",
@@ -176,8 +231,8 @@
     "percent": "{{percent}}%"
   },
   "setup": {
-    "extra": "其他单跳监听（可选）",
-    "extraHint": "两端均需支持所选传输。填入出口节点上已配置的监听端口，沿用上方地址。请检查本机监听和防火墙，面板只登记地址。清空端口将停用相关线路。",
+    "extra": "其他隧道监听（可选）",
+    "extraHint": "两端均需支持所选传输。填入本节点上已配置的独立监听端口，沿用上方地址。请检查本机监听和防火墙，面板只登记地址。清空端口将停用相关线路。",
     "optionalPort": "留空不启用",
     "invalidPort": "使用 1 至 65535 的整数，不能使用 25 或与同协议监听重复。",
     "usePublic": "也用作客户连接地址",
@@ -254,6 +309,8 @@
     "registered": "节点已完成注册，正在等待 Agent 直连 {{address}}。"
   },
   "groups": {
+    "free": "FREE 0x",
+    "confirmFree": "FREE 0x 会使使用该倍率的规则可能不扣减流量，影响当前分组的用户。确认保存零倍率？",
     "title": "节点分组",
     "createTitle": "新建分组",
     "editTitle": "编辑分组",

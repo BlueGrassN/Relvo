@@ -79,7 +79,7 @@ impl TargetSelector for Guarded {
             if !self.current.borrow().live_ingress(rule, grant) {
                 return Err(denied());
             }
-            let route = self.inner.select_route(rule, ctx).await?;
+            let mut route = self.inner.select_route(rule, ctx).await?;
             let allowed = route.rule_id == self.expected.rule_id
                 && route.hops == self.expected.hops
                 && route
@@ -102,6 +102,12 @@ impl TargetSelector for Guarded {
                 }
                 return Err(denied());
             }
+            let presentation = route
+                .hops
+                .first_mut()
+                .and_then(|hop| hop.grant.as_mut())
+                .ok_or_else(denied)?;
+            self.current.borrow().present(rule, presentation)?;
             Ok(route)
         })
     }

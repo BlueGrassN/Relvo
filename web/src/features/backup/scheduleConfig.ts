@@ -48,7 +48,23 @@ function splitRoute<T extends { configured: boolean }>({ configured, ...route }:
 }
 const flags = { configured: z.boolean(), enabled: z.boolean() };
 const optionalText = z.string().optional();
+const SINKS = ['telegram', 's3', 'webdav'] as const;
+const recipients = z.array(z.enum(SINKS)).max(SINKS.length);
+const lastRun = z.object({
+  finished_at_unix: z.number().int().positive().max(253402300799),
+  outcome: z.enum(['completed', 'config_failed', 'export_failed', 'delivery_failed']),
+  pushed: recipients,
+  failed_sinks: recipients,
+}).refine(({ outcome, pushed, failed_sinks }) => {
+  const targets = [...pushed, ...failed_sinks];
+  if (new Set(targets).size !== targets.length) return false;
+  if (outcome === 'delivery_failed') return failed_sinks.length > 0;
+  return outcome === 'completed' ? !failed_sinks.length : !targets.length;
+});
+
 export const backupConfigView = z.object({
+  // Presentation only. A malformed result must never disable schedule repair.
+  last_run: lastRun.optional().catch(undefined),
   has_backup_passphrase: z.boolean(),
   scheduler: z.object({
     interval_secs: z.number().int().min(INTERVAL_RANGE.min).max(INTERVAL_RANGE.max),
@@ -99,7 +115,6 @@ export function buildScheduleSave(
 
 export type ScheduleSecrets = { passphrase: string; bot_token: string; secret_access_key: string; password: string };
 
-const SINKS = ['telegram', 's3', 'webdav'] as const;
 const hasText = (value: string) => /[^\p{White_Space}]/u.test(value); // Rust str::trim whitespace.
 
 function publicTargetPresent(view: BackupConfigView, sink: BackupSinkId): boolean {

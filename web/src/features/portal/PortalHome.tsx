@@ -1,10 +1,10 @@
-import { useInRouterContext, useSearchParams } from 'react-router';
+import { Link, useInRouterContext } from 'react-router';
 import { NetworkIllustration } from '../dashboard/NetworkIllustration';
 import { ChevronDown, Search, Waypoints } from 'lucide-react';
 import { QuotaJump } from '../routes/QuotaJump';
 import { CopyNotice, RuleState, RuleTraffic } from '../routes/RuleDisplay';
 import './portal.css';
-import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { usePanelEvents } from '@/app/PanelEvents';
@@ -12,10 +12,11 @@ import { useSession } from '@/features/auth/useSession';
 import { PortalAnnouncements } from './PortalAnnouncements';
 import { PortalQuota } from './PortalQuota';
 import { useMemberIngress, usePortalRoutes } from './usePortalRoutes';
-import { PersonalRouteContext } from './personalRoutes';
-import { managedTerms } from '../routes/quotaLifecycle';
+import { PortalExtensionContext } from './extensions';
 import { usePortalQuota } from './usePortalQuota';
-import { PortalSyncHistory, createPortalSyncHistory } from './PortalSyncHistory';
+import { RouteRates } from '../routes/RouteLive';
+import { downloadPortTable, OpenFromOverview, useWorkspacePorts } from './portalActions';
+import { PortalSyncHistory, createPortalSyncHistory, useSyncRefresh } from './PortalSyncHistory';
 import { isPortalSessionCurrent, portalReadKeys, subscribePortalRefresh } from './portalEvents';
 import { RouteWizard, useRouteGroups } from '../routes/RouteWizard';
 import { listenPorts } from '../routes/billing';
@@ -31,39 +32,6 @@ import {
 const MAX_PAGE = 0xffff_ffff; // PageQuery.page is a u32.
 const secondaryButton = 'rv-btn';
 
-function downloadPortTable(rows: RouteResponse[], addresses: Map<string, string | null>): void {
-  const lines = rows.map((r) => {
-    const addr = addresses.get(r.id) ?? '';
-    const port = listenPorts(r);
-    return [r.remark, addr, port, r.protocol, r.lifecycle_state].join('\t');
-  });
-  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'relvo-ports.txt';
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-function OpenFromOverview({ start }: { start: () => void }) {
-  const [query, setQuery] = useSearchParams();
-  const handled = useRef(false);
-  useEffect(() => {
-    if (query.get('create') !== '1') {
-      handled.current = false;
-      return;
-    }
-    if (handled.current) return;
-    handled.current = true;
-    const next = new URLSearchParams(query);
-    next.delete('create');
-    setQuery(next, { replace: true });
-    start();
-  }, [query, setQuery, start]);
-  return null;
-}
-
 /**
  * The portal shows only routes in the session tenant's workspace.
  * It offers a simplified creation wizard, balance and usage from quota
@@ -76,7 +44,7 @@ export function PortalHome() {
   const { t, i18n } = useTranslation('routes');
   const { t: tb } = useTranslation('billing');
   const session = useSession();
-  const PersonalRoute = useContext(PersonalRouteContext);
+  const extension = useContext(PortalExtensionContext);
   const routed = useInRouterContext();
   const { me, status } = session;
   const { subscribe } = usePanelEvents();
@@ -172,6 +140,7 @@ export function PortalHome() {
     [rows, groups, nodes],
   );
 
+  const bulk = useWorkspacePorts(workspaceId, view, ownsView, listReady && !q && lastPage > 1 && !session.error);
   const historyScope = listReady ? viewScope ?? null : null;
   const visibleHistory = selection && selection.scope === historyScope
     && rows.some((r) => r.id === selection.routeId && r.workspace_id === workspaceId)
@@ -180,6 +149,8 @@ export function PortalHome() {
   // Hide immediately on a scope/row change and drop the exact old request
   // so going back to the same workspace or rule still requires a new click.
   const discardedRequest = selection && !visibleHistory ? selection.requestId : null;
+  const openRule = visibleHistory?.routeId;
+  useSyncRefresh(syncHistory, openRule, historyScope, userId, workspaceId);
   useLayoutEffect(() => {
     if (discardedRequest) syncHistory.close(discardedRequest);
   }, [discardedRequest, syncHistory]);
@@ -196,9 +167,10 @@ export function PortalHome() {
   }
 
   const emptyWorkspace = wholeWorkspace && !rows.length;
-  const hasPlan = grants.kind === 'ready' && grants.items.some(grant => managedTerms(grant));
-  const personal = !canCreate && !session.error && me?.role === 'user' && PersonalRoute
-    && (hasPlan || (emptyWorkspace && (grants.kind === 'empty' || grants.kind === 'ready')));
+  const extras = !session.error && me?.role === 'user' ? extension : undefined;
+  const Summary = extras?.Summary;
+  const action = extras?.actions?.({ canCreate, emptyWorkspace, grants });
+  const Action = action?.View;
   const onSaved = (rule: RouteResponse) => {
     const current = committedView.current;
     if (!current || current.routes.scope !== scope
@@ -256,11 +228,10 @@ export function PortalHome() {
         </div>
       </div>
       {copyMessage ? <CopyNotice key={copyMessage} message={copyMessage} /> : null}
-      {personal && PersonalRoute && (
-        <PersonalRoute key={JSON.stringify([scope.userId, scope.workspaceId])} userId={scope.userId}
-          workspaceId={scope.workspaceId} hasPlan={hasPlan} onSaved={onSaved} />
-      )}
       <PortalAnnouncements userId={scope.userId} workspaceId={scope.workspaceId} />
+      {Summary && <Summary key={scope.userId + scope.workspaceId} userId={scope.userId} workspaceId={scope.workspaceId} />}
+      {Action && <Action key={scope.userId + scope.workspaceId} userId={scope.userId}
+        workspaceId={scope.workspaceId} onSaved={onSaved} />}
 
       <div className="pt-layout">
         <section aria-label={t('portal.myRoutes')} className="rv-card pt-rules">
@@ -307,9 +278,11 @@ export function PortalHome() {
                   }}>
                   {t(wholeWorkspace ? 'portal.exportPorts' : 'portal.pagination.exportPage')}
                 </button>
+                {bulk.actions}
               </div>
             </details>
           </div>
+          {bulk.notice}
           {q ? <p className="text-xs text-muted-foreground">{t('portal.search.applied')} <bdi className="break-all">{q}</bdi></p> : null}
           {!data && !listError ? (
             <p role="status" className="text-xs text-muted-foreground">{t(resultMessages + '.loading', { page: pageNumber })}</p>
@@ -322,8 +295,8 @@ export function PortalHome() {
           {data && !unavailable && data.total === 0 ? (
             <div className="rv-empty pt-empty">
               {!q && <NetworkIllustration />}
-              {(q || !personal || hasPlan) && (
-                <h2>{t(q ? 'portal.search.empty' : personal || (inventory && canCreate) ? 'portal.empty' : 'portal.askAdmin')}</h2>
+              {(q || !action?.replacesEmpty) && (
+                <h2>{t(q ? 'portal.search.empty' : Action || (inventory && canCreate) ? 'portal.empty' : 'portal.askAdmin')}</h2>
               )}
             </div>
           ) : null}
@@ -373,6 +346,12 @@ export function PortalHome() {
                       </button>
                     ) : null}
                   </div>
+                  {openHistory && workspaceId ? (
+                    <RouteRates key={workspaceId + r.id} routeId={r.id} workspace={workspaceId} />
+                  ) : null}
+                  {openHistory && routed && me?.scopes?.includes('diag:run') && (
+                    <Link className="rv-btn text-xs" to={'/diag?rule_id=' + encodeURIComponent(r.id)}>{t('drawer.diagnose')}</Link>
+                  )}
                   {openHistory ? (
                     <PortalSyncHistory id={historyId} snapshot={openHistory.snapshot}
                       onRefresh={() => { if (ownsView()) syncHistory.refresh(openHistory.requestId); }} />

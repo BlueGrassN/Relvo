@@ -34,6 +34,15 @@ pub const DEFAULT_ALERT_TG_BOT_TOKEN_ENV: &str = "RELVO_ALERT_TG_BOT_TOKEN";
 /// bearer secret (runtime secret; see `alert_webhook_secret_env`).
 pub const DEFAULT_ALERT_WEBHOOK_SECRET_ENV: &str = "RELVO_ALERT_WEBHOOK_SECRET";
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub enum AcmeChallenge {
+    #[default]
+    #[serde(rename = "http-01")]
+    Http01,
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+}
+
 /// ACME automation settings (optional, default off).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -42,8 +51,9 @@ pub struct AcmeConfig {
     /// startup; see `acme.rs` for the (deferred-provisioning)
     /// disposition of the actual order flow.
     pub enabled: bool,
-    /// Dedicated HTTP-01 challenge-only socket. Defaults to the application
-    /// bind IP on port 80, never to the TLS application socket.
+    pub challenge: AcmeChallenge,
+    /// HTTP-01 defaults to the bind IP on port 80. TLS-ALPN-01 defaults
+    /// to the HTTPS socket, with an optional separate forwarded listener.
     pub challenge_listen: Option<SocketAddr>,
     /// DNS names the certificate must cover.
     pub domains: Vec<String>,
@@ -79,7 +89,8 @@ pub struct Config {
     pub secret_dir: Option<PathBuf>,
     /// Public web origin for installation and enrollment.
     pub panel_domain: String,
-    /// Optional advertised address for an explicit private bind.
+    /// Ordered WSS addresses for an explicit private bind. Each advertised
+    /// address must route to the same end-to-end mTLS listener.
     /// The web-configured database setting takes precedence.
     pub agent_endpoints: Vec<String>,
     /// Email created by first-run bootstrap when the user table
@@ -206,7 +217,7 @@ impl Config {
             validate_secret_base_path(previous)?;
         }
         if let Some(addr) = self.private_control_listen {
-            self.private_control_endpoint(addr)?;
+            self.private_control_endpoints(addr)?;
         } else if !self.agent_endpoints.is_empty() {
             anyhow::bail!("agent_endpoints requires an explicit private_control_listen");
         }
@@ -341,6 +352,19 @@ impl Config {
             self.alert_webhook_secret_env.as_deref(),
             DEFAULT_ALERT_WEBHOOK_SECRET_ENV,
         )
+    }
+
+    /// Inject the same process-local secrets used by the event subscriber.
+    pub fn alert_runtime(
+        &self,
+    ) -> axum::Extension<std::sync::Arc<relvo_panel_core::routes::sessions::alerts::AlertRuntime>>
+    {
+        axum::Extension(std::sync::Arc::new(
+            relvo_panel_core::routes::sessions::alerts::AlertRuntime::new(
+                self.alert_tg_bot_token(),
+                self.alert_webhook_secret(),
+            ),
+        ))
     }
 
     fn alert_secret_from_env(

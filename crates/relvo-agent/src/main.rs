@@ -55,12 +55,15 @@ Usage: relvo-agent [--self-test [--config <file>] | --version | --help |
 
 Modes:
   --config <file>        default runpath (supervisor data plane)
+  --low-memory           reduce buffers and worker count (automatic at <= 256 MiB)
   enroll ...             enroll a fresh identity using a token read from stdin
   --self-test            staged-binary preflight; exit 0 iff healthy
+  source-log <node-id>   show the local short-lived source log (opt-in, Linux)
   --version              print `relvo-agent <version>`
   --relvo-watchdog ...   watchdog health/rollback loop (updater-internal)
   service ...            native service lifecycle (root for mutating ops)
-  service upgrade ...    local signed upgrade of the running systemd agent (root)
+  service upgrade ...    local signed upgrade of the running agent service (root)
+  service authorize-upgrade --config <file> --task <task.pb>  approve one signed push as root
   --help                 this text
 ";
 
@@ -70,6 +73,7 @@ Modes:
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mode {
     Run(Option<PathBuf>),
+    LowMemory(PathBuf),
     Enroll(PathBuf),
     SelfTest(Option<PathBuf>),
     Version,
@@ -83,6 +87,15 @@ enum Mode {
 fn parse_args(args: &[String]) -> Result<Mode, ()> {
     match args {
         [] => Ok(Mode::Run(None)),
+        [flag, tail @ ..] | [tail @ .., flag] if flag == "--low-memory" => {
+            if !matches!(tail.len(), 1 | 2) || tail.iter().any(|v| v == "--low-memory") {
+                return Err(());
+            }
+            match parse_args(tail)? {
+                Mode::Run(Some(path)) => Ok(Mode::LowMemory(path)),
+                _ => Err(()),
+            }
+        }
         [mode, config, path, token]
             if mode == "enroll"
                 && config == "--config"
@@ -127,6 +140,9 @@ fn main() -> ExitCode {
     let _ = relvo_sys_io::ignore_sigpipe();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(status) = relvo_agent::source_audit::command(&args) {
+        return status;
+    }
     match parse_args(&args) {
         Err(()) => {
             eprint!("error: invalid arguments\n{USAGE}");
@@ -148,7 +164,8 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        Ok(Mode::Run(config)) => run_mode(config),
+        Ok(Mode::Run(config)) => run_mode(config, false),
+        Ok(Mode::LowMemory(path)) => run_mode(Some(path), true),
         Ok(Mode::Enroll(config)) => relvo_agent::enroll_cli::run(&config),
         Ok(Mode::Watchdog(tail)) => run_watchdog_mode(&tail),
         Ok(Mode::Service(cmd)) => run_service_mode(cmd),
@@ -159,7 +176,7 @@ fn main() -> ExitCode {
 /// [`relvo_agent::supervisor::run`]. `--config` is required (no
 /// default-path resolution exists in `config.rs`); absence is a
 /// usage error (exit 2), never a silent success.
-fn run_mode(config: Option<PathBuf>) -> ExitCode {
+fn run_mode(config: Option<PathBuf>, force_low: bool) -> ExitCode {
     use tracing_subscriber::layer::SubscriberExt as _;
     let Some(config_path) = config else {
         eprint!("error: --config <file> is required for the default runpath\n{USAGE}");
@@ -192,10 +209,7 @@ fn run_mode(config: Option<PathBuf>) -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match relvo_sys_io::memory::runtime(force_low) {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("error: could not build tokio runtime: {error}");
@@ -269,37 +283,30 @@ async fn assemble_and_run(config_path: &Path) -> Result<(), String> {
     // and the wire-CRL apply target all observe this exact `Arc`,
     // so a wire-applied revocation is visible to every mint.
     let crl_verifier = Arc::new(relvo_crypto::crl::CrlVerifier::new(panel_key));
-    let policy = Arc::new(relvo_crypto::ca::MtlsPeerPolicy::new(Arc::clone(
-        &crl_verifier,
-    )));
-    let factory_identity = identity.clone();
-    let factory_policy = policy.clone();
+    let policy = identity.peer_policy(Arc::clone(&crl_verifier));
+    // A long-lived listener and a cached dialer must both observe renewals,
+    // even if no snapshot changes or control reconnects occur for weeks.
+    let tls = identity
+        .tunnel_tls(&policy)
+        .map_err(|error| error.to_string())?;
+    let wss = relvo_transport::wss::WssTransportModule::new(tls.clone(), "/")
+        .map_err(|error| error.to_string())?;
     let tunnel_factory: relvo_agent::runtime::TunnelFactory = Arc::new(move || {
-        // Re-read per mint: silent renewal swaps the identity
-        // cell, and each factory call must build from the
-        // currently-live certificate/CA pair.
-        let ca_bundle_pem = factory_identity.ca_bundle_pem();
-        let certificate = factory_identity.certificate();
-        let tls = relvo_transport::tls::TlsTransportModule::new(
-            &factory_policy,
-            ca_bundle_pem.as_str(),
-            &certificate,
-        )
-        .ok()?;
-        let wss = relvo_transport::wss::WssTransportModule::new(tls.clone(), "/").ok()?;
         let mut registry = relvo_transport::registry::TransportRegistry::new();
-        registry.register_private(tls, wss);
-        relvo_core::dns::DnsResolver::new()
-            .ok()
-            .map(|dns| (registry, dns))
+        registry.register_private(tls.clone(), wss.clone());
+        Some((registry, relvo_core::dns::DnsResolver::deferred_system()))
     });
+    let tunnel_factory =
+        agent_config
+            .websockets
+            .install(&base, &identity, &policy, tunnel_factory)?;
     let transports = match tunnel_factory() {
         Some((registry, _dns)) => Arc::new(registry),
         None => {
             return Err("could not build transport registry from enrolled identity".to_owned());
         }
     };
-    let pipes = Arc::new(relvo_sys_io::PipePool::new(2048, 64 * 1024));
+    let pipes = Arc::new(relvo_sys_io::memory::agent_pipes());
     let cfg = relvo_agent::supervisor::SupervisorConfig {
         agent_config,
         identity,
@@ -354,6 +361,13 @@ mod tests {
     #[test]
     fn parse_documented_shapes() {
         assert_eq!(parse_args(&[]).unwrap(), Mode::Run(None));
+        for args in [
+            v(&["--low-memory", "--config", "agent.toml"]),
+            v(&["--config=agent.toml", "--low-memory"]),
+        ] {
+            assert_eq!(parse_args(&args), Ok(Mode::LowMemory("agent.toml".into())));
+        }
+        assert!(parse_args(&v(&["--low-memory", "--version"])).is_err());
         assert_eq!(
             parse_args(&v(&["enroll", "--config", "agent.toml", "--token-stdin"])).unwrap(),
             Mode::Enroll("agent.toml".into())

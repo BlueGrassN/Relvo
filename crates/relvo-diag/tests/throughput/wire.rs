@@ -251,7 +251,7 @@ async fn denied_before_io(
 
 #[tokio::test]
 async fn responder_requires_local_approval_matching_the_peer_and_whole_rv_header() {
-    use relvo_transport::frame::{GrantAuth, NextHopSpec};
+    use relvo_transport::frame::GrantAuth;
     let route = route();
     let node = Node::default();
     let scope = node.scope(&route, AuthenticatedLeg::Incoming(peer()));
@@ -264,12 +264,7 @@ async fn responder_requires_local_approval_matching_the_peer_and_whole_rv_header
             2 => header.rule_id = OTHER.parse().unwrap(),
             3 => header.flags = 1,
             4 => header.target.push('x'),
-            5 => header.remaining_hops.push(NextHopSpec {
-                next_node_id: OTHER.parse().unwrap(),
-                scheme_code: 2,
-                endpoint: "other.invalid".into(),
-                via_endpoint: None,
-            }),
+            5 => header.plan = Some([5; 16]),
             _ => {
                 header.grant = Some(GrantAuth {
                     grant_id: ok.rule_id,

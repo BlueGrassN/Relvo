@@ -70,7 +70,22 @@ pub enum BootstrapOutcome {
     CreatedWithRandomPassword(relvo_crypto::Zeroizing<String>),
 }
 
+/// A trusted embedding can require additional proof or select a narrower
+/// workspace before session issuance. Called inside the issuance transaction,
+/// after verifying the current account. Never perform network I/O here.
+#[async_trait::async_trait]
+pub trait LoginPolicy: Send + Sync {
+    async fn check(
+        &self,
+        tx: &sea_orm::DatabaseTransaction,
+        subject: &mut AuthSubject,
+        account: &user::Model,
+        client_ip: IpAddr,
+    ) -> Result<(), ApiError>;
+}
+
 pub struct AuthService {
+    policy: Option<Arc<dyn LoginPolicy>>,
     db: DatabaseConnection,
     sessions: Arc<SessionStore>,
     limiter: Arc<LoginLimiter>,
@@ -79,6 +94,7 @@ pub struct AuthService {
 impl fmt::Debug for AuthService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthService")
+            .field("has_login_policy", &self.policy.is_some())
             .field("db", &"[REDACTED]")
             .field("sessions", &self.sessions)
             .field("limiter", &self.limiter)
@@ -94,6 +110,7 @@ impl AuthService {
         limiter: Arc<LoginLimiter>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            policy: None,
             db,
             sessions,
             limiter,
@@ -110,7 +127,12 @@ impl AuthService {
             .login_limiter
             .clone()
             .ok_or_else(|| ApiError::internal("login limiter not configured"))?;
-        Ok(Self::new(state.db.clone(), sessions, limiter))
+        Ok(Arc::new(Self {
+            db: state.db.clone(),
+            sessions,
+            limiter,
+            policy: state.login_policy.clone(),
+        }))
     }
 
     #[must_use]
@@ -131,11 +153,22 @@ impl AuthService {
         let account = self
             .verify_credentials(email, password, client_ip, None)
             .await?;
-        if let Some(old) = presented_token {
-            self.sessions.revoke(old).await?;
-        }
+        self.finish_login(&account, client_ip, presented_token, self.policy.as_deref())
+            .await
+    }
+
+    /// Complete an authenticated login using the current account snapshot.
+    /// Embeddings must verify their proof before calling this method, or in
+    /// the supplied transaction policy.
+    pub async fn finish_login(
+        &self,
+        account: &user::Model,
+        client_ip: IpAddr,
+        presented_token: Option<&str>,
+        policy: Option<&dyn LoginPolicy>,
+    ) -> Result<LoginOutcome, ApiError> {
         let tenant_id = self.first_workspace_id(account.id).await?;
-        let subject = AuthSubject {
+        let mut subject = AuthSubject {
             user_id: account.id,
             role: account.role.clone(),
             tenant_id,
@@ -144,7 +177,13 @@ impl AuthService {
         };
         let created = self
             .sessions
-            .create_for_login(&subject, &account.password_hash)
+            .create_for_login(
+                &mut subject,
+                &account.password_hash,
+                client_ip,
+                presented_token,
+                policy,
+            )
             .await?;
         tracing::info!(user_id = %subject.user_id, client_ip = %client_ip, outcome = "login_succeeded", "login succeeded");
         Ok(LoginOutcome {

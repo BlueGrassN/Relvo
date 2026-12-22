@@ -1,10 +1,6 @@
 #[tokio::test]
 async fn trusted_proxy_preserves_coalesced_payload_and_both_half_closes() {
     let (receiver, route) = tunnel().await;
-    let mut relay = hop("relay.invalid:8433".to_owned());
-    relay.via_endpoint = Some("leased-line.invalid:9443".to_owned());
-    let mut route = route;
-    route.hops.push(relay.clone());
     let guard = Arc::new(GuardModule::new(
         SourceIpPolicy::parse(&["192.0.2.3"], &[]).unwrap(),
         NonZeroU32::new(1),
@@ -29,11 +25,7 @@ async fn trusted_proxy_preserves_coalesced_payload_and_both_half_closes() {
         .unwrap()
         .unwrap();
     assert_eq!(frame.target, format!("{DOMAIN}:443"));
-    assert_eq!(frame.remaining_hops.len(), 1);
-    assert_eq!(frame.remaining_hops[0].next_node_id, relay.node_id);
-    assert_eq!(frame.remaining_hops[0].scheme_code, 1);
-    assert_eq!(frame.remaining_hops[0].endpoint, relay.endpoint);
-    assert_eq!(frame.remaining_hops[0].via_endpoint, relay.via_endpoint);
+    assert!(frame.plan.is_none());
     client.write_all(b" second").await.unwrap();
     client.shutdown().await.unwrap();
     let mut payload = Vec::new();
@@ -354,7 +346,7 @@ async fn pre_dial_peek_holds_permit_and_admission_does_not_wait_for_payload() {
             .unwrap();
         assert!(matches!(
             timeout(admission_wait, finish(rejected)).await.unwrap(),
-            Err(CoreError::PolicyDenied(reason)) if reason.contains("192.0.2.9")
+            Err(CoreError::PolicyDenied(reason)) if reason == "source denied by policy"
         ));
         assert_eq!(guard.active_connections(), 0);
     }

@@ -139,9 +139,9 @@ pub async fn prepare_tls(
         let source = match (&config.tls_cert_path, &config.tls_key_path) {
             (Some(cert), Some(key)) => {
                 let names = config.tls_name()?.into_iter().collect::<Vec<_>>();
-                Some(TlsSource::Static(server::tls_server_config_for_names(
-                    cert, key, &names,
-                )?))
+                Some(TlsSource::Manual(LiveCertificate::new(
+                    server::tls_server_identity(cert, key, &names)?,
+                )))
             }
             (None, None) => None,
             _ => anyhow::bail!("tls_cert_path and tls_key_path must be set together"),
@@ -173,7 +173,15 @@ pub async fn prepare_tls(
     };
     let live = LiveCertificate::new(identity);
     Ok(PreparedTls {
-        source: Some(TlsSource::Acme(live.clone())),
+        source: Some(
+            if config.acme.challenge == crate::config::AcmeChallenge::TlsAlpn01
+                && config.challenge_listener()? == config.listen
+            {
+                TlsSource::Alpn(Some(live.clone()), challenges.clone())
+            } else {
+                TlsSource::Acme(live.clone())
+            },
+        ),
         control: None,
         renewal: Some(Renewal {
             config: config.clone(),
@@ -191,6 +199,65 @@ async fn provision_acme_material(
     renew_after: Option<i64>,
 ) -> anyhow::Result<TlsIdentity> {
     let address = config.challenge_listener()?;
+    provision_on(
+        &config.acme,
+        address,
+        cert_dir,
+        challenges,
+        renew_after,
+        address == config.listen,
+    )
+    .await
+}
+
+/// Order with a dedicated, temporary validation listener. Dropping this
+/// future releases the port and discards any pending validation answers.
+pub async fn provision_dedicated(
+    config: &crate::config::AcmeConfig,
+    address: std::net::SocketAddr,
+    cert_dir: &Path,
+    renew_after: Option<i64>,
+) -> anyhow::Result<TlsIdentity> {
+    let challenges = Arc::new(acme::ChallengeStore::new());
+    provision_on(config, address, cert_dir, &challenges, renew_after, false).await
+}
+
+async fn provision_on(
+    config: &crate::config::AcmeConfig,
+    address: std::net::SocketAddr,
+    cert_dir: &Path,
+    challenges: &acme::SharedChallenges,
+    renew_after: Option<i64>,
+    on_https_socket: bool,
+) -> anyhow::Result<TlsIdentity> {
+    if config.challenge == crate::config::AcmeChallenge::TlsAlpn01 {
+        let order = tokio::time::timeout(
+            Duration::from_secs(300),
+            acme::provision_identity(config, cert_dir, challenges, renew_after),
+        );
+        let result = if on_https_socket && renew_after.is_some() {
+            // Renewal shares the HTTPS listener and its handshake limits.
+            order.await
+        } else {
+            let socket = TcpListener::bind(address).await.map_err(|err| {
+                anyhow::anyhow!("cannot bind TLS-ALPN-01 listener {address}: {err}")
+            })?;
+            tokio::select! {
+                validation=server::serve_validation(socket,challenges.clone())=> {
+                    validation?;
+                    anyhow::bail!("TLS-ALPN-01 listener stopped during issuance")
+                }
+                issued=order=>issued,
+            }
+        };
+        return Ok(result
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "TLS-ALPN-01 order exceeded deadline; verify TCP 443 forwarding to {address}"
+                )
+            })??
+            .1);
+    }
     let listener = TcpListener::bind(address).await.map_err(|err| {
         anyhow::anyhow!("cannot bind dedicated HTTP-01 listener {address}: {err}; route public TCP 80 to acme.challenge_listen or configure manual/external TLS")
     })?;
@@ -211,7 +278,7 @@ async fn provision_acme_material(
             result?;
             anyhow::bail!("HTTP-01 challenge listener stopped before issuance completed")
         }
-        result = tokio::time::timeout(Duration::from_secs(300), acme::provision_identity(&config.acme, cert_dir, challenges, renew_after)) => {
+        result = tokio::time::timeout(Duration::from_secs(300), acme::provision_identity(config, cert_dir, challenges, renew_after)) => {
             Ok(result.map_err(|_| anyhow::anyhow!("HTTP-01 order exceeded its deadline; verify public TCP 80 forwarding to {address}"))??.1)
         }
     }

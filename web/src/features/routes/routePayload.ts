@@ -1,6 +1,6 @@
+import type { RouteHopEditor } from '../../app/plugins';
 import { multiplierBpsFromText } from './billing';
 import {
-  MAX_HOPS,
   normalizeHostname,
   parseCidrList,
   parseHostnameList,
@@ -11,7 +11,7 @@ import {
 } from './routeForm';
 import type {
   GuardDto,
-  HopDto,
+  HopWrite,
   RateLimitDto,
   RouteCreateRequest,
   RouteUpdateRequest,
@@ -31,7 +31,8 @@ export function deriveMatcherValue(form: RouteFormState): string {
   return s && e && s !== e ? `${s}-${e}` : s;
 }
 
-function buildHop(h: HopForm, index: number): HopDto {
+function buildHop(h: HopForm, index: number): HopWrite {
+  if (h.origin !== 'local') throw new Error('Only local hops can be configured here');
   return {
     hop_index: index,
     node_id: h.node_id.trim(),
@@ -48,6 +49,7 @@ function buildGuard(f: RouteFormState): GuardDto {
     block_port_25: f.guard_block_port_25, block_ssrf_private: f.guard_block_ssrf_private,
     src_allow_cidrs: parseCidrList(f.guard_src_allow_text).values,
     src_deny_cidrs: parseCidrList(f.guard_src_deny_text).values,
+    reject_empty_sni: f.guard_reject_empty_sni, allow_http_websocket: f.guard_allow_http_websocket,
     require_tls: f.guard_require_tls, block_plain_http: f.guard_block_plain_http,
     peek_timeout_ms: parseUint(f.guard_peek_timeout_ms) ?? 0,
     max_concurrent_conns: parseUint(f.guard_max_concurrent_conns) ?? 0,
@@ -80,14 +82,19 @@ function optStr(v: string): string | undefined {
 }
 
 /** Build a create payload field-by-field (`dto/route.rs` RouteCreateRequest). */
-export function buildCreatePayload(f: RouteFormState): RouteCreateRequest {
+export function buildCreatePayload(f: RouteFormState, editor?: RouteHopEditor): RouteCreateRequest {
   const mult = multiplierBpsFromText(f.multiplier_override_text);
   const body: RouteCreateRequest = {
     workspace_id: f.workspace_id.trim(),
     remark: f.remark.trim(), tags: parseTags(f.tags_text), sort_order: parseInt(f.sort_order.trim(), 10) || 0,
     protocol: f.protocol, matcher_type: f.matcher_type, matcher_value: deriveMatcherValue(f),
     port_map_mode: f.port_map_mode, direction: f.direction,
-    hops: f.hops.slice(0, MAX_HOPS).map((h, i) => buildHop(h, i)),
+    // Validation rejects over-limit paths. Truncating here would silently change the exit.
+    hops: f.hops.map((hop, i) => {
+      if (hop.extension === undefined) return buildHop(hop, i);
+      if (!editor) throw new Error('Unavailable path editor');
+      return editor.write(hop, i);
+    }),
     targets: buildTargets(f), dns_policy: f.dns_policy,
     inbound_proxy_protocol: f.inbound_proxy_protocol, outbound_proxy_protocol: f.outbound_proxy_protocol,
     trusted_proxies: parseCidrList(f.trusted_proxies_text).values,
@@ -110,8 +117,7 @@ export function buildCreatePayload(f: RouteFormState): RouteCreateRequest {
   const udpIdle = optInt(f.udp_idle_timeout_secs);
   if (udpIdle !== undefined) body.udp_idle_timeout_secs = udpIdle;
   if (f.cutoff_mode_override) body.cutoff_mode_override = f.cutoff_mode_override;
-  // B1: never send override 0 (server rejects unconditionally); validation blocks it too.
-  if (mult != null && mult > 0) body.multiplier_override_bps = mult;
+  if (mult != null && mult >= 0) body.multiplier_override_bps = mult;
   const trafficLimit = optInt(f.traffic_limit_bytes);
   if (trafficLimit !== undefined) body.traffic_limit_bytes = trafficLimit;
   const alert = optInt(f.traffic_alert_pct);
@@ -131,9 +137,9 @@ export function buildCreatePayload(f: RouteFormState): RouteCreateRequest {
 /** Compare the same normalized DTOs at the granularity accepted by the update endpoint.
  * Unedited arrays and nested objects must never replace stored values.
  * Both snapshots have the same display precision for dates and tags. */
-export function buildUpdatePayload(f: RouteFormState, opened: RouteFormState): RouteUpdateRequest {
-  const before = buildCreatePayload(opened);
-  const after = buildCreatePayload(f);
+export function buildUpdatePayload(f: RouteFormState, opened: RouteFormState, editor?: RouteHopEditor): RouteUpdateRequest {
+  const before = buildCreatePayload(opened, editor);
+  const after = buildCreatePayload(f, editor);
   const keys = new Set([...Object.keys(before), ...Object.keys(after)] as (keyof RouteCreateRequest)[]);
   const changes = [];
   for (const key of keys) {

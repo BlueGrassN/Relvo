@@ -25,10 +25,6 @@ use tokio::time::{Instant, sleep};
 use crate::CoreError;
 use crate::ratelimit::AtomicTokenBucket;
 
-/// Capacity of the buffered relay's read buffers (32 KiB, per the audit's
-/// 32-64 KiB guidance bounded by the low-memory profile).
-pub(crate) const RELAY_BUFFER_BYTES: usize = 32 * 1024;
-
 /// One shared bucket per direction: `upload` is client -> target (`AtoB`),
 /// `download` is target -> client (`BtoA`). A bps of zero means unlimited.
 #[derive(Debug)]
@@ -274,7 +270,9 @@ pub(crate) async fn copy_with_payload(
                 let limit = if grant.remaining != 0 {
                     grant.remaining
                 } else if grant.bucket.as_ref().is_some_and(|b| !b.is_unlimited()) {
-                    return Poll::Ready(Ok(Step::Acquire(bytes.len().min(RELAY_BUFFER_BYTES))));
+                    return Poll::Ready(Ok(Step::Acquire(
+                        bytes.len().min(relvo_sys_io::memory::copy_buffer_bytes()),
+                    )));
                 } else {
                     bytes.len()
                 };

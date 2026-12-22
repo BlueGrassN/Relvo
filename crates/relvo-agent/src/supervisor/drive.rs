@@ -1,6 +1,6 @@
 //! Single-owner supervisor event loop and bounded shutdown.
 
-use super::assembly::{spawn_signal_watcher, wait_signal};
+use super::assembly::wait_signal;
 use super::{BridgeEvent, State, SupervisorError, tunnel};
 use crate::conn::{ConnError, ControlLoop, now_unix};
 use std::sync::Arc;
@@ -14,10 +14,43 @@ const COMPACT_INTERVAL: Duration = Duration::from_secs(60);
 /// Bound on awaiting the control loop after stop is signaled.
 const CONTROL_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
+impl Drop for State {
+    fn drop(&mut self) {
+        // The normal stop path has already drained and joined these tasks.
+        // Cancellation must not leave listeners holding a retired identity.
+        for task in self.tunnel_tasks.values() {
+            task.abort();
+        }
+    }
+}
+
 type ControlResult = Result<Result<(), ConnError>, tokio::task::JoinError>;
 
 fn delayed_interval(period: Duration) -> tokio::time::Interval {
     tokio::time::interval_at(tokio::time::Instant::now() + period, period)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_startup(
+    state: &State,
+    startup_ready: bool,
+    replayed: bool,
+) -> Option<crate::updater::watchdog::ready::ServiceReady> {
+    if startup_ready {
+        match crate::updater::watchdog::ready::publish(
+            &state.runtime.config().state_dir,
+            replayed,
+            state.link.clone(),
+        ) {
+            Ok(handle) => handle,
+            Err(error) => {
+                warn!(%error, "could not confirm post-upgrade startup");
+                None
+            }
+        }
+    } else {
+        None
+    }
 }
 
 pub(super) async fn run(
@@ -30,21 +63,13 @@ pub(super) async fn run(
     #[cfg(not(target_os = "linux"))]
     let _ = (startup_ready, replayed);
     #[cfg(target_os = "linux")]
-    let upgrade_ready = if startup_ready {
-        match crate::updater::watchdog::ready::publish(&state.runtime.config().state_dir, replayed)
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                warn!(%error, "could not confirm post-upgrade startup");
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let mut control_handle = tokio::spawn(control.clone().run());
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
-    spawn_signal_watcher(shutdown_tx);
+    let upgrade_ready = publish_startup(&state, startup_ready, replayed);
+    // A dropped JoinHandle detaches a still-authenticated connection.
+    // JoinSet cancels it if the supervisor future is cancelled mid-session.
+    let mut control_task = tokio::task::JoinSet::new();
+    control_task.spawn(control.clone().run());
+    let signal = wait_signal();
+    tokio::pin!(signal);
 
     let sample_interval = state.runtime.config().sample_interval;
     let metrics_interval = state.runtime.config().metrics_interval;
@@ -59,7 +84,7 @@ pub(super) async fn run(
     loop {
         tokio::select! {
             biased;
-            () = wait_signal(&mut shutdown_rx) => {
+            () = &mut signal => {
                 info!("shutdown signal received; draining agent");
                 break;
             }
@@ -73,6 +98,9 @@ pub(super) async fn run(
                 state.enforce_offline_cap().await;
             }
             _ = early_tick.tick() => {
+                if state.listener_recovery_due() {
+                    state.recover_listeners().await;
+                }
                 if let Err(error) = state.runtime.retry_pending().await {
                     error!(%error, "traffic retry failed");
                 }
@@ -83,6 +111,9 @@ pub(super) async fn run(
             }
             event = bridge_rx.recv() => {
                 match event {
+                    Some(BridgeEvent::Sync { ticket, envelope }) => {
+                        state.on_sync(ticket, &envelope).await;
+                    }
                     Some(BridgeEvent::Envelope(envelope)) => {
                         state.on_envelope(&envelope).await;
                     }
@@ -106,12 +137,11 @@ pub(super) async fn run(
                     error!(error = %error, "periodic WAL compaction failed");
                 }
                 state.on_cert_tick();
-                if tunnel::ensure_listening(&mut state.runtime, &mut state.tunnel_tasks, &state.tunnel_factory).await && state.link.is_connected() {
-                    state.tunnel_recovery.recovered(&state.reports, now_unix());
-                }
+                state.poll_rotation();
+                state.recover_listeners().await;
             }
-            result = &mut control_handle => {
-                control_result = Some(result);
+            result = control_task.join_next() => {
+                control_result = result;
                 break;
             }
         }
@@ -122,13 +152,13 @@ pub(super) async fn run(
 
     #[cfg(target_os = "linux")]
     drop(upgrade_ready);
-    stop(state, control, control_handle, control_result).await
+    stop(state, control, control_task, control_result).await
 }
 
 async fn stop(
     mut state: State,
     control: Arc<ControlLoop>,
-    mut control_handle: tokio::task::JoinHandle<Result<(), ConnError>>,
+    mut control_task: tokio::task::JoinSet<Result<(), ConnError>>,
     mut control_result: Option<ControlResult>,
 ) -> Result<(), SupervisorError> {
     let control_link = control.link();
@@ -137,11 +167,13 @@ async fn stop(
     control_link.stop();
     tunnel::stop_listeners(std::mem::take(&mut state.tunnel_tasks)).await;
     if control_result.is_none() {
-        if let Ok(result) = tokio::time::timeout(CONTROL_STOP_TIMEOUT, &mut control_handle).await {
-            control_result = Some(result);
+        if let Ok(result) =
+            tokio::time::timeout(CONTROL_STOP_TIMEOUT, control_task.join_next()).await
+        {
+            control_result = result;
         } else {
             warn!("control loop did not stop within bound; aborting");
-            control_handle.abort();
+            control_task.shutdown().await;
         }
     }
     let mut outcome: Result<(), SupervisorError> = match control_result {

@@ -15,6 +15,10 @@ struct Entry {
 
 #[derive(Default)]
 pub struct RuleCache {
+    pub(super) source_audit: Option<Arc<crate::source_audit::SourceLog>>,
+    pub(in crate::runtime) inspection: Option<Arc<dyn crate::inspection::InspectionClient>>,
+    pub(in crate::runtime) flow: Option<Arc<dyn crate::flow::FlowClient>>,
+    pub(super) users: relvo_core::guard::UserBudgets,
     epoch: Option<String>,
     entries: HashMap<Uuid, Entry>,
     occupancy: HashMap<Uuid, Weak<GuardOccupancy>>,
@@ -24,6 +28,22 @@ impl RuleCache {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(in crate::runtime) fn from_config(config: &mut crate::runtime::RuntimeConfig) -> Self {
+        let mut rule_cache = Self::new();
+        rule_cache.source_audit.clone_from(&config.source_audit);
+        if let Some(provider) = &config.inspection {
+            config
+                .known_extensions
+                .insert(provider.capability().to_owned());
+            rule_cache.inspection = Some(provider.clone());
+        }
+        if let Some(flow) = &config.flow {
+            config.known_extensions.insert(flow.capability().to_owned());
+            rule_cache.flow = Some(flow.clone());
+        }
+        rule_cache
     }
 
     #[must_use]
@@ -40,6 +60,7 @@ impl RuleCache {
         if self.epoch.as_deref() != Some(epoch) {
             self.entries.clear();
             self.occupancy.clear();
+            self.users = relvo_core::guard::UserBudgets::default();
             self.epoch = Some(epoch.to_owned());
         }
     }
@@ -53,6 +74,13 @@ impl RuleCache {
         let ledger = Arc::new(GuardOccupancy::default());
         self.occupancy.insert(id, Arc::downgrade(&ledger));
         ledger
+    }
+
+    /// Only the exact validated input from the last reconciliation counts.
+    /// The engine must still confirm this very instance owns all its sockets.
+    pub(in crate::runtime) fn current(&self, id: Uuid, spec: &RuleSpec) -> Option<&Arc<Rule>> {
+        let entry = self.entries.get(&id)?;
+        (&entry.spec == spec).then_some(&entry.compiled.0)
     }
 
     pub(super) fn get(
@@ -86,6 +114,7 @@ impl RuleCache {
 
     pub(super) fn retain(&mut self, keep: &HashSet<Uuid>) {
         self.entries.retain(|id, _| keep.contains(id));
+        self.users.prune();
         self.occupancy.retain(|_, ledger| ledger.strong_count() > 0);
     }
 }

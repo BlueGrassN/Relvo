@@ -14,6 +14,7 @@
 //! closes old admissions before async engine reconciliation; terminated flows and
 //! shared socket limits survive individual listener and server replacements.
 
+mod apply;
 pub mod compile;
 pub mod config;
 pub(crate) mod diagwire;
@@ -21,15 +22,17 @@ mod flush;
 mod lifetime;
 mod persistence;
 pub mod policy;
+mod rates;
 mod reconcile;
 mod route;
 mod signed;
+mod status;
 mod tunnel;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,9 +45,7 @@ use relvo_core::tunnel_server::diagnostic::ConnectedLeg;
 use relvo_core::{CoreError, ResolvedHop, RouteDecision};
 
 use relvo_proto::v1::control_envelope::Payload;
-use relvo_proto::v1::{
-    ControlEnvelope, FullSnapshot, ResumeCheck, RouteNodeStatusReport, SignedDeltaBatch,
-};
+use relvo_proto::v1::{ControlEnvelope, ResumeCheck};
 
 use relvo_crypto::crl::CrlVerifier;
 use relvo_crypto::ed25519::VerifyingKey;
@@ -58,37 +59,17 @@ use crate::snapshot::{Snapshot, SnapshotStore, VerifyOptions};
 use crate::telemetry::{RuleMetricsRegistry, SystemCollector, TrafficSampler};
 use crate::wal::TrafficWal;
 
+pub use apply::RuntimeApplyReport;
+pub(crate) use apply::delta_touched_ids;
 pub use compile::{CompileStatus, RuleCompileOutcome};
 pub use config::{
-    EnvelopeSink, GrantAuthorization, GrantFactory, LinkState, RuntimeConfig, RuntimeError,
+    EnvelopeSink, GrantAccess, GrantAuthorization, GrantFactory, GrantProvider, LinkState,
+    RuntimeConfig, RuntimeError,
 };
 pub use policy::SnapshotTunnelPolicy;
+pub(crate) use status::DeltaReports;
 
 const MANAGER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone)]
-pub struct RuntimeApplyReport {
-    pub generation: Arc<Snapshot>,
-    pub changed: bool,
-    pub statuses: Vec<RouteNodeStatusReport>,
-    pub persist_request: crate::snapshot::PersistRequest,
-    /// Tunnel server rebuilt from the retained factory on this apply.
-    /// Supervisor duty when true: drop old `TunnelListener`s/accept
-    /// loops (the superseded admission stamp already denies new sessions),
-    /// then `listen_tunnel()` on the rotated server and respawn loops.
-    pub tunnel_rotated: bool,
-    /// Installed tunnel server was superseded with no factory to
-    /// rebuild from and has been uninstalled (loud stale state; the
-    /// supervisor must reinstall via `install_tunnel_server*`).
-    pub tunnel_stale: bool,
-    /// Rule/egress ids this apply touched (full: the new
-    /// generation's whole id set; delta: the batch's op ids —
-    /// reported even on idempotent replay for observability).
-    /// Mirrors `snapshot::AppliedSnapshot::touched` (the store's
-    /// outcome type does not forward it, so delta derivation is
-    /// repeated here from the verified batch ops).
-    pub touched_rule_ids: BTreeSet<Uuid>,
-}
 
 /// Factory for fresh owned `(TransportRegistry, DnsResolver)` pairs,
 /// retained at tunnel install so generation rotation can rebuild the
@@ -115,6 +96,7 @@ pub struct AgentRuntime {
     sampler: Arc<TrafficSampler>,
     registry: Arc<RuleMetricsRegistry>,
     system: Arc<SystemCollector>,
+    rates: rates::Rates,
     diag_state: Arc<DiagState>,
     pub(crate) probes: Arc<diagwire::Probes>,
     link: Arc<LinkState>,
@@ -164,18 +146,6 @@ fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
-/// Rule/egress ids touched by a verified delta batch (upsert
-/// members + delete op ids). Mirrors
-/// `snapshot::state::apply_delta`'s touched set; parse failures
-/// cannot occur post-verification and are skipped.
-fn delta_touched_ids(batch: &SignedDeltaBatch) -> BTreeSet<Uuid> {
-    batch
-        .ops
-        .iter()
-        .filter_map(|op| Uuid::parse_str(op.rule_id()?).ok())
-        .collect()
 }
 
 /// Canonical per-rule metrics arc over explicit owners (diag arc
@@ -228,13 +198,8 @@ impl AgentRuntime {
         config
             .known_extensions
             .insert(relvo_proto::SIGNED_UDP_MUX_CAPABILITY.to_owned());
-        // A declared extension alone cannot authorize a plain factory.
-        // Use this intersection for both initial WAL replay and live updates.
-        for scheme in crate::config::tunnel::ASSIGNED_TRANSPORTS {
-            if !transports.is_assigned_stream(scheme) {
-                config.known_extensions.remove(scheme);
-            }
-        }
+        config.register_transports(&transports);
+        let rule_cache = compile::RuleCache::from_config(&mut config);
         let wal = Arc::new(TrafficWal::open(config.wal_path(), config.wal_config)?);
         let store = SnapshotStore::with_persist_path(
             config.panel_verifying_key,
@@ -263,6 +228,7 @@ impl AgentRuntime {
         let traffic_sink = sink.clone();
         Ok(Self {
             system: Arc::new(SystemCollector::new(config.agent_version.clone())),
+            rates: rates::Rates::default(),
             tunnel_lifetime: lifetime::Lifetime::new(config.tunnel_max_connections),
             config,
             store,
@@ -278,7 +244,7 @@ impl AgentRuntime {
             dns,
             pipes,
             manager: None,
-            rule_cache: compile::RuleCache::new(),
+            rule_cache,
             manager_epoch: None,
             tunnel_server: None,
             tunnel_policy: None,
@@ -419,208 +385,6 @@ impl AgentRuntime {
             payload: Some(payload),
             ..Default::default()
         }
-    }
-
-    /// Synchronous persist for callers outside a Tokio runtime (and for
-    /// tests): serialized + sequence-guarded inside the store.
-    pub fn persist_report_sync(&self, report: &RuntimeApplyReport) -> Result<(), RuntimeError> {
-        Ok(self.store.persist(&report.persist_request)?)
-    }
-
-    /// Persist after the caller has sent the ACK statuses, using the
-    /// exact verified wire message carried on the report. Idempotent:
-    /// full rewrites replace the log; a delta frame appended twice
-    /// replays as an idempotent no-op (target already superseded).
-    /// `apply_*` already enqueues this automatically before returning;
-    /// conn may call it again explicitly without harm.
-    pub fn persist_after_ack(&self, report: &RuntimeApplyReport) {
-        self.persistence
-            .enqueue(&self.store, &report.persist_request);
-    }
-
-    /// Runs after publication and before the post-reconcile outgoing traffic drain.
-    pub fn set_reconcile_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
-        *self
-            .reconcile_hook
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
-    }
-
-    fn record_outcomes(&self, generation: &Snapshot, outcomes: &[RuleCompileOutcome]) {
-        *self
-            .last_outcomes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
-            generation.cluster_epoch.clone(),
-            generation.config_version,
-            outcomes.to_vec(),
-        ));
-    }
-
-    fn replay_outcomes(&self, generation: &Snapshot) -> Vec<RuleCompileOutcome> {
-        if let Some((epoch, version, outcomes)) = self
-            .last_outcomes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-            && epoch == generation.cluster_epoch
-            && version == generation.config_version
-        {
-            return outcomes;
-        }
-        generation
-            .rules
-            .iter()
-            .map(|(rule_id, spec)| RuleCompileOutcome {
-                rule_id: *rule_id,
-                version: spec.version,
-                status: if spec.lifecycle_state
-                    == i32::from(relvo_proto::v1::RouteLifecycleState::Active)
-                {
-                    CompileStatus::Applied
-                } else {
-                    CompileStatus::SkippedInactive
-                },
-                actual_listen_port: spec.listen_port_start,
-            })
-            .collect()
-    }
-
-    /// Bind/reconcile the persisted snapshot (startup path).
-    pub async fn start(&mut self) -> Result<Vec<RuleCompileOutcome>, RuntimeError> {
-        match self.store.current() {
-            Some(generation) => Ok(self.reconcile_engine(&generation, None).await?.outcomes),
-            None => Ok(Vec::new()),
-        }
-    }
-
-    /// Verify + swap + reconcile a full snapshot; statuses are the ACK
-    /// payloads conn sends back on payload 21 (memory-first, persist
-    /// enqueued after reconcile for the async-after-ACK seam).
-    ///
-    /// Tunnel rotation duty: on a changed generation the installed
-    /// tunnel server is rebuilt from the retained factory. When the
-    /// report's `tunnel_rotated` is true the supervisor MUST drop old
-    /// `TunnelListener`s/accept loops, then `listen_tunnel()` and respawn
-    /// accept loops on the rotated server. When no factory pair can
-    /// rebuild, the server is uninstalled as stale (`tunnel_stale` —
-    /// supervisor must reinstall via `install_tunnel_server*` and
-    /// re-listen). Idempotent replays re-ACK with the verbatim last
-    /// reconcile outcomes. Drain before the swap and again after reconcile.
-    /// Still-live writers keep their original billing identity until the
-    /// final sample even when the rule disappears or its owner changes.
-    pub async fn apply_full_snapshot(
-        &mut self,
-        full: &FullSnapshot,
-        now: i64,
-    ) -> Result<RuntimeApplyReport, RuntimeError> {
-        let outgoing = self.store.current();
-        if let Some(outgoing) = &outgoing {
-            self.drain_outgoing(outgoing, now).await?;
-        }
-        let outcome = self.store.apply_full(full, now)?;
-        let changed = outcome.changed;
-        let generation = outcome.generation.clone();
-        if !changed
-            && outgoing
-                .as_ref()
-                .is_some_and(|old| old.snapshot_hash != generation.snapshot_hash)
-        {
-            self.probes.invalidate();
-        }
-        // Full snapshots report the whole new id set on change, none on replay.
-        let touched_rule_ids: BTreeSet<Uuid> = if changed {
-            generation
-                .rules
-                .keys()
-                .chain(generation.egress.keys())
-                .copied()
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
-        let (statuses, tunnel_rotated, tunnel_stale) = if changed {
-            self.probes.invalidate();
-            let reconciled = self
-                .reconcile_engine(&generation, outgoing.as_deref())
-                .await?;
-            (
-                self.status_reports(&reconciled.outcomes, now, Some(&reconciled.bind_conflicts)),
-                reconciled.tunnel_rotated,
-                reconciled.tunnel_stale,
-            )
-        } else {
-            (
-                self.status_reports(&self.replay_outcomes(&generation), now, None),
-                false,
-                self.tunnel_stale.load(Ordering::Relaxed),
-            )
-        };
-        if changed && let Some(outgoing) = &outgoing {
-            self.finish_rotation(outgoing, &generation, now).await;
-        }
-        self.retry_snapshot = false;
-        self.persistence.enqueue(&self.store, &outcome.persist);
-        Ok(RuntimeApplyReport {
-            generation,
-            changed,
-            statuses,
-            persist_request: outcome.persist,
-            tunnel_rotated,
-            tunnel_stale,
-            touched_rule_ids,
-        })
-    }
-
-    /// Verify + swap + reconcile a signed delta batch (see full).
-    /// As for full views, untouched listeners retain their existing sessions.
-    pub async fn apply_delta_batch(
-        &mut self,
-        batch: &SignedDeltaBatch,
-        now: i64,
-    ) -> Result<RuntimeApplyReport, RuntimeError> {
-        let outgoing = self.store.current();
-        if let Some(outgoing) = &outgoing {
-            self.drain_outgoing(outgoing, now).await?;
-        }
-        let touched_rule_ids = delta_touched_ids(batch);
-        let outcome = self.store.apply_delta(batch, now).inspect_err(|error| {
-            if matches!(error, crate::snapshot::SnapshotStoreError::Apply(_)) {
-                self.retry_snapshot = true;
-            }
-        })?;
-        let changed = outcome.changed;
-        let generation = outcome.generation.clone();
-        let (statuses, tunnel_rotated, tunnel_stale) = if changed {
-            self.probes.invalidate();
-            let reconciled = self
-                .reconcile_engine(&generation, outgoing.as_deref())
-                .await?;
-            (
-                self.status_reports(&reconciled.outcomes, now, Some(&reconciled.bind_conflicts)),
-                reconciled.tunnel_rotated,
-                reconciled.tunnel_stale,
-            )
-        } else {
-            (
-                self.status_reports(&self.replay_outcomes(&generation), now, None),
-                false,
-                self.tunnel_stale.load(Ordering::Relaxed),
-            )
-        };
-        if changed && let Some(outgoing) = &outgoing {
-            self.finish_rotation(outgoing, &generation, now).await;
-        }
-        self.persistence.enqueue(&self.store, &outcome.persist);
-        Ok(RuntimeApplyReport {
-            generation,
-            changed,
-            statuses,
-            persist_request: outcome.persist,
-            tunnel_rotated,
-            tunnel_stale,
-            touched_rule_ids,
-        })
     }
 
     /// Production diag dialer over the shared registry: node-bound

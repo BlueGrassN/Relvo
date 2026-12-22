@@ -43,6 +43,11 @@ test('manual listener saves a bare host and an integer port', async t => {
   });
   const { click, visit, wait } = browser;
   const { fill, ready, save } = controls(browser);
+  const submit = async () => {
+    await wait('!document.querySelector("dialog:modal").getAnimations({subtree:true})' +
+      '.some(a=>a.effect.getTiming().iterations!==Infinity)');
+    await save();
+  };
   await visit('/nodes?create=1', '#node-name');
   await ready();
   await fill('#node-name', 'Manual listener');
@@ -51,13 +56,22 @@ test('manual listener saves a bare host and an integer port', async t => {
   await click('.net-modes label:has(input[value=manual])');
   await fill('#node-tunnel-addr', 'edge.example.test');
   await fill('#node-tunnel-port', '25');
-  await save();
+  await submit();
   await wait('document.querySelector("#node-tunnel-port")?.ariaInvalid === "true"');
   assert.equal(changes.length, 0);
   await fill('#node-tunnel-port', '8443');
-  await save();
+  await click('details:has(#listener-wss).net-listener > summary');
+  await fill('#listener-wss', '8443');
+  await submit();
+  await wait('document.querySelector("#listener-wss")?.ariaInvalid === "true"');
+  assert.equal(changes.length, 0);
+  await fill('#listener-wss', '8444');
+  await submit();
   await wait('!document.querySelector("#node-editor")');
-  assert.deepEqual(changes.map(request => request.tunnel_endpoint), [{ addr: 'edge.example.test', port: 8443 }]);
+  assert.deepEqual(changes.map(request => request.tunnel_endpoint), [{
+    addr: 'edge.example.test', port: 8443,
+    tunnel_listens: [{ scheme: 'wss', addr: 'edge.example.test', port: 8444 }],
+  }]);
 });
 
 for (const [locale, width] of [['zh', 360], ['en', 1360]]) {
@@ -297,7 +311,7 @@ test('dashboard shortcuts, progressive disclosure and node actions', async t => 
 
 for (const locale of ['zh', 'en']) {
   test('first node setup checks and saves an independent Agent host in ' + locale, { timeout: 35_000 }, async t => {
-    let settings = { configured: false, host: '', port: 9443, suggested_ip: '203.0.113.10' };
+    let settings = { configured: false, host: '', port: 9443, alternates: [], suggested_ip: '203.0.113.10' };
     const writes = [];
     const browser = await chrome(t, (path, params, method, body) => {
       if (path.endsWith('/auth/security-settings')) return { data: {
@@ -336,10 +350,24 @@ for (const locale of ['zh', 'en']) {
     await wait('document.querySelector("#agent-settings")?.innerText.includes("[2001:db8::42]:9443")');
     await fill('#agent-host', 'direct.example.com');
     await fill('#agent-port', '8990');
+    await click('#agent-add-alternate');
+    await fill('#agent-alternate-0', 'DIRECT.example.com');
+    await wait('document.querySelector("#agent-check").disabled');
+    await fill('#agent-alternate-0', 'fallback.example.com');
+    await click('#agent-add-alternate');
+    await fill('#agent-alternate-1', '2001:db8::7');
+    await fill('#agent-alternate-1-port', '9555');
+    await click('#agent-alternate-1-up');
+    await wait('document.querySelector("#agent-alternate-0").value === "2001:db8::7"');
+    await click('#agent-add-alternate');
+    await click('#agent-alternate-2-remove');
+    assert.equal(await run('document.documentElement.scrollWidth <= innerWidth'), true);
     await click('#agent-check');
     await wait('document.querySelector("#agent-settings [role=status]")');
     await shot('agent-settings-' + locale);
-    const address = { host: 'direct.example.com', port: 8990 };
+    const address = { host: 'direct.example.com', port: 8990, alternates: [
+      { host: '2001:db8::7', port: 9555 }, { host: 'fallback.example.com', port: 8990 },
+    ] };
     assert.deepEqual(writes, [['POST', address]]);
     await click('#agent-settings button[type=submit]');
     await wait('document.querySelector("#agent-settings a[href*=nodes]")');
@@ -400,3 +428,143 @@ test('expired command is removed and reissue replaces it without caching secrets
   await wait('!document.querySelector("dialog:modal")');
   assert.doesNotMatch(await run('document.body.innerText + JSON.stringify([localStorage, sessionStorage, location.href])'), /node-install-fixture/);
 });
+
+const interval = (start, end = start) => ({ start, end });
+const ports = {
+  members: 3, maintenance: 1, offline: 1,
+  pool: [interval(1021, 1028)], reserved: [interval(1022, 1023)], occupied: [interval(1023, 1024)],
+  available: [interval(1021), interval(1025, 1028)], automatic: [interval(1025, 1028)],
+};
+const noPorts = { pool: [], reserved: [], occupied: [], available: [], automatic: [] };
+const refresh = 'dialog:modal form button[type=submit]';
+const available = '[data-port-kind=available]';
+const portRows = async (t, language) => {
+  const group = { name: 'North', id: nodeId, role: 'ingress', billing_direction: 'both_sum',
+    multiplier_mode: 'ingress_only', multiplier_bps: 10000, overhead_factor_bps: 10000 };
+  const requests = [];
+  const pending = Promise.withResolvers();
+  let snapshot = pending.promise;
+  const browser = await chrome(t, async (path, query, method, _, response) => {
+    if (path === '/api/v1/node-groups') return page([group, ...['hybrid', 'relay', 'egress'].map((role, index) =>
+      ({ ...group, id: nodeId.slice(0, -1) + index, name: role, role }))]);
+    if (path !== '/api/v1/node-groups/' + nodeId + '/ports') return standard(path);
+    const params = Object.fromEntries(query);
+    requests.push([method, params]);
+    const data = await snapshot;
+    if (typeof data === 'number') {
+      response.statusCode = data;
+      return { code: 'FORBIDDEN', message: 'untrusted server text', details: {}, request_id: user };
+    }
+    return { data: { group_id: nodeId, ...params, ...data } };
+  }, language);
+  const { visit, width, wait, click, run } = browser;
+  if (language === 'zh') await width(320, 720);
+  await visit('/nodes?tab=groups', '.net-actions[aria-label=North] [popovertarget]');
+  const title = language === 'zh' ? '可用端口' : 'Available ports';
+  const item = 'button[title="' + title + '"]';
+  assert.equal(await run('document.querySelectorAll(' + JSON.stringify(item) + ').length'), 2);
+  assert.equal(requests.length, 0);
+  await click('.net-actions[aria-label=North] [popovertarget]');
+  await click('.net-menu:popover-open ' + item);
+  await wait('document.querySelector("dialog:modal [role=status]") && !document.querySelector("[data-port-kind]")');
+  pending.resolve(ports);
+  snapshot = ports;
+  await wait('document.querySelector("[data-port-kind=available] strong")?.textContent === "5"');
+  await controls(browser).ready();
+  return { ...browser, ...controls(browser), requests, setData: data => { snapshot = data; } };
+};
+
+test('group port inventory shows exact sets, overlapping exclusions and changed address on mobile', async t => {
+  const { run, fill, wait, click, shot, requests, setData } = await portRows(t, 'zh');
+  assert.deepEqual(await run('Array.from(document.querySelectorAll("[data-port-kind] strong"), el => el.textContent)'),
+    ['5', '4', '8', '2', '2']);
+  await fill('#group-port-number', '1023');
+  await wait('document.querySelector("dialog output").textContent === "已保留且已占用"');
+  await shot('group-ports-zh-mobile');
+  await click('[data-port-kind=occupied] summary');
+  await wait('document.querySelector("[data-port-kind=occupied] details[open] li").textContent === "1023–1024"');
+  await wait('!document.querySelector("dialog:modal").getAnimations({subtree:true}).length');
+  await shot('group-ports-zh-occupied');
+  await fill('#group-port-number', '1021');
+  await wait('document.querySelector("dialog output").textContent === "仅可手动指定"');
+  await fill('#group-port-ip', '2001:db8::5');
+  await wait('!document.querySelector("[data-port-kind]")');
+  await fill('#group-port-protocol', 'tcp_udp');
+  setData({ ...ports, members: 2, occupied: ports.pool, available: [], automatic: [] });
+  await click(refresh);
+  await wait('document.querySelector("dialog").innerText.includes("没有可用端口")');
+  assert.match(await run('document.querySelector("dialog").innerText'), /没有能提供服务的在线成员/);
+  assert.deepEqual(requests, [['GET', { protocol: 'tcp', listen_ip: '0.0.0.0' }],
+    ['GET', { protocol: 'tcp_udp', listen_ip: '2001:db8::5' }]]);
+  assert.ok(await run('document.querySelector("dialog .rv-panel-body").scrollWidth <= document.querySelector("dialog .rv-panel-body").clientWidth'));
+});
+
+test('group port refresh clears stale data on denial, errors, empty membership and empty intersection', async t => {
+  const { run, wait, fill, click, shot, setData, requests } = await portRows(t, 'en');
+  await shot('group-ports-en');
+  for (const [data, text] of [
+    [403, 'read access'], [500, 'Could not confirm'], [422, 'IPv4 or IPv6'],
+    [{ ...noPorts, members: 0, maintenance: 0, offline: 0 }, 'Add a member'],
+    [{ ...ports, ...noPorts }, 'no ports in common'],
+  ]) {
+    setData(data);
+    await click(refresh);
+    await wait('document.querySelector("dialog").innerText.includes(' + JSON.stringify(text) + ')');
+    assert.equal(await run('!!document.querySelector("[data-port-kind]")'), false);
+    assert.doesNotMatch(await run('document.querySelector("dialog").innerText'), /untrusted server text/);
+  }
+  const many = Array.from({ length: 13 }, (_, i) => interval(2000 + i * 2));
+  setData({ ...ports, pool: many, reserved: [], occupied: [], available: many, automatic: many });
+  await fill('#group-port-protocol', 'udp');
+  await wait('document.querySelector("[data-port-kind=available] strong")?.textContent === "13"');
+  await click(available + ' button[aria-label="Next page"]');
+  await wait('document.querySelector("[data-port-kind=available] li").textContent === "2024"');
+  assert.deepEqual(requests.at(-1), ['GET', { protocol: 'udp', listen_ip: '0.0.0.0' }]);
+});
+
+for (const group of [true, false]) {
+  const kind = group ? 'group' : 'node';
+  test('double submit creates only one ' + kind + ' and allows retry on failure', async t => {
+    const path = group ? '/node-groups' : '/nodes';
+    const writes = [];
+    let reject = true;
+    const browser = await chrome(t, (url, _, method, body, res) => {
+      if (method !== 'POST' || !url.endsWith(path)) return standard(url);
+      const draft = JSON.parse(body);
+      writes.push(draft);
+      if (reject) {
+        res.statusCode = 409;
+        return { code: 'CONFLICT', message: 'retry' };
+      }
+      res.statusCode = 201;
+      return { data: { ...draft, id: nodeId, origin: 'local', status: 'offline', config_version: 1 } };
+    });
+    const { fill, ready } = controls(browser);
+    const { visit, run, wait } = browser;
+    const form = '#' + kind + '-editor';
+    await visit(group ? '/nodes?tab=groups&create=1' : '/nodes?create=1', form);
+    await ready();
+    const twice = () => run('((form) => { form.requestSubmit(); form.requestSubmit(); })(' + selector(form) + ')');
+    await twice();
+    await wait(selector('#' + kind + '-name') + '.ariaInvalid === "true"');
+    assert.deepEqual(writes, []);
+    await fill('#' + kind + '-name', 'Example');
+    if (group) {
+      await run('window.confirm = () => { window.declined = true; return false; }');
+      await fill('#group-mult-bps', '0');
+      await twice();
+      await wait('window.declined === true');
+      assert.deepEqual(writes, []);
+      await fill('#group-mult-bps', '10000');
+    }
+    if (!group) await fill('#node-tunnel-addr', 'edge.example.com');
+    await twice();
+    await wait('document.querySelector("dialog [role=alert]") && document.querySelector("dialog button[type=submit]:enabled")');
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].name, 'Example');
+    reject = false;
+    await twice();
+    await wait('!' + selector(form));
+    assert.deepEqual(writes, [writes[0], writes[0]]);
+  });
+}

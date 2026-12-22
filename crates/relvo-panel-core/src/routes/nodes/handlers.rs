@@ -25,7 +25,7 @@ use crate::services::node::NodeService;
 use crate::state::AppState;
 use crate::traits::{AuthAction, AuthResource, AuthSubject, PanelEvent};
 
-async fn authorize(
+pub(super) async fn authorize(
     state: &AppState,
     subject: Option<&Extension<AuthSubject>>,
     action: AuthAction,
@@ -197,7 +197,7 @@ pub async fn issue_enroll_token(
 }
 
 /// `POST /api/v1/nodes/{id}/cert-revoke` request body.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CertRevokeRequest {
     pub serial_hex: String,
@@ -211,7 +211,7 @@ pub struct CertRevokeRequest {
 /// hub extension is wired, when zero agents are connected, or
 /// when any delivery failed. The revoke is still persisted in
 /// every case; agents catch up on resume/heartbeat.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct CertRevokeResponse {
     pub version: u64,
     pub serial_hex: String,

@@ -20,7 +20,7 @@
 //!
 //! Shape validation mirrors agent bounds (segment probe count
 //! `1..=8`, per-probe timeout `1..=15000ms`; throughput duration
-//! `1..=15s`, streams exactly 1 — agent-`denied` otherwise), so a
+//! `1..=15s`, TCP streams `1..=8` or one UDP stream), so a
 //! `400` here always means the agent would have refused too.
 //! Timeout/closed/mismatch map to the same frozen `409 CONFLICT`
 //! with `params{reason}` as reachability (no timeout `ErrorCode`).
@@ -37,14 +37,21 @@
 //! computed over those rows only — no row is ever fabricated.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+
+pub mod links;
+pub mod listener;
+mod sweep;
+mod validation;
+use crate::dto::diag::DiagPathRequestDto;
+use validation::{transfer_limits, validate_ring_log, validate_segment, validate_throughput};
+mod series;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use relvo_core::dns::valid_target_host;
 use relvo_proto::v1::control_envelope::Payload;
 use relvo_proto::v1::{
     ControlEnvelope, DiagProgressEvent, DiagSegmentResult, DiagTaskRequest, DiagThroughputRequest,
@@ -63,11 +70,11 @@ use crate::hub::Hub;
 use crate::hub::web::DiagViewer;
 use crate::routes::auth::AuthSubjectExtractor;
 use crate::routes::diag_reach::{
-    DiagInflightLimiter, MAX_INFLIGHT_GLOBAL, MAX_INFLIGHT_PER_SUBJECT, MAX_TIMEOUT_MS, reply_wait,
+    DiagInflightLimiter, MAX_INFLIGHT_GLOBAL, MAX_INFLIGHT_PER_SUBJECT, reply_wait,
     validate_reply_budget,
 };
 use crate::services::auth::policy::{SCOPE_DIAG_RUN, require_scope};
-use crate::services::auth::sha256::hex_decode;
+
 use crate::state::AppState;
 use crate::traits::{AuthAction, AuthResource};
 
@@ -92,6 +99,9 @@ const MATRIX_SWEEP_CONCURRENCY: usize = 4;
 /// duplicated here because panel-core has no `relvo-diag` edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DiagMatrixStats {
+    pub min_ms: f64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
     pub p95_ms: f64,
     pub jitter_ms: f64,
     pub samples: usize,
@@ -99,18 +109,6 @@ pub struct DiagMatrixStats {
 }
 
 type MatrixRows = Arc<Mutex<VecDeque<(tokio::time::Instant, DiagSegmentResult)>>>;
-
-/// Panel-wide recorded-segment store shared by every dispatcher
-/// instance (router-built and sweep-built alike), lazily initialized
-/// so `HubDiagTaskDispatcher::new` keeps its signature. Rows are
-/// plain proto segments: panel-core cannot hold agent `MatrixProbe`
-/// rows without a `relvo-diag` dependency edge.
-fn panel_matrix_store() -> MatrixRows {
-    static STORE: OnceLock<MatrixRows> = OnceLock::new();
-    STORE
-        .get_or_init(|| Arc::new(Mutex::new(VecDeque::new())))
-        .clone()
-}
 
 // Counts here are bounded by the panel store capacity (1024 rows),
 // far below f64's exact-integer range.
@@ -149,6 +147,9 @@ fn matrix_stats_over(
         successive.iter().sum::<f64>() / successive.len() as f64
     };
     DiagMatrixStats {
+        min_ms: latencies.first().copied().unwrap_or_default(),
+        avg_ms: latencies.iter().sum::<f64>() / latencies.len().max(1) as f64,
+        max_ms: latencies.last().copied().unwrap_or_default(),
         p95_ms,
         jitter_ms,
         samples,
@@ -161,6 +162,16 @@ fn matrix_stats_over(
 /// reachability's `DiagDispatcher`).
 #[async_trait]
 pub trait DiagTaskDispatcher: Send + Sync {
+    async fn listener(
+        &self,
+        _db: &sea_orm::DatabaseConnection,
+        _id: Uuid,
+        _req: listener::ListenerCheck,
+        _viewer: DiagViewer,
+    ) -> Result<listener::ListenerResult, ApiError> {
+        Err(ApiError::internal("listener diagnostics not configured"))
+    }
+
     async fn segment(
         &self,
         node_id: Uuid,
@@ -199,7 +210,7 @@ impl HubDiagTaskDispatcher {
         Self {
             hub,
             limiter: Arc::new(DiagInflightLimiter::new(global_cap, per_subject_cap)),
-            matrix: panel_matrix_store(),
+            matrix: MatrixRows::default(),
         }
     }
 
@@ -211,8 +222,15 @@ impl HubDiagTaskDispatcher {
         Self {
             hub,
             limiter,
-            matrix: panel_matrix_store(),
+            matrix: MatrixRows::default(),
         }
+    }
+
+    /// Share only within the assembled panel, even in a multi-panel process.
+    #[must_use]
+    pub fn with_links(mut self, links: &links::LinkWindow) -> Self {
+        self.matrix = links.0.clone();
+        self
     }
 
     /// Record completed segment rows (real agent observations only).
@@ -249,6 +267,17 @@ impl HubDiagTaskDispatcher {
 
 #[async_trait]
 impl DiagTaskDispatcher for HubDiagTaskDispatcher {
+    async fn listener(
+        &self,
+        db: &sea_orm::DatabaseConnection,
+        id: Uuid,
+        req: listener::ListenerCheck,
+        viewer: DiagViewer,
+    ) -> Result<listener::ListenerResult, ApiError> {
+        let _permit = self.limiter.try_acquire(viewer.user_id)?;
+        self.hub.check_listener(db, id, req, viewer).await
+    }
+
     async fn segment(
         &self,
         node_id: Uuid,
@@ -271,18 +300,8 @@ impl DiagTaskDispatcher for HubDiagTaskDispatcher {
             return Err(ApiError::not_found("agent node not connected"));
         }
         let _permit = self.limiter.try_acquire(principal.user_id)?;
-        let expected_task_id = req.task_id.clone();
         let wait = reply_wait(wait_budget_ms, self.hub.limits().pending_ttl);
-        let correlation_id = Uuid::new_v4().to_string();
-        let (_msg_id, mut rx) = self.hub.dispatch_web_request(
-            node_id,
-            Payload::DiagTaskRequest(req),
-            &correlation_id,
-            Some(principal),
-        )?;
-        let event = await_completion(&mut rx, wait, &expected_task_id).await?;
-        self.record_segments(&event.segments);
-        Ok(event)
+        self.series(node_id, &req, principal, wait).await
     }
 
     async fn throughput(
@@ -332,14 +351,8 @@ impl DiagTaskDispatcher for HubDiagTaskDispatcher {
     }
 }
 
-/// Periodic matrix sweep: every [`MATRIX_SWEEP_INTERVAL`] (first tick
-/// consumed, mirroring the lifecycle sweep), dispatch one segment
-/// probe per connected node (concurrency capped at
-/// `MATRIX_SWEEP_CONCURRENCY`) using the node's first direct rule
-/// and its first target. Rows land in the shared recorder via
-/// `segment()` completions — failed/denied probes record nothing.
-/// The sweep principal is the nil UUID (system-initiated; limiter
-/// accounting only). Ends when the returned handle is aborted.
+/// Probe the currently installed directed edges. The sweep runs on
+/// each interval and never opens a background connection to a business target.
 #[must_use]
 pub fn spawn_matrix_sweep(
     hub: Arc<Hub>,
@@ -347,45 +360,14 @@ pub fn spawn_matrix_sweep(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(MATRIX_SWEEP_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticker.tick().await;
+        let mut cursor = 0;
         loop {
             ticker.tick().await;
-            let nodes = hub.connected_nodes();
-            for chunk in nodes.chunks(MATRIX_SWEEP_CONCURRENCY) {
-                let probes = chunk
-                    .iter()
-                    .map(|node_id| sweep_node(hub.clone(), dispatcher.clone(), *node_id));
-                futures_util::future::join_all(probes).await;
-            }
+            cursor = sweep::measure(&hub, &dispatcher, cursor).await;
         }
     })
-}
-
-async fn sweep_node(hub: Arc<Hub>, dispatcher: Arc<HubDiagTaskDispatcher>, node_id: Uuid) {
-    let Ok(snapshot) = hub.snapshots.preview(node_id).await else {
-        return;
-    };
-    let Some(rule) = snapshot.rules.first() else {
-        return;
-    };
-    let Some(target) = rule.targets.first() else {
-        return;
-    };
-    if rule.rule_id.is_empty() || target.host.is_empty() || target.port == 0 {
-        return;
-    }
-    let req = DiagTaskRequest {
-        task_id: Uuid::new_v4().to_string(),
-        rule_id: rule.rule_id.clone(),
-        target_host: target.host.clone(),
-        target_port: target.port,
-        probe_count: 3,
-        timeout_ms: 2000,
-        include_hops: true,
-    };
-    // Any error here is ordinary churn (disconnect, agent denial,
-    // pending expiry): the sweep tick continues with the next node.
-    let _ = dispatcher.segment(node_id, req, Uuid::nil().into()).await;
 }
 
 fn conflict(reason: &'static str, message: &'static str) -> ApiError {
@@ -469,7 +451,16 @@ async fn await_snapshot(
 /// axum `Extension` (absent extension fails closed `500`).
 pub fn router(dispatcher: Arc<dyn DiagTaskDispatcher>) -> Router<AppState> {
     Router::new()
+        .route("/api/v1/diag/links", get(links::read))
+        .route(
+            "/api/v1/nodes/{node_id}/diag-listener",
+            post(listener::check),
+        )
         .route("/api/v1/nodes/{node_id}/diag-segment", post(run_segment))
+        .route(
+            "/api/v1/nodes/{node_id}/diag-throughput-path",
+            post(run_path),
+        )
         .route(
             "/api/v1/nodes/{node_id}/diag-throughput",
             post(run_throughput),
@@ -489,7 +480,29 @@ async fn authorize_diag(
         .await
 }
 
-async fn run_segment(
+async fn authorize_route_diagnostic(
+    state: &AppState,
+    subject: &crate::traits::AuthSubject,
+    id: Uuid,
+) -> Result<(), ApiError> {
+    if subject.role != crate::services::auth::ROLE_SUPER_ADMIN {
+        let route = crate::services::route::RouteService::from_state(state)
+            .get(id)
+            .await?;
+        state
+            .authorizer
+            .authorize(
+                subject,
+                AuthAction::Read,
+                AuthResource::Route,
+                Some(route.workspace_id),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn run_segment(
     State(state): State<AppState>,
     AuthSubjectExtractor(subject): AuthSubjectExtractor,
     Path(node_id): Path<Uuid>,
@@ -498,6 +511,7 @@ async fn run_segment(
 ) -> Result<Json<ApiResponse<DiagProgressEventDto>>, ApiError> {
     authorize_diag(&state, &subject).await?;
     let req = validate_segment(&body)?;
+    authorize_route_diagnostic(&state, &subject, body.rule_id).await?;
     let Some(Extension(dispatcher)) = dispatcher else {
         return Err(ApiError::internal("diagnostic dispatcher not configured"));
     };
@@ -505,7 +519,51 @@ async fn run_segment(
     Ok(Json(ApiResponse::new(progress_dto(&event)?)))
 }
 
-async fn run_throughput(
+#[utoipa::path(post,path="/api/v1/nodes/{node_id}/diag-throughput-path",
+    params(("node_id"=Uuid, description="Enrolled ingress node")),
+    request_body=DiagPathRequestDto,
+    responses((status=200,description="Acknowledged signed path measurement",body=ApiResponse<DiagProgressEventDto>),
+    (status=403,description="Operator speed-test scope required")))]
+pub async fn run_path(
+    State(state): State<AppState>,
+    AuthSubjectExtractor(subject): AuthSubjectExtractor,
+    Path(node_id): Path<Uuid>,
+    dispatcher: Option<Extension<Arc<dyn DiagTaskDispatcher>>>,
+    Json(body): Json<DiagPathRequestDto>,
+) -> Result<Json<ApiResponse<DiagProgressEventDto>>, ApiError> {
+    require_scope(&subject, crate::services::auth::policy::SCOPE_SPEEDTEST_RUN)?;
+    authorize_diag(&state, &subject).await?;
+    if body.task_id.is_nil() || body.rule_id.is_nil() {
+        return Err(invalid("rule_id", "expected non-nil task and rule ids"));
+    }
+    authorize_route_diagnostic(&state, &subject, body.rule_id).await?;
+    let (max_bytes, bandwidth_bps) = transfer_limits(
+        &body.protocol,
+        body.streams,
+        body.duration_secs,
+        body.max_bytes,
+        body.bandwidth_bps,
+    )?;
+    let req = DiagThroughputRequest {
+        task_id: body.task_id.to_string(),
+        rule_id: body.rule_id.to_string(),
+        protocol: body.protocol,
+        duration_secs: body.duration_secs,
+        streams: body.streams,
+        max_bytes,
+        bandwidth_bps,
+        ..Default::default()
+    };
+    let Some(Extension(dispatcher)) = dispatcher else {
+        return Err(ApiError::internal("diagnostic dispatcher not configured"));
+    };
+    let event = dispatcher
+        .throughput(node_id, req, (&subject).into())
+        .await?;
+    Ok(Json(ApiResponse::new(progress_dto(&event)?)))
+}
+
+pub async fn run_throughput(
     State(state): State<AppState>,
     AuthSubjectExtractor(subject): AuthSubjectExtractor,
     Path(node_id): Path<Uuid>,
@@ -530,6 +588,8 @@ async fn run_throughput(
 #[serde(deny_unknown_fields)]
 pub struct RingLogQuery {
     #[serde(default)]
+    pub route_id: Option<Uuid>,
+    #[serde(default)]
     pub max_entries: Option<u32>,
     #[serde(default)]
     pub since_unix: Option<i64>,
@@ -543,163 +603,86 @@ async fn run_ring_log(
     Path(node_id): Path<Uuid>,
     dispatcher: Option<Extension<Arc<dyn DiagTaskDispatcher>>>,
     Query(query): Query<RingLogQuery>,
-) -> Result<Json<ApiResponse<RingLogSnapshotDto>>, ApiError> {
+) -> Result<impl axum::response::IntoResponse, ApiError> {
+    use crate::services::auth::{AUTH_METHOD_COOKIE, ROLE_SUPER_ADMIN};
+    if subject.role != ROLE_SUPER_ADMIN || subject.auth_method != AUTH_METHOD_COOKIE {
+        return Err(ApiError::forbidden("Operator session required"));
+    }
     authorize_diag(&state, &subject).await?;
-    let req = validate_ring_log(node_id, &query)?;
     let Some(Extension(dispatcher)) = dispatcher else {
         return Err(ApiError::internal("diagnostic dispatcher not configured"));
     };
-    let snapshot = dispatcher.ring_log(node_id, req, subject.user_id).await?;
-    Ok(Json(ApiResponse::new(ring_log_dto(&snapshot))))
+    let result = if let Some(route) = query.route_id {
+        fetch_route_log(dispatcher.as_ref(), subject.user_id, node_id, route, &query).await?
+    } else {
+        fetch_log(dispatcher.as_ref(), subject.user_id, node_id, &query).await?
+    };
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(ApiResponse::new(result)),
+    ))
+}
+
+/// Collect one rule's entries after the caller authorizes access to that
+/// rule and node. Never fall back to a node-wide reply, even on old agents.
+pub async fn fetch_route_log(
+    dispatcher: &dyn DiagTaskDispatcher,
+    actor: Uuid,
+    node_id: Uuid,
+    route_id: Uuid,
+    query: &RingLogQuery,
+) -> Result<RingLogSnapshotDto, ApiError> {
+    if route_id.is_nil() || query.route_id.is_some_and(|id| id != route_id) {
+        return Err(invalid("route_id", "invalid rule filter"));
+    }
+    let filter = RingLogQuery {
+        route_id: Some(route_id),
+        ..query.clone()
+    };
+    fetch_log(dispatcher, actor, node_id, &filter).await
+}
+
+async fn fetch_log(
+    dispatcher: &dyn DiagTaskDispatcher,
+    actor: Uuid,
+    node_id: Uuid,
+    query: &RingLogQuery,
+) -> Result<RingLogSnapshotDto, ApiError> {
+    let request = validate_ring_log(node_id, query)?;
+    let snapshot = dispatcher.ring_log(node_id, request, actor).await?;
+    if Uuid::parse_str(&snapshot.node_id).ok() != Some(node_id) {
+        return Err(conflict("node_mismatch", "log identity mismatch"));
+    }
+    let mut response = ring_log_dto(&snapshot);
+    if query.route_id.is_some() {
+        // Never forward arbitrary text or a mismatched identity from a node.
+        response.entries.retain(|entry| {
+            entry.route_id == query.route_id
+                && entry.target == relvo_proto::rule_failure::TARGET
+                && relvo_proto::rule_failure::valid(&entry.message)
+                && entry.level == LogLevel::Error
+                && query
+                    .since_unix
+                    .is_none_or(|since| entry.timestamp.timestamp() >= since)
+        });
+        response
+            .entries
+            .drain(..response.entries.len().saturating_sub(20));
+    }
+    let max = query
+        .max_entries
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_RING_LOG_ENTRIES) as usize;
+    response
+        .entries
+        .drain(..response.entries.len().saturating_sub(max));
+    Ok(response)
 }
 
 fn invalid(field: &'static str, message: &'static str) -> ApiError {
     let mut err = ApiError::new(ErrorCode::ValidationFailed, message);
     err.params.insert("field".to_owned(), field.to_owned());
     err
-}
-
-fn validate_segment(dto: &DiagTaskRequestDto) -> Result<DiagTaskRequest, ApiError> {
-    if dto.task_id.is_nil() {
-        return Err(invalid("task_id", "task_id is invalid"));
-    }
-    if dto.rule_id.is_nil() {
-        return Err(invalid("rule_id", "rule_id is invalid"));
-    }
-    let bare = dto
-        .target_host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&dto.target_host);
-    if dto.target_host.is_empty()
-        || dto.target_host.len() > 255
-        || dto
-            .target_host
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-        || bare.is_empty()
-        || !valid_target_host(bare)
-    {
-        return Err(invalid("target_host", "target_host is invalid"));
-    }
-    if !(1..=65_535).contains(&dto.target_port) {
-        return Err(invalid("target_port", "target_port must be in 1..=65535"));
-    }
-    if !(1..=MAX_SEGMENT_PROBES).contains(&dto.probe_count) {
-        return Err(invalid("probe_count", "probe_count must be in 1..=8"));
-    }
-    if !(1..=MAX_TIMEOUT_MS).contains(&dto.timeout_ms) {
-        return Err(invalid("timeout_ms", "timeout_ms must be in 1..=15000"));
-    }
-    Ok(DiagTaskRequest {
-        task_id: dto.task_id.to_string(),
-        rule_id: dto.rule_id.to_string(),
-        target_host: dto.target_host.clone(),
-        target_port: dto.target_port,
-        probe_count: dto.probe_count,
-        timeout_ms: dto.timeout_ms,
-        include_hops: dto.include_hops,
-    })
-}
-
-fn validate_throughput(dto: &DiagThroughputRequestDto) -> Result<DiagThroughputRequest, ApiError> {
-    if dto.task_id.is_nil() {
-        return Err(invalid("task_id", "task_id is invalid"));
-    }
-    if dto.target_node_id.is_nil() {
-        return Err(invalid("target_node_id", "target_node_id is invalid"));
-    }
-    if dto.endpoint.is_empty()
-        || dto.endpoint.len() > 512
-        || dto
-            .endpoint
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(invalid("endpoint", "endpoint is invalid"));
-    }
-    if !(1..=MAX_THROUGHPUT_SECS).contains(&dto.duration_secs) {
-        return Err(invalid("duration_secs", "duration_secs must be in 1..=15"));
-    }
-    if dto.streams != 1 {
-        return Err(invalid("streams", "streams must be 1"));
-    }
-    if dto.via_endpoint.len() > 512 || dto.via_endpoint.chars().any(char::is_control) {
-        return Err(invalid("via_endpoint", "via_endpoint is invalid"));
-    }
-    if dto.server_name.len() > 512
-        || dto
-            .server_name
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err(invalid("server_name", "server_name is invalid"));
-    }
-    let pinned = dto.pinned_spki_sha256.to_lowercase();
-    if !pinned.is_empty() && (pinned.len() != 64 || hex_decode(&pinned).is_none()) {
-        return Err(invalid(
-            "pinned_spki_sha256",
-            "pinned_spki_sha256 must be empty or 64 hex chars",
-        ));
-    }
-    // Request-only secret: hex-decoded for the wire, never logged.
-    let tunnel_credential = match &dto.tunnel_credential {
-        None => Vec::new(),
-        Some(secret) => {
-            let text = secret.expose();
-            if text.is_empty() {
-                Vec::new()
-            } else {
-                hex_decode(&text.to_lowercase())
-                    .ok_or_else(|| invalid("tunnel_credential", "tunnel_credential must be hex"))?
-            }
-        }
-    };
-    Ok(DiagThroughputRequest {
-        task_id: dto.task_id.to_string(),
-        target_node_id: dto.target_node_id.to_string(),
-        endpoint: dto.endpoint.clone(),
-        scheme: dto.scheme.clone(),
-        duration_secs: dto.duration_secs,
-        streams: dto.streams,
-        via_endpoint: dto.via_endpoint.clone(),
-        server_name: dto.server_name.clone(),
-        pinned_spki_sha256: pinned,
-        tunnel_credential,
-    })
-}
-
-fn parse_min_level(raw: &str) -> Result<i32, ApiError> {
-    let value = match raw.to_lowercase().as_str() {
-        "trace" => ProtoLogLevel::Trace,
-        "debug" => ProtoLogLevel::Debug,
-        "info" => ProtoLogLevel::Info,
-        "warn" => ProtoLogLevel::Warn,
-        "error" => ProtoLogLevel::Error,
-        _ => return Err(invalid("min_level", "min_level is invalid")),
-    };
-    Ok(i32::from(value))
-}
-
-fn validate_ring_log(node_id: Uuid, query: &RingLogQuery) -> Result<RingLogRequest, ApiError> {
-    let max_entries = query.max_entries.unwrap_or(0);
-    if max_entries > MAX_RING_LOG_ENTRIES {
-        return Err(invalid("max_entries", "max_entries must be at most 1000"));
-    }
-    if query.since_unix.is_some_and(|since| since < 0) {
-        return Err(invalid("since_unix", "since_unix must be >= 0"));
-    }
-    let min_level = match &query.min_level {
-        None => i32::from(ProtoLogLevel::Unspecified),
-        Some(raw) if raw.is_empty() => i32::from(ProtoLogLevel::Unspecified),
-        Some(raw) => parse_min_level(raw)?,
-    };
-    Ok(RingLogRequest {
-        node_id: node_id.to_string(),
-        max_entries,
-        since_unix: query.since_unix,
-        min_level,
-    })
 }
 
 fn stage_dto(stage_state: i32) -> Option<DiagStage> {
@@ -723,6 +706,11 @@ fn progress_dto(event: &DiagProgressEvent) -> Result<DiagProgressEventDto, ApiEr
         stage_state: stage_dto(event.stage_state),
         completed: event.completed,
         throughput_mbps: event.throughput_mbps,
+        bytes_transferred: event.bytes_transferred,
+        packets_sent: event.packets_sent,
+        packets_received: event.packets_received,
+        packet_loss_pct: event.packet_loss_pct,
+        jitter_ms: event.jitter_ms,
         segments: event
             .segments
             .iter()
@@ -735,6 +723,7 @@ fn progress_dto(event: &DiagProgressEvent) -> Result<DiagProgressEventDto, ApiEr
                 reachable: s.reachable,
                 error_message: s.error_message.clone(),
                 handshake_rtt_ms: (s.handshake_rtt_ms > 0).then_some(s.handshake_rtt_ms),
+                dns_ms: s.dns_ms,
             })
             .collect(),
         error: event.error.as_ref().map(|e| DiagErrorDto {
@@ -762,6 +751,10 @@ fn ring_log_dto(snapshot: &RingLogSnapshot) -> RingLogSnapshotDto {
             .entries
             .iter()
             .map(|e| RingLogEntryDto {
+                route_id: e
+                    .route_id
+                    .as_deref()
+                    .and_then(|id| Uuid::parse_str(id).ok()),
                 timestamp: chrono::DateTime::from_timestamp(e.timestamp_unix, 0)
                     .unwrap_or(chrono::DateTime::UNIX_EPOCH),
                 level: level_dto(e.log_level),

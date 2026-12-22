@@ -725,3 +725,38 @@ async fn live_post_allow_one_mib_stream_sha256_matches() {
     assert_eq!(reply, b"done");
     finish(task).await.unwrap();
 }
+
+#[tokio::test]
+async fn mandatory_pre_dial_tls_and_complete_sni_obey_exact_two_kib_boundary() {
+    use relvo_core::peek::inspect_complete_sni;
+    let fixed = hello_sni_before_padding(0).0.len();
+    let policy = PeekPolicy {
+        require_tls: true,
+        reject_empty_sni: true,
+        ..Default::default()
+    };
+    for length in [2047, 2048, 2049] {
+        let (hello, _) = hello_sni_before_padding(length - fixed);
+        assert_eq!(hello.len(), length);
+        let expected = if length <= 2048 {
+            PeekDecision::Allow {
+                sni: Some("peek.example".into()),
+            }
+        } else {
+            PeekDecision::Block(BlockReason::PeekTimeout)
+        };
+        assert_eq!(inspect_complete_sni(&hello), expected);
+        let (decision, stream) =
+            peek_pre_dial_tls(hello.as_slice(), &policy, true, Duration::from_secs(1))
+                .await
+                .unwrap();
+        assert_eq!(decision, expected);
+        assert!(stream.into_parts().0.len() <= 2048);
+    }
+    let (mut client, server) = duplex(64);
+    client.write_all(&[0x16, 3, 1, 0, 40]).await.unwrap();
+    let (decision, _) = peek_pre_dial_tls(server, &policy, true, Duration::from_millis(25))
+        .await
+        .unwrap();
+    assert_eq!(decision, PeekDecision::Block(BlockReason::PeekTimeout));
+}

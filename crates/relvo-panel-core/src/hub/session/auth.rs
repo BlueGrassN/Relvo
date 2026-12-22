@@ -3,16 +3,15 @@ use super::{
 };
 use relvo_proto::v1::{AuthResponse, AuthResult};
 
-/// Pre-auth exchange. `Some(node_id)` on success (`AuthResult`
-/// accepted already queued); `None` = close (after a generic
-/// rejection `AuthResult` when the peer sent an `AuthResponse`).
+/// Return the success reply to the caller so it can invalidate the
+/// previous session under the same lock as the slot replacement.
 pub(super) async fn authenticate(
     hub: &Arc<Hub>,
     inbound: &mut mpsc::Receiver<ControlEnvelope>,
     outbound: &mpsc::Sender<ControlEnvelope>,
     expected_nonce: &[u8; 32],
     peer: &mut Option<ControlPeer>,
-) -> Option<Uuid> {
+) -> Option<(Uuid, ControlEnvelope)> {
     let envelope = tokio::select! {
         biased;
         () = super::peer_closed(peer) => return None,
@@ -35,7 +34,7 @@ pub(super) async fn authenticate(
                 "",
             );
             hub.extend_session(node_id, &mut response);
-            queue(hub, None, outbound, response).then_some(node_id)
+            Some((node_id, response))
         }
         Err(reason) => {
             tracing::warn!(reason, "agent authentication rejected");

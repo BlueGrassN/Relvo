@@ -2,16 +2,14 @@
 //! for the supervisor loop (extracted from `supervisor.rs` for the
 //! per-file line cap, mirroring `diag.rs`/`tunnel.rs`):
 //!
-//! - [`State::on_cert_tick`]: driven by the existing 60s compact
-//!   ticker; when `enroll::renew::is_due` (29d threshold) and the
+//! - [`State::on_cert_tick`]: driven by authenticated synchronization
+//!   and the 60s compact ticker; when `enroll::renew::is_due` (29d threshold) and the
 //!   link is up, sends one in-flight-bounded `CertRenewRequest`.
 //! - [`State::on_cert_renew_response`]: validate→persist→swap via
 //!   `enroll::renew::apply_response`; failures keep the old cert
 //!   and back off 1h.
-//! - [`State::apply_grace_state`]: canonical `max_offline_secs`
-//!   translation for `MtlsPeerPolicy::set_control_plane_state`
-//!   (`None` → grace until cert expiry, `Some(cap)` verbatim),
-//!   computed once per disconnect and cached.
+//! - The bridge updates this identity's mTLS deadline synchronously.
+//!   It does not depend on draining the supervisor event queue.
 //! - [`State::enforce_offline_cap`]: `Some(cap)` exceeded →
 //!   forced flush per sample tick + one warn per transition.
 //!   Listeners are deliberately NOT torn down (forwarding from
@@ -25,39 +23,16 @@ use tracing::{error, info, warn};
 use super::{CERT_RENEW_INFLIGHT_TIMEOUT_SECS, State, now_unix};
 
 impl State {
-    /// Canonical grace translation on every connection-state
-    /// event: connected clears grace; disconnected derives the
-    /// effective grace once (at the disconnect instant) and
-    /// reuses it for repeated offline events so the deadline
-    /// stays anchored at the original disconnect.
-    pub(super) fn apply_grace_state(&mut self, connected: bool, now: i64) {
-        if connected {
-            self.grace_secs_cached = None;
-            self.offline_cap_warned = false;
-            self.policy.set_control_plane_state(true, None);
-        } else {
-            let grace = self.grace_secs_cached.unwrap_or_else(|| {
-                u64::try_from(
-                    self.agent_config
-                        .effective_grace_secs(self.identity.expires_at_unix(), now),
-                )
-                .unwrap_or(0)
-            });
-            self.grace_secs_cached = Some(grace);
-            self.policy.set_control_plane_state(false, Some(grace));
-        }
-    }
-
-    /// 60s-tick renewal check: bounded to one in-flight request
+    /// Renewal check: bounded to one in-flight request
     /// (cleared on response/error or after the wait bound), only
     /// sent while connected, silent on the happy path.
     pub(super) fn on_cert_tick(&mut self) {
         let now = now_unix();
-        if self.cert_inflight {
+        if self.cert_inflight.is_some() {
             if now.saturating_sub(self.cert_sent_at) <= CERT_RENEW_INFLIGHT_TIMEOUT_SECS {
                 return;
             }
-            self.cert_inflight = false;
+            self.cert_inflight = None;
             warn!("certificate renewal response timed out; clearing in-flight flag to retry");
         }
         if now < self.cert_retry_after || !self.link.is_connected() {
@@ -69,8 +44,12 @@ impl State {
             now,
         );
         if let Some(envelope) = envelope {
-            self.late_sink.send(envelope);
-            self.cert_inflight = true;
+            let request = envelope.msg_id.clone();
+            if !self.late_sink.try_send(envelope) {
+                warn!("certificate renewal request could not be queued");
+                return;
+            }
+            self.cert_inflight = Some(request);
             self.cert_sent_at = now;
             info!(
                 serial = %self.identity.serial_hex(),
@@ -84,7 +63,7 @@ impl State {
     /// validated swap on success (info with new serial/expiry),
     /// old cert retained + 1h backoff on failure (loud error).
     pub(super) fn on_cert_renew_response(&mut self, resp: &CertRenewResponse, now: i64) {
-        self.cert_inflight = false;
+        self.cert_inflight = None;
         match crate::enroll::renew::apply_response(
             &self.identity,
             resp,
@@ -93,6 +72,7 @@ impl State {
         ) {
             Ok(()) => {
                 self.cert_retry_after = 0;
+                self.poll_rotation();
                 info!(
                     serial = %self.identity.serial_hex(),
                     expires_at_unix = self.identity.expires_at_unix(),

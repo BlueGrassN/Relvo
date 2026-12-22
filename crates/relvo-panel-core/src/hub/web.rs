@@ -64,7 +64,7 @@ pub fn diag_viewer(event: &PanelEvent) -> Option<DiagViewer> {
     serde_json::from_value(event.payload.get(VIEWER)?.clone()).ok()
 }
 
-pub(super) fn mark_viewer(payload: &mut serde_json::Value, viewer: Option<DiagViewer>) {
+pub(crate) fn mark_viewer(payload: &mut serde_json::Value, viewer: Option<DiagViewer>) {
     if let (Some(object), Some(viewer)) = (payload.as_object_mut(), viewer) {
         object.insert(VIEWER.to_owned(), serde_json::json!(viewer));
     }
@@ -99,16 +99,8 @@ pub fn project(event: &PanelEvent, seq: u64) -> WebEvent {
     }
 }
 
-/// Max segments carried in the web `diag.progress` payload.
-///
-/// A route has at most 3 hops (`MAX_STATIC_HOPS` in the route
-/// validator, `MAX_TUNNEL_HOPS` in core) and the agent emits one
-/// segment per hop; one extra slot covers a handshake/terminal
-/// segment. The wire `repeated` field is otherwise unbounded, so
-/// the web projection (not the pending-waiter delivery, which
-/// forwards the full proto event) truncates past this cap and
-/// logs a warning.
-pub const MAX_DIAG_PROGRESS_SEGMENTS: usize = 4;
+/// At most one record per authenticated edge plus the final target.
+pub const MAX_DIAG_PROGRESS_SEGMENTS: usize = u8::MAX as usize + 1;
 
 /// Web projection of one proto `DiagSegmentResult`. JSON keys
 /// match `DiagSegmentResultDto` field-for-field; `from_node_id`
@@ -122,6 +114,10 @@ pub struct DiagSegmentProjection {
     pub packet_loss_pct: f64,
     pub reachable: bool,
     pub error_message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handshake_rtt_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_ms: Option<f64>,
 }
 
 impl From<&DiagSegmentResult> for DiagSegmentProjection {
@@ -134,6 +130,8 @@ impl From<&DiagSegmentResult> for DiagSegmentProjection {
             packet_loss_pct: segment.packet_loss_pct,
             reachable: segment.reachable,
             error_message: segment.error_message.clone(),
+            handshake_rtt_ms: (segment.handshake_rtt_ms > 0).then_some(segment.handshake_rtt_ms),
+            dns_ms: segment.dns_ms,
         }
     }
 }
@@ -176,6 +174,11 @@ pub struct DiagProgressProjection {
     pub stage_state: i32,
     pub completed: bool,
     pub throughput_mbps: f64,
+    pub bytes_transferred: u32,
+    pub packets_sent: u32,
+    pub packets_received: u32,
+    pub packet_loss_pct: f64,
+    pub jitter_ms: f64,
     pub segments: Vec<DiagSegmentProjection>,
     pub error: Option<DiagErrorProjection>,
 }
@@ -185,12 +188,13 @@ pub struct DiagProgressProjection {
 /// dropped (first segments kept, wire order preserved) with a
 /// warning; pending-waiter delivery is unaffected.
 #[must_use]
-pub fn project_diag_progress(event: &DiagProgressEvent) -> DiagProgressProjection {
-    if event.segments.len() > MAX_DIAG_PROGRESS_SEGMENTS {
+pub fn project_diag_progress(event: &DiagProgressEvent, path_limit: u8) -> DiagProgressProjection {
+    let limit = usize::from(path_limit) + 1;
+    if event.segments.len() > limit {
         tracing::warn!(
             task_id = %event.task_id,
             received = event.segments.len(),
-            kept = MAX_DIAG_PROGRESS_SEGMENTS,
+            kept = limit,
             "diag progress segments truncated for web projection"
         );
     }
@@ -200,10 +204,15 @@ pub fn project_diag_progress(event: &DiagProgressEvent) -> DiagProgressProjectio
         stage_state: event.stage_state,
         completed: event.completed,
         throughput_mbps: event.throughput_mbps,
+        bytes_transferred: event.bytes_transferred,
+        packets_sent: event.packets_sent,
+        packets_received: event.packets_received,
+        packet_loss_pct: event.packet_loss_pct,
+        jitter_ms: event.jitter_ms,
         segments: event
             .segments
             .iter()
-            .take(MAX_DIAG_PROGRESS_SEGMENTS)
+            .take(limit)
             .map(DiagSegmentProjection::from)
             .collect(),
         error: event.error.as_ref().map(DiagErrorProjection::from),

@@ -79,6 +79,21 @@ afterEach(() => {
 afterAll(() => vi.unstubAllGlobals());
 
 describe('explicit operator snapshots', () => {
+  it('requires a verified rule id on every entry when reading one rule', async () => {
+    viewer.open(node, actor, other.id);
+    network.mockResolvedValueOnce(snapshot([{ ...line, route_id: other.id }]));
+    await viewer.load(current());
+    const request = network.mock.calls[0][0];
+    expect(new URL(request.url).searchParams.get('route_id')).toBe(other.id);
+    expect(current().result.status).toBe('ready');
+    for (const foreign of [line, { ...line, route_id: node.id }]) {
+      network.mockResolvedValueOnce(snapshot([{ ...line, route_id: other.id }, foreign]));
+      await viewer.load(current());
+      expect(current().result).toEqual({ status: 'failed', errorKey: 'log.invalid' });
+    }
+    expect(client.getQueryCache().getAll()).toHaveLength(1);
+  });
+
   it('uses a bounded GET only on request, with no React Query payload or browser cache', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-12T07:01:00Z'));

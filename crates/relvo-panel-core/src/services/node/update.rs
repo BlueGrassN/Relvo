@@ -8,9 +8,9 @@ use serde_json::Value;
 use super::crud::canonical_pool_spec;
 use super::validate::{
     billing_direction_from_str, billing_direction_to_str, over_limit_action_from_str,
-    over_limit_action_to_str, status_from_str, status_to_str, validate_billing_fields,
-    validate_ed25519_pubkey, validate_listen_ips, validate_name, validate_nat_port_map,
-    validate_public_addrs, validate_status_transition, validate_tunnel_endpoint,
+    over_limit_action_to_str, status_from_str, status_to_str, update_endpoint,
+    validate_billing_fields, validate_ed25519_pubkey, validate_listen_ips, validate_name,
+    validate_nat_port_map, validate_public_addrs, validate_status_transition,
 };
 use crate::entity::node;
 use crate::error::ApiError;
@@ -37,6 +37,7 @@ pub(super) struct MergedNodeUpdate {
 pub(super) fn validate_node_update(
     current: &node::Model,
     req: &crate::dto::NodeUpdateRequest,
+    streams: crate::state::AssignedStreams,
 ) -> Result<MergedNodeUpdate, ApiError> {
     let name = match &req.name {
         Some(value) => validate_name(value, "name")?,
@@ -72,7 +73,7 @@ pub(super) fn validate_node_update(
         None => current.public_addrs.clone(),
     };
     let tunnel_endpoint = match &req.tunnel_endpoint {
-        Some(value) => validate_tunnel_endpoint(value)?,
+        Some(value) => update_endpoint(&current.tunnel_endpoint, value, streams)?,
         None => current.tunnel_endpoint.clone(),
     };
     let ed25519_pubkey = match &req.ed25519_pubkey {

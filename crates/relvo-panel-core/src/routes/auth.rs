@@ -173,7 +173,18 @@ async fn login(
             return Err(err);
         }
     };
-    let audit = AuditService::new(state.db.clone());
+    Ok(login_response(&auth, &headers, ip, email_norm, outcome).await)
+}
+
+/// Issue the standard cookie pair and success audit for an admitted login.
+pub async fn login_response(
+    auth: &AuthService,
+    headers: &HeaderMap,
+    ip: IpAddr,
+    email_norm: String,
+    outcome: crate::services::auth::LoginOutcome,
+) -> Response {
+    let audit = AuditService::new(auth.sessions().db().clone());
     if let Err(audit_err) = audit
         .record_for(
             &outcome.subject,
@@ -189,7 +200,7 @@ async fn login(
         tracing::warn!(error = %audit_err, "login success audit failed");
     }
     let ttl_secs = auth.sessions().ttl().num_seconds();
-    let secure = wants_secure(&headers);
+    let secure = wants_secure(headers);
     let headers_out = cookie_headers(&[
         build_cookie(
             SESSION_COOKIE_NAME,
@@ -206,12 +217,12 @@ async fn login(
             secure,
         ),
     ]);
-    Ok((
+    (
         StatusCode::OK,
         headers_out,
         Json(ApiResponse::new(MeResponse::from(&outcome.subject))),
     )
-        .into_response())
+        .into_response()
 }
 
 async fn logout(
@@ -296,6 +307,14 @@ async fn capabilities(
             Err(err) if err.code == ErrorCode::Forbidden => {}
             Err(err) => return Err(err),
         }
+    }
+    if subject.is_some()
+        && let Some(limit) = state.assigned_streams.path_limit
+    {
+        extra.push(format!("routes.max_hops.{limit}"));
+    }
+    if let Some(viewer) = subject.as_ref() {
+        extra.extend(state.authorizer.session_capabilities(viewer).await);
     }
     let service = CapabilitiesService::with_extensions(extra);
     Ok(Json(ApiResponse::new(

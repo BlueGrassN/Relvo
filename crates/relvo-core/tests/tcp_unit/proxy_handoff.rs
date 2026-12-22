@@ -14,12 +14,11 @@ fn header(v1: bool, source: SocketAddr, destination: SocketAddr) -> Vec<u8> {
     encode(source, destination).unwrap().to_vec()
 }
 
-async fn round_trip(input: ProxyProtoMode, v1: bool, output: ProxyProtoMode) {
+async fn round_trip(input: ProxyProtoMode, v1: bool, output: ProxyProtoMode, claimed: SocketAddr) {
     let backend = listener().await;
     let destination = fixture_target(backend.local_addr().unwrap().port());
-    let claimed: SocketAddr = "192.0.2.3:54321".parse().unwrap();
     let guard = Arc::new(GuardModule::new(
-        SourceIpPolicy::parse(&["192.0.2.3"], &[]).unwrap(),
+        SourceIpPolicy::parse(&[claimed.ip().to_string()], &[]).unwrap(),
         None,
     ));
     let metrics = Arc::new(RuleMetrics::default());
@@ -37,11 +36,26 @@ async fn round_trip(input: ProxyProtoMode, v1: bool, output: ProxyProtoMode) {
     );
     let pool = relay.pipes.clone();
     let (mut client, _, task) = connect(relay).await;
-    let mut first = header(v1, claimed, client.peer_addr().unwrap());
+    let original = if claimed.is_ipv6() {
+        "[2001:db8::4]:443".parse().unwrap()
+    } else {
+        client.peer_addr().unwrap()
+    };
+    let mut first = header(v1, claimed, original);
     first.extend_from_slice(b"retained");
     client.write_all(&first).await.unwrap();
 
     let (mut target, _) = backend.accept().await.unwrap();
+    let destination = if claimed.is_ipv6() {
+        SocketAddr::new(
+            std::net::Ipv4Addr::new(198, 18, 0, 1)
+                .to_ipv6_mapped()
+                .into(),
+            destination.port(),
+        )
+    } else {
+        destination
+    };
     let mut expected = header(output == ProxyProtoMode::V1Only, claimed, destination);
     expected.extend_from_slice(b"retained");
     let mut actual = vec![0; expected.len()];
@@ -88,9 +102,14 @@ async fn trusted_inbound_to_direct_outbound_matrix() {
         (AutoAccept, false),
     ] {
         for output in [V1Only, V2Only] {
-            timeout(DEADLINE, round_trip(input, v1, output))
+            for claimed in ["192.0.2.3:54321", "[2001:db8::3]:54321"] {
+                timeout(
+                    DEADLINE,
+                    round_trip(input, v1, output, claimed.parse().unwrap()),
+                )
                 .await
                 .unwrap();
+            }
         }
     }
 }

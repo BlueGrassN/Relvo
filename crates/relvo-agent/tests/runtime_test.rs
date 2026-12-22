@@ -31,7 +31,7 @@ use relvo_proto::v1::{
     rule_delta_op::Op,
 };
 use relvo_sys_io::PipePool;
-use relvo_transport::frame::{FrameCmd, NextHopSpec, RvFrameHeader};
+use relvo_transport::frame::{FrameCmd, RvFrameHeader};
 use relvo_transport::registry::TransportRegistry;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -141,6 +141,7 @@ fn runtime_canonical_delta_golden_bytes() {
         ..Default::default()
     };
     let batch = SignedDeltaBatch {
+        advance_row_versions: false,
         cluster_epoch: "e1".to_owned(),
         base_version: 0,
         target_version: 1,
@@ -550,42 +551,28 @@ fn runtime_wal_compaction_merges_disjoint_unsent_keys_never_sent() {
     assert!(wal.mark_sent(sent_batch.seq_id).unwrap());
     // Young batches are not compacted.
     let young = wal.compact(100).unwrap();
-    assert_eq!(young.merged_batches, 0);
+    assert_eq!(young.packed_slots, 0);
 
     let outcome = wal.compact(4201).unwrap();
-    assert_eq!(outcome.merged_batches, 3);
-    let merged_seq = outcome.new_seq_id.unwrap();
-    let pending = wal.pending();
-    // The sent batch is untouched under its original seq.
+    assert_eq!(outcome.packed_slots, 2);
+    assert_eq!(wal.pending_count(), 2);
+    let merged_seq = b.seq_id;
+    assert_eq!(wal.next_seq_id(), d.seq_id + 1);
+    // The sent singleton stays separate. The delivery page preserves
+    // every original timestamp and rule/leg/hour counter verbatim.
+    let expected_next = d.seq_id + 1;
+    assert_eq!(wal.pending(), [sent_batch.clone(), b, c, d]);
+    assert!(wal.is_sent(sent_batch.seq_id));
     assert!(
-        pending
-            .iter()
-            .any(|r| r.seq_id == sent_batch.seq_id && r.items[0].raw_in == 100)
+        !wal.ack(&TrafficBatchAck {
+            seq_id: merged_seq,
+            accepted_items: 3,
+            ..Default::default()
+        })
+        .unwrap(),
+        "a page cannot be acknowledged before handoff"
     );
-    let merged = pending
-        .iter()
-        .find(|r| r.seq_id == merged_seq)
-        .expect("merged batch pending");
-    assert_eq!(merged.items.len(), 3, "rule and hour buckets stay separate");
-    let hour0 = merged
-        .items
-        .iter()
-        .find(|i| i.rule_id == RULE_A && i.period_hour_unix == 2)
-        .unwrap();
-    assert_eq!(hour0.raw_in, 10);
-    assert!(
-        merged
-            .items
-            .iter()
-            .any(|i| i.rule_id == RULE_B && i.raw_in == 5)
-    );
-    let hour1 = merged
-        .items
-        .iter()
-        .find(|i| i.period_hour_unix == 3600)
-        .unwrap();
-    assert_eq!(hour1.raw_in, 7);
-    let _ = (b.seq_id, c.seq_id, d.seq_id);
+    assert!(wal.mark_sent(merged_seq).unwrap());
 
     // After compaction rewrite, ACK + restart still never reuses seqs.
     assert!(
@@ -601,7 +588,8 @@ fn runtime_wal_compaction_merges_disjoint_unsent_keys_never_sent() {
     let next = reopened
         .append_batch("node-1", vec![wal_item(RULE_A, ingress, 1, 4300)], 4300)
         .unwrap();
-    assert_eq!(next.seq_id, merged_seq + 1);
+    assert_eq!(next.seq_id, expected_next);
+    assert_eq!(reopened.pending(), [sent_batch, next]);
 }
 
 #[test]
@@ -746,6 +734,12 @@ async fn free_port() -> u16 {
 /// `allow_private_lan`); the rule listener and test client stay on
 /// loopback. UDP `connect` only selects a route — no traffic is sent.
 fn local_lan_ip() -> String {
+    // The dedicated namespace has only lo and no default route. Its
+    // validated fixture maps this address to the local echo service.
+    if std::env::var_os("RELVO_TEST_NETNS").is_some() {
+        retirement::assert_isolated();
+        return "198.18.0.1".to_owned();
+    }
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     socket.connect("8.8.8.8:80").unwrap();
     socket.local_addr().unwrap().ip().to_string()
@@ -856,6 +850,12 @@ fn signed_directional_rates_recompile_when_only_one_direction_changes() {
 
 #[path = "runtime/direct_targets.rs"]
 mod direct_targets;
+#[path = "runtime/epoch_guard.rs"]
+mod epoch_guard;
+#[path = "runtime/exact_sni.rs"]
+mod exact_sni;
+#[path = "runtime/offline.rs"]
+mod offline;
 #[path = "runtime/periodic_billing.rs"]
 mod periodic_billing;
 #[path = "runtime/retirement.rs"]
@@ -1089,16 +1089,26 @@ fn runtime_metrics_shape_and_quota_hint_monotonicity() {
 
 // ---------- Tunnel policy, snapshot persistence, and traffic accounting ----------
 
-fn relay_frame(rule: &str, next: Uuid, endpoint: &str) -> RvFrameHeader {
+fn local_stage(rule: &mut RuleSpec) {
+    rule.tunnel_direction = relvo_proto::v1::TunnelDirection::Forward.into();
+    for hop in &mut rule.hops {
+        hop.origin = relvo_proto::v1::NodeOrigin::Local.into();
+    }
+    rule.pro_extensions.insert(
+        relvo_proto::stage::CAPABILITY.into(),
+        relvo_proto::stage::Stage {
+            plan: [9; 16],
+            remaining: 1,
+        }
+        .encode(),
+    );
+}
+
+fn relay_frame(rule: &str) -> RvFrameHeader {
     RvFrameHeader {
         rule_id: Uuid::parse_str(rule).unwrap(),
         cmd: FrameCmd::TcpConnect,
-        remaining_hops: vec![NextHopSpec {
-            next_node_id: next,
-            scheme_code: 2,
-            endpoint: endpoint.to_owned(),
-            via_endpoint: None,
-        }],
+        plan: Some([9; 16]),
         target: "127.0.0.1:9".to_owned(),
         flags: 0,
         hop_ttl: 1,
@@ -1159,6 +1169,9 @@ async fn runtime_tunnel_rotation_rebuilds_or_goes_stale() {
             r
         }],
     );
+    local_stage(&mut full.rules[0]);
+    full.required_extensions
+        .push(relvo_proto::stage::CAPABILITY.into());
     full.required_extensions
         .push(relvo_proto::SIGNED_TUNNEL_ROLE_CAPABILITY.into());
     sign_full(&mut full, &harness.signing);
@@ -1173,7 +1186,7 @@ async fn runtime_tunnel_rotation_rebuilds_or_goes_stale() {
         .expect("factory installs");
     assert!(!harness.runtime.tunnel_stale());
     let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let mut frame = relay_frame(RULE_A, Uuid::parse_str(NODE_X).unwrap(), "x.invalid:443");
+    let mut frame = relay_frame(RULE_A);
     frame.target = format!("{}:{echo_port}", local_lan_ip());
     let installed = harness.runtime.tunnel_policy().expect("policy installed");
     assert!(
@@ -1428,11 +1441,15 @@ fn runtime_wal_compact_failure_rolls_back() {
     let reopened = TrafficWal::open(&path, WalConfig::default()).unwrap();
     assert_eq!(reopened.pending().len(), 2);
     let outcome = reopened.compact(601).unwrap();
-    assert_eq!(outcome.merged_batches, 2);
+    assert_eq!(outcome.packed_slots, 1);
+    assert_eq!(reopened.pending_count(), 1);
+    assert_eq!(reopened.pending(), pending);
+    assert_eq!(reopened.next_seq_id(), 3);
     assert_eq!(
-        reopened.pending()[0]
-            .items
-            .iter()
+        reopened
+            .pending()
+            .into_iter()
+            .flat_map(|r| r.items)
             .map(|i| i.raw_in)
             .sum::<u64>(),
         30
@@ -1543,7 +1560,54 @@ async fn runtime_resend_compact_concurrent_no_double_count() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn runtime_replay_synthesizes_applied_statuses() {
+async fn runtime_replay_after_restart_checks_the_listener_before_reporting_success() {
+    let dir = temp_dir("restart-before-bind");
+    let (signing, verifying) = panel();
+    let config = RuntimeConfig::new(Uuid::parse_str(LOCAL).unwrap(), verifying, dir.clone());
+    let busy = tokio::net::TcpListener::bind(("0.0.0.0", 0)).await.unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let mut full = full_with_epoch("epoch-1", 1, vec![direct_rule(port, 8080, 1)]);
+    sign_full(&mut full, &signing);
+    let store = SnapshotStore::with_persist_path(
+        verifying,
+        VerifyOptions::default(),
+        dir.join("snapshot.wal"),
+    );
+    let applied = store.apply_full(&full, now_unix()).unwrap();
+    store.persist(&applied.persist).unwrap();
+    drop(store);
+
+    let mut harness = test_runtime_with_config(signing, config);
+    for _ in 0..2 {
+        let report = harness
+            .runtime
+            .apply_full_snapshot(&full, now_unix())
+            .await
+            .unwrap();
+        assert!(!report.changed);
+        assert_eq!(report.statuses.len(), 1);
+        assert_eq!(report.statuses[0].sync_state, i32::from(SyncState::Failed));
+        assert_eq!(report.statuses[0].actual_listen_port, 0);
+        let error = report.statuses[0].error.as_ref().unwrap();
+        assert_eq!(error.params["io_kind"], "AddrInUse");
+    }
+    drop(busy);
+    let recovered = harness
+        .runtime
+        .apply_full_snapshot(&full, now_unix())
+        .await
+        .unwrap();
+    assert!(!recovered.changed);
+    assert_eq!(recovered.statuses.len(), 1);
+    let status = &recovered.statuses[0];
+    assert_eq!(status.sync_state, i32::from(SyncState::Applied));
+    assert_eq!(status.actual_listen_port, u32::from(port));
+    assert!(status.error.is_none());
+    TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_replay_reuses_applied_statuses() {
     let dir = temp_dir("runtime-replay");
     let mut harness = test_runtime(dir);
     let echo_port = spawn_echo_server().await;
@@ -1564,7 +1628,7 @@ async fn runtime_replay_synthesizes_applied_statuses() {
     assert_eq!(
         replay.statuses.len(),
         1,
-        "replay re-ACKs with synthesized statuses"
+        "replay reports the installed listener"
     );
     assert_eq!(replay.statuses[0].sync_state, i32::from(SyncState::Applied));
     assert_eq!(
@@ -1988,6 +2052,9 @@ async fn runtime_compile_fails_closed_on_unsupported_params() {
         }
         let mut full = full_with_epoch("epoch-1", 1, vec![rule]);
         if !full.rules[0].hops.is_empty() {
+            local_stage(&mut full.rules[0]);
+            full.required_extensions
+                .push(relvo_proto::stage::CAPABILITY.into());
             full.required_extensions
                 .push(relvo_proto::SIGNED_TUNNEL_ROLE_CAPABILITY.into());
         }
@@ -2026,7 +2093,7 @@ async fn runtime_compile_fails_closed_on_unsupported_params() {
     assert!(message.contains("multiple"), "multi message: {message}");
 
     let (state, message) = status_for(|rule| {
-        rule.outbound_proxy_proto = 10;
+        rule.outbound_proxy_proto = relvo_proto::v1::OutboundProxyProto::V2.into();
         rule.hops = vec![HopSpec {
             hop_index: 0,
             node_id: NODE_X.into(),
@@ -2042,7 +2109,7 @@ async fn runtime_compile_fails_closed_on_unsupported_params() {
 
     // Direct outbound PP and a plumbed peek timeout compile cleanly.
     let (state, message) = status_for(|rule| {
-        rule.outbound_proxy_proto = 10;
+        rule.outbound_proxy_proto = relvo_proto::v1::OutboundProxyProto::V2.into();
         rule.guard = Some(GuardPolicy {
             peek_timeout_ms: 750,
             ..Default::default()
@@ -2052,15 +2119,16 @@ async fn runtime_compile_fails_closed_on_unsupported_params() {
     .await;
     assert_eq!(state, i32::from(SyncState::Applied), "direct PP: {message}");
 
-    // A non-first hop cannot present a grant. Check the signed assignment
-    // directly, before the runtime could attempt to install a listener.
+    // A relay's outgoing hop cannot present a grant. Check the signed
+    // assignment before the runtime could attempt to install a listener.
     let mut rule = direct_rule(free_port().await, 9, 1);
     rule.tunnel_assignment = Some(relvo_proto::v1::TunnelAssignment {
         recipient_node_id: LOCAL.into(),
-        role: relvo_proto::v1::TunnelRole::Ingress.into(),
-        ..Default::default()
+        role: relvo_proto::v1::TunnelRole::Relay.into(),
+        hop_index: Some(0),
+        predecessor_node_ids: vec![NODE_X.into()],
     });
-    rule.hops = [NODE_X, NODE_Y]
+    rule.hops = [LOCAL, NODE_Y]
         .into_iter()
         .enumerate()
         .map(|(i, node)| HopSpec {
@@ -2071,6 +2139,7 @@ async fn runtime_compile_fails_closed_on_unsupported_params() {
             ..Default::default()
         })
         .collect();
+    local_stage(&mut rule);
     assert!(relvo_proto::validate_tunnel_assignment(&rule, LOCAL).is_ok());
     rule.hops[1].grant_id = Some(Uuid::from_u128(1234).to_string());
     rule.hops[1].proof = Some(vec![9; 64]);

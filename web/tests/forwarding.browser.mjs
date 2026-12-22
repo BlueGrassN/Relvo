@@ -189,6 +189,8 @@ test('admin saves, reuses and edits tunneled rules, then corrects a batch on a n
   const setTransport = async transport => {
     const next = structuredClone(templates.paths);
     next[0].legs.at(-1).transport = transport;
+    next[0].legs.at(-1).automatic = transport === 'tls';
+    next[0].legs.at(-1).endpoint = 'tyo.example.com:' + (transport === 'tls' ? 8443 : 9443);
     changeTemplates(next);
     await notify(browser, templates);
   };
@@ -512,7 +514,7 @@ test('editing a rejected port replaces the stale server error with live validati
       if (reject && request.method === 'POST' && new URL(request.url).pathname.endsWith('/routes')) {
         reject = false;
         return Response.json({ code: 'VALIDATION_FAILED', message: 'Port conflict',
-          params: { field: 'listen_port_start' } }, { status: 400 });
+          request_id:'r4',details: { field: 'listen_port_start' } }, { status: 400 });
       }
       return original(request);
     };
@@ -540,7 +542,7 @@ test('editing a rejected port replaces the stale server error with live validati
   assert.equal(creates[0].listen_port_start, 21001);
 });
 
-test('direct TCP checks the client SNI and previews directional overrides without changing the rule default', async t => {
+test('direct TCP checks the SNI deny list and previews directional overrides without changing the rule default', async t => {
   const { api, creates } = fixture();
   const browser = await chrome(t, api, 'en');
   const { click, visit, wait, width } = browser;
@@ -550,13 +552,6 @@ test('direct TCP checks the client SNI and previews directional overrides withou
   await press('.rt-plus');
   await choose('#wiz-entry', entry.id);
   await controls(browser).expand('.rt-extras');
-  await controls(browser).expand('.rt-editor-options > details:has(#wiz-matcher-type)');
-  await choose('#wiz-matcher-type', 'tls_sni');
-  await present('#wiz-direction option[value=reverse]:disabled');
-  await enter('#wiz-matcher-value', '*.example.com');
-  await press(primary);
-  await present('#wiz-matcher-value-error');
-  await enter('#wiz-matcher-value', 'Shop.Example.com');
   await enter(host, 'origin.example.com');
   await enter(port, '443');
   await controls(browser).expand('.rt-speed');
@@ -565,7 +560,7 @@ test('direct TCP checks the client SNI and previews directional overrides withou
   await wait("document.querySelector('.rt-advanced[open]')?.getAnimations({ subtree: true }).length === 0");
   await click('.rt-advanced details:has(#guard-sni-deny) > summary');
   await present('.rt-advanced details[open] #guard-sni-deny');
-  await enter('#guard-sni-deny', 'SHOP.example.com');
+  await enter('#guard-sni-deny', '*.example.com');
   await press(primary);
   await present('#guard-sni-deny-error');
   assert.equal(creates.length, 0);
@@ -585,7 +580,8 @@ test('direct TCP checks the client SNI and previews directional overrides withou
   await press(primary);
   await closed();
   assert.equal(creates.length, 1);
-  assert.equal(creates[0].matcher_value, 'shop.example.com');
+  assert.equal(creates[0].matcher_type, 'port');
+  assert.equal(creates[0].matcher_value, '');
   assert.deepEqual(creates[0].guard.sni_blacklist, ['other.example.com']);
   assert.equal(creates[0].rate_limit.default_rate_bps, 100_000_000);
   assert.equal(creates[0].bandwidth_up_bps, 2_000_000);
@@ -629,8 +625,12 @@ test('online node opens a preselected rule, without carrying the choice into the
   const browser = await chrome(t, api, 'zh');
   const { visit, click, wait } = browser;
   const { closed, value, present, press } = controls(browser);
-  await visit('/nodes', '.net-actions button[popovertarget]');
-  await click('.net-actions button[popovertarget]');
+  const actions = '.net-actions[aria-label="' + entry.name + '"] button[popovertarget]';
+  // Keep the full popover visible. Centering a clipped menu item in the
+  // default headless viewport scrolls the menu between measure and click.
+  await browser.width(1280, 900);
+  await visit('/nodes', actions);
+  await click(actions);
   await click('.net-menu:popover-open a[href$="/routes?create=1"]');
   await value('#wiz-entry', entry.id);
   await value('#wiz-ingress', ingress.id);

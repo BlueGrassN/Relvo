@@ -219,7 +219,6 @@ impl DirectSessions {
         }
         let evict = |sessions: &mut Self, reason: &'static str| {
             tracing::warn!(
-                client = %key.peer,
                 from_version = current.version,
                 to_version = latest.version,
                 reason,
@@ -242,6 +241,11 @@ impl DirectSessions {
         }
         if current.proxy.send_v2 != latest.proxy.send_v2 {
             return evict(self, "upstream proxy mode changed");
+        }
+        if !current.guard.same_policy(&latest.guard)
+            || (latest.guard.policy.is_some() && !current.guard.shares_occupancy(&latest.guard))
+        {
+            return evict(self, "admission policy changed");
         }
         let migrated_permit = if Arc::ptr_eq(&current.guard, &latest.guard) {
             // Same immutable guard module: its source policy and counters
@@ -291,7 +295,15 @@ impl DirectSessions {
     ) {
         let gauge = route.metrics.as_ref().map(UdpSessionGauge::track);
         let route = Arc::new(ArcSwap::from(route));
-        let reply = self.reply_exits.track_future(reply(route.clone()));
+        let termination = crate::traits::ConnPermit::termination(&permit);
+        let pump = reply(route.clone());
+        let reply = self.reply_exits.track_future(async move {
+            tokio::select! {
+                biased;
+                () = crate::traits::terminated(termination.as_ref()) => Ok(()),
+                result = pump => result,
+            }
+        });
         let replies = self.replies.spawn(reply);
         self.reply_keys.insert(replies.id(), key);
         let session = DirectSession {
@@ -316,11 +328,10 @@ impl DirectSessions {
         self.shard.pop_oldest(u64::MAX)
     }
 
-    fn note_capacity_drop(&mut self, client: SocketAddr) {
+    fn note_capacity_drop(&mut self) {
         self.capacity_drops = self.capacity_drops.saturating_add(1);
         if self.capacity_drops == 1 || self.capacity_drops.is_multiple_of(1024) {
             tracing::warn!(
-                %client,
                 drops = self.capacity_drops,
                 "UDP session capacity reached; dropping new session"
             );

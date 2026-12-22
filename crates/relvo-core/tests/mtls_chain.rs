@@ -16,6 +16,8 @@ use tokio::time::timeout;
 mod dns;
 #[path = "mtls_chain/mux.rs"]
 mod mux;
+#[path = "mtls_chain/proxy.rs"]
+mod proxy;
 #[path = "mtls_chain/reverse.rs"]
 mod reverse;
 #[path = "mtls_chain/route.rs"]
@@ -107,7 +109,12 @@ async fn udp(segments: u8) {
     let origin = UdpSocket::bind(BIND).await.unwrap();
     let port = origin.local_addr().unwrap().port();
     dns.observe(answer, async {
-        let chain = Chain::start(&dns, segments, FrameCmd::UdpStream, port, false).await;
+        let cmd = if segments == 1 {
+            FrameCmd::UdpStream
+        } else {
+            FrameCmd::UdpMux
+        };
+        let chain = Chain::start(&dns, segments, cmd, port, false).await;
         let exchange = async {
             let client = UdpSocket::bind(BIND).await.unwrap();
             client.connect(chain.ingress).await.unwrap();

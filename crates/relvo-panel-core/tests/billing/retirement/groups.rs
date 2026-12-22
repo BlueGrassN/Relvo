@@ -175,7 +175,7 @@ async fn replacing_members_archives_only_departed_unpinned_ingresses_and_keeps_c
 }
 
 #[tokio::test]
-async fn unpin_and_move_between_overlapping_groups_only_archive_the_difference() {
+async fn overlapping_group_move_retires_departures_and_preserves_the_previous_owner() {
     let f = fixture().await;
     let common = id(20);
     extra_node(&f, common).await;
@@ -214,11 +214,21 @@ async fn unpin_and_move_between_overlapping_groups_only_archive_the_difference()
         .await
         .unwrap();
     let rows = retired_leg::Entity::find().all(&f.db).await.unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
+    let departed = rows.iter().find(|r| r.node_id == f.node).unwrap();
+    assert_eq!(departed.leg_role, "ingress");
+    assert_eq!(departed.group_id, Some(f.group));
+    assert_eq!(departed.previous_groups, None);
+    let overlap = rows.iter().find(|r| r.node_id == common).unwrap();
+    assert_eq!(overlap.leg_role, "ingress");
+    assert_eq!(overlap.group_id, Some(f.group));
     assert_eq!(
-        (rows[0].node_id, rows[0].leg_role.as_str()),
-        (f.node, "ingress")
+        overlap.previous_groups.as_ref().unwrap()["rejoined"],
+        overlap.replaced_at.timestamp()
     );
+    let current = sample(common, 1, &[(f.route, "ingress")]);
+    f.svc.ingest_and_flush(common, current).await.unwrap();
+    assert_eq!(counted(&f.db, common).await, 16);
 }
 
 #[tokio::test]

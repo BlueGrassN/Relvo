@@ -52,6 +52,22 @@ export interface paths {
         patch: operations["patch_announcement"];
         trace?: never;
     };
+    "/api/v1/auth/alerts/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["test_alert_channel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/change-password": {
         parameters: {
             query?: never;
@@ -219,6 +235,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @description List own sessions, or another user's sessions as a security administrator. */
         get: operations["list_sessions"];
         put?: never;
         post?: never;
@@ -356,6 +373,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/diag/links": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["read"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health": {
         parameters: {
             query?: never;
@@ -447,6 +480,39 @@ export interface paths {
         put?: never;
         post?: never;
         delete: operations["remove_member"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/node-groups/{id}/ports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Requires read access to the group and its nodes. Intervals include both endpoints. */
+        get: operations["group_ports"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/node-groups/{id}/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get_sources"];
+        put: operations["set_sources"];
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -548,6 +614,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/nodes/{id}/user-rates/{user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get"];
+        put: operations["set"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/nodes/{node_id}/diag-listener": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nodes/{node_id}/diag-reachability": {
         parameters: {
             query?: never;
@@ -590,6 +688,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["diag_throughput"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/nodes/{node_id}/diag-throughput-path": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["run_path"];
         delete?: never;
         options?: never;
         head?: never;
@@ -772,16 +886,16 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/routes/by-ref/{external_ref}": {
+    "/api/v1/routes/batch-ops/preview": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get: operations["get_route_by_ref"];
+        get?: never;
         put?: never;
-        post?: never;
+        post: operations["preview_batch_ops"];
         delete?: never;
         options?: never;
         head?: never;
@@ -798,6 +912,22 @@ export interface paths {
         get: operations["export_port_table"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routes/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["preview_create"];
         delete?: never;
         options?: never;
         head?: never;
@@ -830,6 +960,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["extend_route"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/routes/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["preview_update"];
         delete?: never;
         options?: never;
         head?: never;
@@ -900,6 +1046,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/security/ca": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ca_status"];
+        put?: never;
+        post: operations["advance_ca"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/settings/agent": {
         parameters: {
             query?: never;
@@ -964,16 +1126,17 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/v1/traffic/batches": {
+    "/api/v1/traffic/nodes/{node_id}/interfaces": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /** Operator view of observed network interface traffic, grouped by UTC time bucket. */
+        get: operations["traffic_node_interfaces"];
         put?: never;
-        post: operations["traffic_batches"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1080,11 +1243,155 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        AgentAddress: {
+            /** @description In dial order after the primary, up to 63 distinct additional addresses. */
+            alternates?: components["schemas"]["AgentAlternate"][];
+            host: string;
+            /** Format: int32 */
+            port: number;
+        };
+        /** @description Additional advertised address routed to the same private mTLS listener. */
+        AgentAlternate: {
+            host: string;
+            /** Format: int32 */
+            port: number;
+        };
+        AgentSettings: {
+            alternates: components["schemas"]["AgentAlternate"][];
+            configured: boolean;
+            host: string;
+            /** Format: int32 */
+            port: number;
+            suggested_ip?: string | null;
+        };
+        /** @enum {string} */
+        AlertChannel: "telegram" | "webhook" | "smtp";
+        /** @enum {string} */
+        AlertTestStatus: "accepted" | "disabled" | "unavailable" | "failed";
+        /**
+         * @description Announcement create body (admin only). `workspace_id` absent or
+         *     `null` = global announcement; `publish_at` absent = now.
+         */
+        AnnouncementCreateRequest: {
+            body: string;
+            /** Format: date-time */
+            expires_at?: string | null;
+            pinned?: boolean;
+            /** Format: date-time */
+            publish_at?: string | null;
+            severity?: components["schemas"]["AnnouncementSeverity"];
+            title: string;
+            /** Format: uuid */
+            workspace_id?: string | null;
+        };
+        /** @description Announcement view. */
+        AnnouncementResponse: {
+            body: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by?: string | null;
+            /** Format: date-time */
+            expires_at?: string | null;
+            /** Format: uuid */
+            id: string;
+            pinned: boolean;
+            /** Format: date-time */
+            publish_at: string;
+            severity: components["schemas"]["AnnouncementSeverity"];
+            title: string;
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: uuid */
+            workspace_id?: string | null;
+        };
+        /**
+         * @description Announcement severity vocabulary (stored verbatim in the DB).
+         * @enum {string}
+         */
+        AnnouncementSeverity: "info" | "warning" | "critical";
+        /**
+         * @description Announcement update body (admin only): absent = unchanged,
+         *     explicit `null` on `workspace_id`/`expires_at` clears them.
+         */
+        AnnouncementUpdateRequest: {
+            body?: string | null;
+            /** Format: date-time */
+            expires_at?: string | null;
+            pinned?: boolean | null;
+            /** Format: date-time */
+            publish_at?: string | null;
+            severity?: components["schemas"]["AnnouncementSeverity"] | null;
+            title?: string | null;
+            /** Format: uuid */
+            workspace_id?: string | null;
+        };
         ApiErrorBody: {
             code: components["schemas"]["ErrorCode"];
-            message: string;
-            params: {
+            /** @description Field-specific information, with no request body or credentials. */
+            details: {
                 [key: string]: string;
+            };
+            message: string;
+            request_id: string;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_AgentSettings: {
+            data: {
+                alternates: components["schemas"]["AgentAlternate"][];
+                configured: boolean;
+                host: string;
+                /** Format: int32 */
+                port: number;
+                suggested_ip?: string | null;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_BatchOpsPreview: {
+            data: {
+                mode: components["schemas"]["BatchMode"];
+                op: components["schemas"]["BatchOpKind"];
+                results: components["schemas"]["BatchOpPreviewItem"][];
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_BatchOpsResponse: {
+            /** @description Batch-ops result with per-item outcomes. */
+            data: {
+                mode: components["schemas"]["BatchMode"];
+                op: components["schemas"]["BatchOpKind"];
+                results: components["schemas"]["BatchOpItemResult"][];
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_BatchRoutesResponse: {
+            /** @description Batch route creation result with per-item outcomes. */
+            data: {
+                mode: components["schemas"]["BatchMode"];
+                results: components["schemas"]["BatchRouteItemResult"][];
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_CertRevokeResponse: {
+            /**
+             * @description Revoke outcome: CRL `version` after the bump, the normalized
+             *     `serial_hex`, and whether the CRL was pushed to connected
+             *     agents. `pushed` is true ONLY when the fresh CRL was delivered
+             *     to every connected agent and at least one agent was connected
+             *     (`delivered > 0 && delivered == connected`): `false` when no
+             *     hub extension is wired, when zero agents are connected, or
+             *     when any delivery failed. The revoke is still persisted in
+             *     every case; agents catch up on resume/heartbeat.
+             */
+            data: {
+                pushed: boolean;
+                serial_hex: string;
+                /** Format: int64 */
+                version: number;
             };
             request_id?: string | null;
         };
@@ -1096,12 +1403,153 @@ export interface components {
             request_id?: string | null;
         };
         /** @description Uniform success envelope for REST responses. */
+        ApiResponse_DiagProgressEventDto: {
+            /** @description Streaming progress event, mirror of `DiagProgressEvent`. */
+            data: {
+                /** Format: int32 */
+                bytes_transferred: number;
+                completed: boolean;
+                error?: components["schemas"]["DiagErrorDto"] | null;
+                /** Format: double */
+                jitter_ms: number;
+                /** Format: double */
+                packet_loss_pct: number;
+                /** Format: int32 */
+                packets_received: number;
+                /** Format: int32 */
+                packets_sent: number;
+                segments?: components["schemas"]["DiagSegmentResultDto"][];
+                /** Format: int32 */
+                seq: number;
+                stage_state?: components["schemas"]["DiagStage"] | null;
+                /** Format: uuid */
+                task_id: string;
+                /** Format: double */
+                throughput_mbps: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_EnrollTokenResponse: {
+            /**
+             * @description The token is shown once and entered separately at the terminal prompt.
+             *     The command contains the private panel base path. Redact both fields.
+             */
+            data: {
+                /** Format: date-time */
+                expires_at: string;
+                install_command: components["schemas"]["SecretString"];
+                token: components["schemas"]["SecretString"];
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
         ApiResponse_ExportPortTableResponse: {
             /** @description Exported port table (`GET /api/v1/routes/export-port-table?fmt=json`). */
             data: {
                 rows: components["schemas"]["PortTableRow"][];
                 /** Format: int64 */
                 total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_GroupSources: {
+            data: {
+                allow: string[];
+                deny: string[];
+                /**
+                 * Format: uuid
+                 * @description Send the last seen revision, or null if this group has no policy.
+                 */
+                revision?: string | null;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_ListenerResult: {
+            data: {
+                /** Format: uuid */
+                checked_from_node_id: string;
+                /** Format: double */
+                latency_ms: number;
+                listening: boolean;
+                /** Format: uuid */
+                node_id: string;
+                reachable: boolean;
+                /** Format: uuid */
+                rule_id: string;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_NodeGroupMemberDto: {
+            /** @description One group membership row, blueprint §5 `NODE_GROUP_MEMBER`. */
+            data: {
+                /** Format: uuid */
+                group_id: string;
+                is_backup?: boolean;
+                /** Format: uuid */
+                node_id: string;
+                /** Format: int32 */
+                priority?: number;
+                /** Format: int32 */
+                weight?: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_NodeGroupPortsResponse: {
+            /**
+             * @description Reservation snapshot for the whole group. Offline members keep their
+             *     allocations. This response never probes sockets or reserves a new port.
+             */
+            data: {
+                /** @description Free for automatic allocation, excluding low and ephemeral ports. */
+                automatic: components["schemas"]["PortInterval"][];
+                /** @description Free for explicit selection at the requested IP and protocol. */
+                available: components["schemas"]["PortInterval"][];
+                /** Format: uuid */
+                group_id: string;
+                listen_ip: string;
+                /**
+                 * Format: int32
+                 * @description Members in drain or suspended by their node quota.
+                 */
+                maintenance: number;
+                /** Format: int32 */
+                members: number;
+                /** @description Conflicting listeners inside the pool, possibly also reserved. */
+                occupied: components["schemas"]["PortInterval"][];
+                /**
+                 * Format: int32
+                 * @description Disconnected members, excluding maintenance.
+                 */
+                offline: number;
+                /** @description Intersection across all members, including standby members. */
+                pool: components["schemas"]["PortInterval"][];
+                protocol: components["schemas"]["Protocol"];
+                /** @description Reserved by a member or its tunnel endpoint, clipped to the pool. */
+                reserved: components["schemas"]["PortInterval"][];
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_NodeGroupResponse: {
+            /** @description Node-group view, blueprint §5 `NODE_GROUP`. */
+            data: {
+                allow_private_targets: boolean;
+                billing_direction: components["schemas"]["NodeGroupBillingDirection"];
+                /** Format: uuid */
+                id: string;
+                /** Format: int32 */
+                multiplier_bps: number;
+                multiplier_mode: components["schemas"]["NodeGroupMultiplierMode"];
+                name: string;
+                /** Format: int32 */
+                overhead_factor_bps: number;
+                public_addrs?: unknown;
+                role: components["schemas"]["NodeGroupRole"];
             };
             request_id?: string | null;
         };
@@ -1141,6 +1589,341 @@ export interface components {
             request_id?: string | null;
         };
         /** @description Uniform success envelope for REST responses. */
+        ApiResponse_NodeUserRate: {
+            data: {
+                /**
+                 * Format: int64
+                 * @description Bits per second. Zero removes the aggregate download limit.
+                 */
+                download_bps: number;
+                /**
+                 * Format: int64
+                 * @description Bits per second. Zero removes the aggregate upload limit.
+                 */
+                upload_bps: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_InterfaceTrafficResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    /** Format: date-time */
+                    bucket_start: string;
+                    bucket_type: components["schemas"]["BucketType"];
+                    /** Format: uuid */
+                    node_id: string;
+                    /** Format: int64 */
+                    observed_seconds: number;
+                    /** Format: int64 */
+                    rx_bytes: number;
+                    /** Format: int64 */
+                    tx_bytes: number;
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_NodeGroupResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    allow_private_targets: boolean;
+                    billing_direction: components["schemas"]["NodeGroupBillingDirection"];
+                    /** Format: uuid */
+                    id: string;
+                    /** Format: int32 */
+                    multiplier_bps: number;
+                    multiplier_mode: components["schemas"]["NodeGroupMultiplierMode"];
+                    name: string;
+                    /** Format: int32 */
+                    overhead_factor_bps: number;
+                    public_addrs?: unknown;
+                    role: components["schemas"]["NodeGroupRole"];
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_NodeResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    /** Format: int32 */
+                    billing_reset_day: number;
+                    billing_timezone: string;
+                    /** Format: int64 */
+                    config_version: number;
+                    ed25519_pubkey: string;
+                    /** Format: date-time */
+                    expires_at?: string | null;
+                    /** Format: uuid */
+                    id: string;
+                    listen_ips: unknown;
+                    /** Format: int32 */
+                    max_offline_secs?: number | null;
+                    /** Format: int64 */
+                    monthly_traffic_limit_bytes?: number | null;
+                    name: string;
+                    nat_port_map?: unknown;
+                    node_billing_direction: components["schemas"]["NodeBillingDirection"];
+                    origin: components["schemas"]["NodeOrigin"];
+                    over_limit_action: components["schemas"]["OverLimitAction"];
+                    /** Format: uuid */
+                    peer_grant_id?: string | null;
+                    port_pool_spec: string;
+                    provider?: string | null;
+                    public_addrs: unknown;
+                    reserved_ports: string;
+                    status: components["schemas"]["NodeStatus"];
+                    tunnel_endpoint: unknown;
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_NodeTrafficRollupResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    /** Format: date-time */
+                    bucket_start: string;
+                    bucket_type: components["schemas"]["BucketType"];
+                    /** Format: int64 */
+                    counted_quota_bytes: number;
+                    /** Format: int64 */
+                    nic_rx_bytes: number;
+                    /** Format: int64 */
+                    nic_tx_bytes: number;
+                    /** Format: uuid */
+                    node_id: string;
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_QuotaGrantResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    /** Format: date-time */
+                    expires_at?: string | null;
+                    external_ref?: string | null;
+                    /** Format: uuid */
+                    id: string;
+                    metadata?: unknown;
+                    /** Format: uuid */
+                    policy_id: string;
+                    /** @description Only the issuing service can modify this grant or reuse its policy. */
+                    read_only: boolean;
+                    /** Format: date-time */
+                    reset_at?: string | null;
+                    /** Format: int64 */
+                    total_bytes: number;
+                    /** Format: int64 */
+                    used_bytes: number;
+                    /** Format: uuid */
+                    workspace_id: string;
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_QuotaPolicyResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    allow_direct: boolean;
+                    allow_udp: boolean;
+                    allowed_egress_group_ids: string[];
+                    allowed_ingress_group_ids: string[];
+                    cutoff_mode: components["schemas"]["CutoffMode"];
+                    /** Format: uuid */
+                    id: string;
+                    /** Format: int32 */
+                    max_ports: number;
+                    /** Format: int32 */
+                    max_rules: number;
+                    name: string;
+                    reset_cycle: components["schemas"]["ResetCycle"];
+                    /** Format: int64 */
+                    traffic_limit_bytes: number;
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_RouteResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    /** Format: int64 */
+                    bandwidth_down_bps?: number | null;
+                    /** Format: int64 */
+                    bandwidth_up_bps?: number | null;
+                    /** @description Opaque revision of editable fields, independent of traffic counters. */
+                    config_revision?: string;
+                    cutoff_mode_override?: components["schemas"]["CutoffMode"] | null;
+                    direction: components["schemas"]["TunnelDirection"];
+                    dns_policy: components["schemas"]["DnsPolicy"];
+                    egress_bind_ip_override?: string | null;
+                    /** Format: date-time */
+                    expires_at?: string | null;
+                    external_ref?: string | null;
+                    guard: components["schemas"]["GuardDto"];
+                    hops: components["schemas"]["HopDto"][];
+                    /** Format: uuid */
+                    id: string;
+                    inbound_proxy_protocol: components["schemas"]["ProxyProtoMode"];
+                    /** Format: uuid */
+                    ingress_group_id?: string | null;
+                    /** @description Resolved after route authorization on paginated lists. Never an editable field. */
+                    ingress_public_addrs?: string[];
+                    lifecycle_state: components["schemas"]["RouteLifecycleState"];
+                    listen_ip_override?: string | null;
+                    /** Format: int32 */
+                    listen_port_end: number;
+                    /** Format: int32 */
+                    listen_port_start: number;
+                    /** @description Omitted for ordinary routes. Hidden plans have empty hops and targets. */
+                    management?: ("unavailable" | "managed" | "released") | null;
+                    matcher_type: components["schemas"]["MatcherType"];
+                    matcher_value: string;
+                    /** Format: int32 */
+                    max_concurrent_conns_override?: number | null;
+                    /** Format: int32 */
+                    max_concurrent_per_ip_override?: number | null;
+                    metadata?: unknown;
+                    /** Format: int32 */
+                    multiplier_override_bps?: number | null;
+                    outbound_proxy_protocol: components["schemas"]["OutboundProxyProto"];
+                    /** Format: uuid */
+                    pinned_ingress_node_id?: string | null;
+                    port_map_mode: components["schemas"]["PortMapMode"];
+                    protocol: components["schemas"]["Protocol"];
+                    rate_limit: components["schemas"]["RateLimitDto"];
+                    remark: string;
+                    /** Format: int32 */
+                    sort_order: number;
+                    tags: string[];
+                    targets: components["schemas"]["TargetDto"][];
+                    /** Format: int32 */
+                    tcp_idle_timeout_secs?: number | null;
+                    /** Format: int32 */
+                    traffic_alert_pct?: number | null;
+                    /** Format: int64 */
+                    traffic_limit_bytes?: number | null;
+                    /** Format: date-time */
+                    traffic_reset_at?: string | null;
+                    traffic_reset_cycle: components["schemas"]["ResetCycle"];
+                    /** Format: int64 */
+                    traffic_used_bytes: number;
+                    trusted_proxies: string[];
+                    /** Format: int32 */
+                    udp_idle_timeout_secs?: number | null;
+                    /** Format: uuid */
+                    workspace_id: string;
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_PageResponse_TrafficRollupResponse: {
+            /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+            data: {
+                items: {
+                    /** Format: int64 */
+                    billed_bytes: number;
+                    /** Format: date-time */
+                    bucket_start: string;
+                    bucket_type: components["schemas"]["BucketType"];
+                    /** Format: int64 */
+                    raw_in_bytes: number;
+                    /** Format: int64 */
+                    raw_out_bytes: number;
+                    /** Format: uuid */
+                    route_id: string;
+                    /** Format: int64 */
+                    wire_bytes: number;
+                }[];
+                /** Format: int32 */
+                page: number;
+                /** Format: int32 */
+                per_page: number;
+                /** Format: int64 */
+                total: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_QuotaGrantResponse: {
+            /** @description Quota grant view, blueprint §5 `QUOTA_GRANT`. */
+            data: {
+                /** Format: date-time */
+                expires_at?: string | null;
+                external_ref?: string | null;
+                /** Format: uuid */
+                id: string;
+                metadata?: unknown;
+                /** Format: uuid */
+                policy_id: string;
+                /** @description Only the issuing service can modify this grant or reuse its policy. */
+                read_only: boolean;
+                /** Format: date-time */
+                reset_at?: string | null;
+                /** Format: int64 */
+                total_bytes: number;
+                /** Format: int64 */
+                used_bytes: number;
+                /** Format: uuid */
+                workspace_id: string;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
         ApiResponse_QuotaPolicyResponse: {
             /** @description Quota policy view, blueprint §5 `QUOTA_POLICY`. */
             data: {
@@ -1159,6 +1942,47 @@ export interface components {
                 reset_cycle: components["schemas"]["ResetCycle"];
                 /** Format: int64 */
                 traffic_limit_bytes: number;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_RingLogSnapshotDto: {
+            /** @description Ring-log snapshot, mirror of `RingLogSnapshot`. */
+            data: {
+                entries: components["schemas"]["RingLogEntryDto"][];
+                /** Format: uuid */
+                node_id: string;
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_RotationStatus: {
+            data: {
+                active_sha256: string;
+                enrolled: number;
+                generation: string;
+                phase: components["schemas"]["RotationPhase"];
+                secondary_sha256?: string | null;
+                waiting: string[];
+            };
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_RoutePreviewResponse: {
+            /**
+             * @description Dry-run admission result. No port is reserved and no configuration
+             *     generation is published. Only authorized node administrators see IDs.
+             */
+            data: {
+                affected_node_count: number;
+                affected_node_ids?: string[] | null;
+                hop_count: number;
+                /** Format: int32 */
+                listen_port_end: number;
+                /** Format: int32 */
+                listen_port_start: number;
+                /** Format: int32 */
+                max_hops: number;
             };
             request_id?: string | null;
         };
@@ -1189,12 +2013,16 @@ export interface components {
                 inbound_proxy_protocol: components["schemas"]["ProxyProtoMode"];
                 /** Format: uuid */
                 ingress_group_id?: string | null;
+                /** @description Resolved after route authorization on paginated lists. Never an editable field. */
+                ingress_public_addrs?: string[];
                 lifecycle_state: components["schemas"]["RouteLifecycleState"];
                 listen_ip_override?: string | null;
                 /** Format: int32 */
                 listen_port_end: number;
                 /** Format: int32 */
                 listen_port_start: number;
+                /** @description Omitted for ordinary routes. Hidden plans have empty hops and targets. */
+                management?: ("unavailable" | "managed" | "released") | null;
                 matcher_type: components["schemas"]["MatcherType"];
                 matcher_value: string;
                 /** Format: int32 */
@@ -1247,6 +2075,269 @@ export interface components {
             };
             request_id?: string | null;
         };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_Vec_Link: {
+            data: {
+                /** Format: int64 */
+                age_secs: number;
+                /** Format: double */
+                avg_ms: number;
+                /** Format: uuid */
+                from_node_id: string;
+                /** @description Oldest to newest observations from this one directed edge. */
+                history: components["schemas"]["LinkSample"][];
+                /** Format: double */
+                jitter_ms: number;
+                /** Format: double */
+                latency_ms?: number | null;
+                /** Format: double */
+                loss_pct: number;
+                /** Format: double */
+                max_ms: number;
+                /** Format: double */
+                min_ms: number;
+                /** Format: double */
+                p95_ms: number;
+                /** Format: double */
+                packet_loss_pct: number;
+                reachable: boolean;
+                samples: number;
+                /** Format: uuid */
+                to_node_id: string;
+            }[];
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_Vec_NodeGroupMemberDto: {
+            data: {
+                /** Format: uuid */
+                group_id: string;
+                is_backup?: boolean;
+                /** Format: uuid */
+                node_id: string;
+                /** Format: int32 */
+                priority?: number;
+                /** Format: int32 */
+                weight?: number;
+            }[];
+            request_id?: string | null;
+        };
+        /** @description Uniform success envelope for REST responses. */
+        ApiResponse_Vec_RouteNodeStatusResponse: {
+            data: {
+                /** Format: int32 */
+                actual_listen_port?: number | null;
+                /**
+                 * Format: int64
+                 * @description Last generation the node actually activated. Zero until first success.
+                 */
+                applied_version: number;
+                /** @description Current editable configuration, independent of transfer counters. */
+                config_revision: string;
+                /**
+                 * Format: int64
+                 * @description Current generation required by the panel.
+                 */
+                desired_version: number;
+                last_error?: string | null;
+                /** Format: uuid */
+                node_id: string;
+                /**
+                 * Format: int64
+                 * @description Generation of the last report, including an unsuccessful one.
+                 */
+                reported_version: number;
+                /** Format: uuid */
+                route_id: string;
+                state: components["schemas"]["SyncState"];
+                /** Format: date-time */
+                updated_at: string;
+            }[];
+            request_id?: string | null;
+        };
+        /**
+         * @description Full config PUT body. `scheduler` always replaces; a sink
+         *     section present replaces that sink's routing (the frontend
+         *     always sends every section); an absent section keeps the
+         *     stored sink untouched. Secret fields absent or blank keep
+         *     the stored secret.
+         */
+        BackupConfigRequest: {
+            passphrase?: string | null;
+            s3?: components["schemas"]["S3Input"] | null;
+            scheduler: components["schemas"]["SchedulerInput"];
+            telegram?: components["schemas"]["TgInput"] | null;
+            webdav?: components["schemas"]["WebdavInput"] | null;
+        };
+        /** @description Redacted config read view returned by GET and PUT. */
+        BackupConfigView: {
+            has_backup_passphrase: boolean;
+            last_run?: components["schemas"]["ScheduledBackupStatus"] | null;
+            s3: components["schemas"]["S3View"];
+            scheduler: components["schemas"]["SchedulerView"];
+            telegram: components["schemas"]["TgView"];
+            webdav: components["schemas"]["WebdavView"];
+        };
+        /** @enum {string} */
+        BackupDestination: "telegram" | "s3" | "webdav";
+        /** @description AEAD-authenticated manifest inside every backup container. */
+        BackupManifest: {
+            app_version: string;
+            cluster_epoch: string;
+            /** Format: int64 */
+            created_at_unix: number;
+            /** Format: int64 */
+            db_len: number;
+            /** Format: int32 */
+            format: number;
+            migrations: string[];
+            system_meta_epoch?: string | null;
+        };
+        /** @enum {string} */
+        BackupOutcome: "completed" | "config_failed" | "export_failed" | "delivery_failed";
+        /**
+         * @description Batch route creation atomicity mode (blueprint §12.1).
+         * @enum {string}
+         */
+        BatchMode: "atomic" | "best_effort";
+        /**
+         * @description Preview values contain only the relevant public placement or destinations.
+         *     Credentials, private hop metadata and unrelated settings are never returned.
+         */
+        BatchOpChange: {
+            affected_node_count: number;
+            after: string[];
+            before: string[];
+            config_revision: string;
+        };
+        /** @description Per-item outcome of a batch-ops request. */
+        BatchOpItemResult: {
+            error?: components["schemas"]["ApiErrorBody"] | null;
+            index: number;
+            ok: boolean;
+            /** Format: uuid */
+            route_id: string;
+        };
+        /**
+         * @description One batch operation kind applied to every selected route.
+         * @enum {string}
+         */
+        BatchOpKind: "replace_target" | "switch_ingress" | "switch_egress" | "set_tags" | "set_sort_order" | "suspend" | "resume" | "set_rate_limit";
+        /**
+         * @description Shared operation parameters; only the fields relevant to `op` are
+         *     read, unknown keys are rejected (`deny_unknown_fields`).
+         */
+        BatchOpParams: {
+            /**
+             * Format: int64
+             * @description `set_rate_limit`: see `bandwidth_up_bps`.
+             */
+            bandwidth_down_bps?: number | null;
+            /**
+             * Format: int64
+             * @description `set_rate_limit`: absent = unchanged, `null` = clear,
+             *     value = set (must be >= 0).
+             */
+            bandwidth_up_bps?: number | null;
+            /**
+             * @description Optional `host:port` or WebSocket `host:port/path` for every selected
+             *     forward egress. Otherwise use a registered listener of the same scheme.
+             *     CDN endpoints require an explicit address. Edit policy-managed, pinned
+             *     and dedicated exits on the individual rule.
+             */
+            egress_endpoint?: string | null;
+            /**
+             * Format: uuid
+             * @description `switch_egress`: restrict the new fixed node to this group. A registered
+             *     path provider may also accept just a group for a provider-owned exit.
+             */
+            egress_group_id?: string | null;
+            /**
+             * Format: uuid
+             * @description `switch_egress`: new last-hop node (must sit in an
+             *     egress/hybrid group; direct routes are rejected).
+             */
+            egress_node_id?: string | null;
+            /**
+             * Format: uuid
+             * @description `switch_ingress`: new ingress group.
+             */
+            ingress_group_id?: string | null;
+            /**
+             * Format: uuid
+             * @description `switch_ingress`: new pinned ingress node (must be a member of
+             *     the ingress group after the switch; absent = clear pin).
+             */
+            pinned_ingress_node_id?: string | null;
+            /** @description `set_sort_order`: per-route sort values. */
+            sort_orders?: components["schemas"]["SortOrderItem"][];
+            /** @description `set_tags`: replacement tag list (empty clears). */
+            tags?: string[] | null;
+            /** @description `replace_target`: the new (single, community) target pool. */
+            targets?: components["schemas"]["TargetDto"][] | null;
+        };
+        BatchOpPreviewItem: {
+            change?: components["schemas"]["BatchOpChange"] | null;
+            error?: components["schemas"]["ApiErrorBody"] | null;
+            index: number;
+            ok: boolean;
+            /** Format: uuid */
+            route_id: string;
+        };
+        BatchOpsPreview: {
+            mode: components["schemas"]["BatchMode"];
+            op: components["schemas"]["BatchOpKind"];
+            results: components["schemas"]["BatchOpPreviewItem"][];
+        };
+        /**
+         * @description Batch-ops request body (`POST /api/v1/routes/batch-ops`).
+         *     `route_ids` are deduped preserving order; for `set_sort_order`
+         *     they may be omitted and derived from `params.sort_orders`.
+         */
+        BatchOpsRequest: {
+            /** @description If provided, every selected route must still match the preview. */
+            expected_revisions?: {
+                [key: string]: string;
+            };
+            mode: components["schemas"]["BatchMode"];
+            op: components["schemas"]["BatchOpKind"];
+            params?: components["schemas"]["BatchOpParams"];
+            route_ids?: string[];
+        };
+        /** @description Batch-ops result with per-item outcomes. */
+        BatchOpsResponse: {
+            mode: components["schemas"]["BatchMode"];
+            op: components["schemas"]["BatchOpKind"];
+            results: components["schemas"]["BatchOpItemResult"][];
+        };
+        /**
+         * @description Per-item outcome of a batch request. `[INFERENCE]` field names.
+         *     Failures carry the frozen error envelope (`ApiErrorBody`) so
+         *     per-item errors reuse the same shape as top-level errors and can
+         *     never smuggle raw internal error text.
+         */
+        BatchRouteItemResult: {
+            error?: components["schemas"]["ApiErrorBody"] | null;
+            index: number;
+            ok: boolean;
+            /** Format: uuid */
+            route_id?: string | null;
+        };
+        /** @description Batch route creation body (`POST /routes/batch`). */
+        BatchRoutesRequest: {
+            items: components["schemas"]["RouteCreateRequest"][];
+            mode: components["schemas"]["BatchMode"];
+        };
+        /** @description Batch route creation result with per-item outcomes. */
+        BatchRoutesResponse: {
+            mode: components["schemas"]["BatchMode"];
+            results: components["schemas"]["BatchRouteItemResult"][];
+        };
+        /**
+         * @description Traffic rollup bucket granularity.
+         * @enum {string}
+         */
+        BucketType: "minute" | "hour" | "day";
         /**
          * @description `GET /api/v1/capabilities` body. Capability strings only: zero
          *     edition checks and no paid-lock fields, per the community-edition
@@ -1254,6 +2345,26 @@ export interface components {
          */
         CapabilitiesResponse: {
             capabilities: string[];
+        };
+        /** @description `POST /api/v1/nodes/{id}/cert-revoke` request body. */
+        CertRevokeRequest: {
+            serial_hex: string;
+        };
+        /**
+         * @description Revoke outcome: CRL `version` after the bump, the normalized
+         *     `serial_hex`, and whether the CRL was pushed to connected
+         *     agents. `pushed` is true ONLY when the fresh CRL was delivered
+         *     to every connected agent and at least one agent was connected
+         *     (`delivered > 0 && delivered == connected`): `false` when no
+         *     hub extension is wired, when zero agents are connected, or
+         *     when any delivery failed. The revoke is still persisted in
+         *     every case; agents catch up on resume/heartbeat.
+         */
+        CertRevokeResponse: {
+            pushed: boolean;
+            serial_hex: string;
+            /** Format: int64 */
+            version: number;
         };
         /** @description Self-service password change. Identity comes exclusively from the live session. */
         ChangePasswordRequest: {
@@ -1269,24 +2380,190 @@ export interface components {
          * @enum {string}
          */
         CutoffMode: "hard_cut" | "graceful_drain";
+        /** @description Error detail carried by progress events, mirror of proto `ErrorDetail`. */
+        DiagErrorDto: {
+            code: string;
+            message: string;
+            params?: {
+                [key: string]: string;
+            };
+        };
+        /** @description Selects a complete currently installed route, never a destination address. */
+        DiagPathRequestDto: {
+            /** Format: int64 */
+            bandwidth_bps?: number | null;
+            /** Format: int32 */
+            duration_secs: number;
+            /**
+             * Format: int32
+             * @default 67108864
+             */
+            max_bytes: number | null;
+            /**
+             * @default tcp
+             * @enum {string}
+             */
+            protocol: "tcp" | "udp";
+            /** Format: uuid */
+            rule_id: string;
+            /** @description Use exactly one stream for UDP */
+            streams: number;
+            /** Format: uuid */
+            task_id: string;
+        };
+        /** @description Streaming progress event, mirror of `DiagProgressEvent`. */
+        DiagProgressEventDto: {
+            /** Format: int32 */
+            bytes_transferred: number;
+            completed: boolean;
+            error?: components["schemas"]["DiagErrorDto"] | null;
+            /** Format: double */
+            jitter_ms: number;
+            /** Format: double */
+            packet_loss_pct: number;
+            /** Format: int32 */
+            packets_received: number;
+            /** Format: int32 */
+            packets_sent: number;
+            segments?: components["schemas"]["DiagSegmentResultDto"][];
+            /** Format: int32 */
+            seq: number;
+            stage_state?: components["schemas"]["DiagStage"] | null;
+            /** Format: uuid */
+            task_id: string;
+            /** Format: double */
+            throughput_mbps: number;
+        };
+        /** @description One segment result, mirror of `DiagSegmentResult`. */
+        DiagSegmentResultDto: {
+            /** Format: double */
+            dns_ms?: number | null;
+            error_message?: string;
+            /** Format: uuid */
+            from_node_id: string;
+            /**
+             * Format: int32
+             * @description Transport handshake RTT (whole ms); omitted when the agent
+             *     reported none (proto 0 = unavailable).
+             */
+            handshake_rtt_ms?: number | null;
+            /** Format: int32 */
+            hop_index: number;
+            /** Format: double */
+            latency_ms: number;
+            /** Format: double */
+            packet_loss_pct: number;
+            reachable: boolean;
+            to_label: string;
+        };
+        /**
+         * @description Diagnostic task stage (proto `DiagStage`, minus the unspecified zero).
+         * @enum {string}
+         */
+        DiagStage: "started" | "running" | "completed" | "failed";
+        /** @description Diagnostic probe task descriptor, mirror of `DiagTaskRequest`. */
+        DiagTaskRequestDto: {
+            include_hops: boolean;
+            /** Format: int32 */
+            probe_count: number;
+            /** Format: uuid */
+            rule_id: string;
+            target_host: string;
+            /** Format: int32 */
+            target_port: number;
+            /** Format: uuid */
+            task_id: string;
+            /** Format: int32 */
+            timeout_ms: number;
+        };
+        /**
+         * @description Throughput probe descriptor, mirror of `DiagThroughputRequest`.
+         *     No client-supplied tunnel credentials are accepted.
+         */
+        DiagThroughputRequestDto: {
+            /**
+             * Format: int64
+             * @description Optional aggregate rate, in bits per second.
+             */
+            bandwidth_bps?: number | null;
+            /** Format: int32 */
+            duration_secs: number;
+            endpoint: string;
+            /**
+             * Format: int32
+             * @description Combined payload across all streams. Defaults to 64 MiB, maximum 256 MiB.
+             * @default 67108864
+             */
+            max_bytes: number | null;
+            /** @description Expected SPKI SHA-256 pin, 64 lowercase hex chars; empty = no pin. */
+            pinned_spki_sha256?: string;
+            /**
+             * @default tcp
+             * @enum {string}
+             */
+            protocol: "tcp" | "udp";
+            /** @description Required transport identifier. */
+            scheme: string;
+            server_name?: string;
+            /** @description Use exactly one stream for UDP */
+            streams: number;
+            /** Format: uuid */
+            target_node_id: string;
+            /** Format: uuid */
+            task_id: string;
+            via_endpoint?: string;
+        };
         /**
          * @description DNS resolution preference, blueprint §5 `ROUTE.dns_policy` vocabulary.
          * @enum {string}
          */
         DnsPolicy: "prefer_v4" | "prefer_v6" | "v4_only" | "v6_only";
+        /**
+         * @description Enroll-token creation body. Omitted `ttl_secs` means the service
+         *     default (15 minutes, one-time use).
+         *
+         *     `docs/protocol.md` pins the enroll-token TTL at 15 minutes: the
+         *     service MUST clamp (or ignore) any client-supplied `ttl_secs` to
+         *     at most 900 seconds; values above the pin must never extend the
+         *     token lifetime.
+         */
+        EnrollTokenCreateRequest: {
+            /** Format: int32 */
+            ttl_secs?: number | null;
+        };
+        /**
+         * @description The token is shown once and entered separately at the terminal prompt.
+         *     The command contains the private panel base path. Redact both fields.
+         */
+        EnrollTokenResponse: {
+            /** Format: date-time */
+            expires_at: string;
+            install_command: components["schemas"]["SecretString"];
+            token: components["schemas"]["SecretString"];
+        };
         /** @enum {string} */
-        ErrorCode: "UNAUTHORIZED" | "FORBIDDEN" | "NOT_FOUND" | "BAD_REQUEST" | "CONFLICT" | "RATE_LIMITED" | "LOOP_DETECTED" | "QUOTA_EXCEEDED" | "SSRF_BLOCKED" | "VALIDATION_FAILED" | "PRO_FEATURE_REQUIRED" | "INTERNAL_ERROR";
+        ErrorCode: "UNAUTHORIZED" | "FORBIDDEN" | "NOT_FOUND" | "BAD_REQUEST" | "CONFLICT" | "RATE_LIMITED" | "LOOP_DETECTED" | "QUOTA_EXCEEDED" | "SSRF_BLOCKED" | "VALIDATION_FAILED" | "INTERNAL_ERROR";
         /** @description Exported port table (`GET /api/v1/routes/export-port-table?fmt=json`). */
         ExportPortTableResponse: {
             rows: components["schemas"]["PortTableRow"][];
             /** Format: int64 */
             total: number;
         };
+        GroupSources: {
+            allow: string[];
+            deny: string[];
+            /**
+             * Format: uuid
+             * @description Send the last seen revision, or null if this group has no policy.
+             */
+            revision?: string | null;
+        };
         /**
          * @description SSRF / admission guard, mirror of proto `GuardPolicy`.
          *     Zero `max_concurrent_conns` / `max_concurrent_per_ip` means unset (proto semantics).
          */
         GuardDto: {
+            allow_http_websocket?: boolean;
             block_http_bittorrent?: boolean;
             block_plain_http?: boolean;
             block_port_25?: boolean;
@@ -1297,6 +2574,7 @@ export interface components {
             max_concurrent_per_ip?: number;
             /** Format: int32 */
             peek_timeout_ms?: number;
+            reject_empty_sni?: boolean;
             require_tls?: boolean;
             sni_blacklist?: string[];
             sni_whitelist?: string[];
@@ -1310,17 +2588,7 @@ export interface components {
         HealthResponse: {
             status: string;
         };
-        /**
-         * @description One forwarding hop, mirror of proto `HopSpec` (minus `pro_extensions`).
-         *
-         *     Storage warning: `tunnel_credential` and `proof` are
-         *     `skip_serializing`, so a service that persists hops by serializing
-         *     this DTO into `hops_json` would silently drop them and restored
-         *     routes would reach agents unauthenticated. Services MUST extract
-         *     those secrets into their own secret storage before serializing
-         *     hops for persistence, or use a dedicated internal persisted hop
-         *     type; the REST response shape must keep omitting them.
-         */
+        /** @description One forwarding hop as stored by the panel. */
         HopDto: {
             endpoint: string;
             /** Format: uuid */
@@ -1337,25 +2605,206 @@ export interface components {
             server_name?: string;
             via_endpoint?: string;
         };
+        /** @description A local forwarding hop using the selected node identity. */
+        HopWrite: {
+            endpoint: string;
+            /** Format: int32 */
+            hop_index: number;
+            /** Format: uuid */
+            node_id: string;
+            /** @enum {string} */
+            origin?: "local";
+            /** @description Expected SPKI SHA-256 pin, 64 lowercase hex chars; empty = no pin. */
+            pinned_spki_sha256?: string;
+            /**
+             * @description Required transport identifier.
+             * @enum {string}
+             */
+            scheme: "tls" | "wss" | "cdn_wss";
+            server_name?: string;
+            via_endpoint?: string;
+        };
+        ImportContextRequest: {
+            allow_private_lan?: boolean;
+            default_protocol?: components["schemas"]["Protocol"];
+            /** Format: uuid */
+            ingress_group_id?: string | null;
+            /** Format: uuid */
+            pinned_ingress_node_id?: string | null;
+            /** Format: uuid */
+            workspace_id: string;
+        };
         /**
-         * @description Route listener matcher kind, blueprint §5 `ROUTE.matcher_type`.
+         * @description Format selector. Support is restricted to the documented subsets.
+         * @enum {string}
+         */
+        ImportFormat: "flux" | "aurora" | "nyanpass" | "nyanpass_legacy" | "gost_v3" | "realm" | "generic_json" | "generic_csv";
+        /**
+         * @description Per-item preview row. Accepted rows correlate by order with
+         *     [`ImportOutcome::items`]; rejected rows exist only here.
+         */
+        ImportItemReport: {
+            error?: components["schemas"]["ApiErrorBody"] | null;
+            external_ref?: string | null;
+            index: number;
+            ok: boolean;
+            warnings?: components["schemas"]["ImportWarning"][];
+        };
+        /**
+         * @description Response mirror of the frontend preview seam
+         *     (`web/src/features/import/api.ts` `ImportPreviewOutcome`):
+         *     rows joined from the report with accepted DTO fields.
+         */
+        ImportPreviewOutcome: {
+            format: string;
+            items: components["schemas"]["RouteCreateRequest"][];
+            report: components["schemas"]["ImportReport"];
+            rows: components["schemas"]["ImportPreviewResponse"][];
+        };
+        ImportPreviewRequest: {
+            /** @description Import document, up to 1048576 UTF-8 bytes */
+            content: string;
+            context: components["schemas"]["ImportContextRequest"];
+            /**
+             * @description Explicit selector from [`crate::importer::FORMAT_REGISTRY`].
+             * @enum {string}
+             */
+            format: "flux" | "aurora" | "nyanpass" | "nyanpass_legacy" | "gost_v3" | "realm" | "generic_json" | "generic_csv";
+        };
+        /** @description One joined preview row (frontend `PreviewRow` mirror). */
+        ImportPreviewResponse: {
+            error?: components["schemas"]["ApiErrorBody"] | null;
+            external_ref?: string | null;
+            index: number;
+            listen?: string | null;
+            ok: boolean;
+            protocol?: string | null;
+            remark?: string | null;
+            targets: string[];
+            warnings: components["schemas"]["ImportWarning"][];
+        };
+        /** @description Preview/persistence report for one parsed document. */
+        ImportReport: {
+            accepted: number;
+            format: components["schemas"]["ImportFormat"];
+            items: components["schemas"]["ImportItemReport"][];
+            rejected: number;
+            total: number;
+            warnings?: components["schemas"]["ImportWarning"][];
+        };
+        /**
+         * @description One non-fatal finding. `code`/`field` are stable names only; messages
+         *     are fixed strings and never contain source values.
+         */
+        ImportWarning: {
+            code: string;
+            field: string;
+            message: string;
+        };
+        /**
+         * @description Host interface counter deltas in a UTC bucket. These measurements
+         *     include other applications in the agent's network namespace. They
+         *     are independent of application traffic and never affect quotas.
+         */
+        InterfaceTrafficResponse: {
+            /** Format: date-time */
+            bucket_start: string;
+            bucket_type: components["schemas"]["BucketType"];
+            /** Format: uuid */
+            node_id: string;
+            /** Format: int64 */
+            observed_seconds: number;
+            /** Format: int64 */
+            rx_bytes: number;
+            /** Format: int64 */
+            tx_bytes: number;
+        };
+        Link: {
+            /** Format: int64 */
+            age_secs: number;
+            /** Format: double */
+            avg_ms: number;
+            /** Format: uuid */
+            from_node_id: string;
+            /** @description Oldest to newest observations from this one directed edge. */
+            history: components["schemas"]["LinkSample"][];
+            /** Format: double */
+            jitter_ms: number;
+            /** Format: double */
+            latency_ms?: number | null;
+            /** Format: double */
+            loss_pct: number;
+            /** Format: double */
+            max_ms: number;
+            /** Format: double */
+            min_ms: number;
+            /** Format: double */
+            p95_ms: number;
+            /** Format: double */
+            packet_loss_pct: number;
+            reachable: boolean;
+            samples: number;
+            /** Format: uuid */
+            to_node_id: string;
+        };
+        LinkSample: {
+            /** Format: int64 */
+            age_secs: number;
+            /** Format: double */
+            latency_ms?: number | null;
+            /** Format: double */
+            packet_loss_pct: number;
+        };
+        ListenerCheck: {
+            /** Format: uuid */
+            rule_id: string;
+            /** Format: uuid */
+            task_id: string;
+        };
+        ListenerResult: {
+            /** Format: uuid */
+            checked_from_node_id: string;
+            /** Format: double */
+            latency_ms: number;
+            listening: boolean;
+            /** Format: uuid */
+            node_id: string;
+            reachable: boolean;
+            /** Format: uuid */
+            rule_id: string;
+        };
+        /**
+         * @description Log severity (proto `LogLevel`, minus the unspecified zero).
+         * @enum {string}
+         */
+        LogLevel: "trace" | "debug" | "info" | "warn" | "error";
+        /**
+         * @description Use port for ordinary listeners. Exact tls_sni matching requires one forward TCP port, one direct target and inbound PROXY disabled. Shared listeners require the same workspace and address and distinct exact hostnames.
          * @enum {string}
          */
         MatcherType: "port" | "tls_sni";
+        /**
+         * @description `GET /auth/me` body: field-for-field mirror of the frozen
+         *     `AuthSubject` in `crate::traits` (including `tenant_id`; the
+         *     blueprint workspace naming conversion is the route layer's concern).
+         */
+        MeResponse: {
+            auth_method: string;
+            role: string;
+            scopes: string[];
+            /** Format: uuid */
+            tenant_id?: string | null;
+            /** Format: uuid */
+            user_id: string;
+        };
         /**
          * @description Per-node NIC billing direction, blueprint §5 `NODE.node_billing_direction`.
          * @enum {string}
          */
         NodeBillingDirection: "nic_tx_only" | "nic_max_rx_tx" | "nic_bidir_rx_plus_tx";
         /**
-         * @description Node creation body, blueprint §5 `NODE` (server-managed `status`,
-         *     `config_version` and `min_retained_seq_id` are not settable here).
-         *
-         *     `origin` / `peer_grant_id` are accepted for shape completeness but
-         *     the service MUST server-assign/override them on community create:
-         *     a locally created node is always `origin = local` with no peer
-         *     grant. `peer` origin nodes arrive via the M4 federation flow, never
-         *     via this endpoint.
+         * @description Creates a local node. The server assigns its origin, status and
+         *     configuration version.
          */
         NodeCreateRequest: {
             /** Format: int32 */
@@ -1372,15 +2821,123 @@ export interface components {
             name: string;
             nat_port_map?: unknown;
             node_billing_direction: components["schemas"]["NodeBillingDirection"];
-            origin?: components["schemas"]["NodeOrigin"] | null;
             over_limit_action: components["schemas"]["OverLimitAction"];
-            /** Format: uuid */
-            peer_grant_id?: string | null;
             port_pool_spec?: string;
             provider?: string | null;
             public_addrs: unknown;
             reserved_ports?: string;
             tunnel_endpoint: unknown;
+        };
+        /** @description Node drain action body: empty. */
+        NodeDrainRequest: Record<string, never>;
+        /**
+         * @description Group-level billing direction; distinct from the per-node NIC direction.
+         * @enum {string}
+         */
+        NodeGroupBillingDirection: "both_sum" | "max_inout" | "egress_only";
+        /** @description Node-group creation body, blueprint §5 `NODE_GROUP`. */
+        NodeGroupCreateRequest: {
+            allow_private_targets?: boolean;
+            billing_direction: components["schemas"]["NodeGroupBillingDirection"];
+            /** @description Required when this request explicitly sets the multiplier to zero. */
+            confirm_free_rate?: boolean;
+            /** Format: int32 */
+            multiplier_bps: number;
+            multiplier_mode: components["schemas"]["NodeGroupMultiplierMode"];
+            name: string;
+            /** Format: int32 */
+            overhead_factor_bps?: number;
+            public_addrs?: unknown;
+            role: components["schemas"]["NodeGroupRole"];
+        };
+        /** @description One group membership row, blueprint §5 `NODE_GROUP_MEMBER`. */
+        NodeGroupMemberDto: {
+            /** Format: uuid */
+            group_id: string;
+            is_backup?: boolean;
+            /** Format: uuid */
+            node_id: string;
+            /** Format: int32 */
+            priority?: number;
+            /** Format: int32 */
+            weight?: number;
+        };
+        /** @description Replace-all membership body for a group. */
+        NodeGroupMembersRequest: {
+            members: components["schemas"]["NodeGroupMemberDto"][];
+        };
+        /**
+         * @description How leg usage combines into a group multiplier. Distinct from proto
+         *     `MultiplierMode` (rate-curve selection), which is not surfaced in REST.
+         * @enum {string}
+         */
+        NodeGroupMultiplierMode: "ingress_only" | "sum" | "product";
+        /**
+         * @description Reservation snapshot for the whole group. Offline members keep their
+         *     allocations. This response never probes sockets or reserves a new port.
+         */
+        NodeGroupPortsResponse: {
+            /** @description Free for automatic allocation, excluding low and ephemeral ports. */
+            automatic: components["schemas"]["PortInterval"][];
+            /** @description Free for explicit selection at the requested IP and protocol. */
+            available: components["schemas"]["PortInterval"][];
+            /** Format: uuid */
+            group_id: string;
+            listen_ip: string;
+            /**
+             * Format: int32
+             * @description Members in drain or suspended by their node quota.
+             */
+            maintenance: number;
+            /** Format: int32 */
+            members: number;
+            /** @description Conflicting listeners inside the pool, possibly also reserved. */
+            occupied: components["schemas"]["PortInterval"][];
+            /**
+             * Format: int32
+             * @description Disconnected members, excluding maintenance.
+             */
+            offline: number;
+            /** @description Intersection across all members, including standby members. */
+            pool: components["schemas"]["PortInterval"][];
+            protocol: components["schemas"]["Protocol"];
+            /** @description Reserved by a member or its tunnel endpoint, clipped to the pool. */
+            reserved: components["schemas"]["PortInterval"][];
+        };
+        /** @description Node-group view, blueprint §5 `NODE_GROUP`. */
+        NodeGroupResponse: {
+            allow_private_targets: boolean;
+            billing_direction: components["schemas"]["NodeGroupBillingDirection"];
+            /** Format: uuid */
+            id: string;
+            /** Format: int32 */
+            multiplier_bps: number;
+            multiplier_mode: components["schemas"]["NodeGroupMultiplierMode"];
+            name: string;
+            /** Format: int32 */
+            overhead_factor_bps: number;
+            public_addrs?: unknown;
+            role: components["schemas"]["NodeGroupRole"];
+        };
+        /**
+         * @description Role of a node group, blueprint §5 `NODE_GROUP.role`.
+         * @enum {string}
+         */
+        NodeGroupRole: "ingress" | "egress" | "relay" | "hybrid";
+        /** @description Node-group update body: every field optional. */
+        NodeGroupUpdateRequest: {
+            allow_private_targets?: boolean | null;
+            billing_direction?: components["schemas"]["NodeGroupBillingDirection"] | null;
+            /** @description Required when this request explicitly sets the multiplier to zero. */
+            confirm_free_rate?: boolean;
+            /** Format: int32 */
+            multiplier_bps?: number | null;
+            multiplier_mode?: components["schemas"]["NodeGroupMultiplierMode"] | null;
+            name?: string | null;
+            /** Format: int32 */
+            overhead_factor_bps?: number | null;
+            public_addrs?: unknown;
+            role?: components["schemas"]["NodeGroupRole"] | null;
         };
         /**
          * @description Node provenance, blueprint §5 `NODE.origin`.
@@ -1425,6 +2982,33 @@ export interface components {
          * @enum {string}
          */
         NodeStatus: "online" | "offline" | "drain" | "paused_quota";
+        /** @description Node-status counts for the public status page. */
+        NodeStatusCounts: {
+            /** Format: int64 */
+            drain: number;
+            /** Format: int64 */
+            offline: number;
+            /** Format: int64 */
+            online: number;
+            /** Format: int64 */
+            paused_quota: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /** @description Per-node NIC rollup row, blueprint §5 `NODE_TRAFFIC_ROLLUP`. */
+        NodeTrafficRollupResponse: {
+            /** Format: date-time */
+            bucket_start: string;
+            bucket_type: components["schemas"]["BucketType"];
+            /** Format: int64 */
+            counted_quota_bytes: number;
+            /** Format: int64 */
+            nic_rx_bytes: number;
+            /** Format: int64 */
+            nic_tx_bytes: number;
+            /** Format: uuid */
+            node_id: string;
+        };
         /**
          * @description Omit fields to keep their current values. An explicit null clears
          *     the traffic limit, NAT map, provider, expiration or offline timeout.
@@ -1452,17 +3036,65 @@ export interface components {
             status?: components["schemas"]["NodeStatus"] | null;
             tunnel_endpoint?: unknown;
         };
+        NodeUserRate: {
+            /**
+             * Format: int64
+             * @description Bits per second. Zero removes the aggregate download limit.
+             */
+            download_bps: number;
+            /**
+             * Format: int64
+             * @description Bits per second. Zero removes the aggregate upload limit.
+             */
+            upload_bps: number;
+        };
         /**
-         * @description Outbound (egress) PROXY protocol emission. Wire values are deliberately
-         *     disjoint from `ProxyProtoMode` 2..=4; see `docs/protocol.md`.
+         * @description Outbound PROXY protocol. `v1` requires TCP. `v2` uses STREAM at the
+         *     beginning of a TCP connection or DGRAM on the first datagram of a UDP session.
          * @enum {string}
          */
-        OutboundProxyProto: "off" | "tcp_stream" | "udp_dgram" | "auto";
+        OutboundProxyProto: "off" | "v1" | "v2";
         /**
          * @description Action when a node passes its monthly traffic limit.
          * @enum {string}
          */
         OverLimitAction: "alert" | "no_new" | "drain" | "pause";
+        /** @description Paged list response body (placed inside `ApiResponse` by handlers). */
+        PageResponse_AnnouncementResponse: {
+            items: {
+                body: string;
+                /** Format: date-time */
+                created_at: string;
+                /** Format: uuid */
+                created_by?: string | null;
+                /** Format: date-time */
+                expires_at?: string | null;
+                /** Format: uuid */
+                id: string;
+                pinned: boolean;
+                /** Format: date-time */
+                publish_at: string;
+                severity: components["schemas"]["AnnouncementSeverity"];
+                title: string;
+                /** Format: date-time */
+                updated_at: string;
+                /** Format: uuid */
+                workspace_id?: string | null;
+            }[];
+            /** Format: int32 */
+            page: number;
+            /** Format: int32 */
+            per_page: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /** @description Inclusive interval. Adjacent ports are returned in one interval. */
+        PortInterval: {
+            /** Format: int32 */
+            end: number;
+            /** Format: int32 */
+            start: number;
+        };
         /**
          * @description Port mapping mode, blueprint §5 `ROUTE.port_map_mode`.
          * @enum {string}
@@ -1487,10 +3119,84 @@ export interface components {
          */
         Protocol: "tcp" | "udp" | "tcp_udp";
         /**
-         * @description Inbound PROXY protocol acceptance (`off | auto_accept | v1_only | v2_only`).
+         * @description Inbound PROXY protocol. Enabled modes require `trusted_proxies`.
+         *     `v1` requires TCP. `auto` accepts either version over TCP and only v2 over UDP.
          * @enum {string}
          */
-        ProxyProtoMode: "off" | "auto_accept" | "v1_only" | "v2_only";
+        ProxyProtoMode: "off" | "v1" | "v2" | "auto";
+        /**
+         * @description One sanitized per-node entry: name/status/updated only — never ids,
+         *     addresses, endpoints, keys, ports, or group/workspace topology.
+         */
+        PublicNodeStatus: {
+            name: string;
+            status: string;
+            /**
+             * Format: date-time
+             * @description Max `route_node_status.updated_at` for this node, if any.
+             */
+            updated_at?: string | null;
+        };
+        /** @description Public status page payload (unauthenticated, sanitized). */
+        PublicStatusResponse: {
+            /** Format: date-time */
+            generated_at: string;
+            node_counts: components["schemas"]["NodeStatusCounts"];
+            nodes: components["schemas"]["PublicNodeStatus"][];
+            route_counts: components["schemas"]["RouteStatusCounts"];
+            sync_counts: components["schemas"]["SyncStatusCounts"];
+        };
+        /** @description Atomic grant balance adjustment. `[INFERENCE]` shape, frozen here. */
+        QuotaGrantAdjustRequest: {
+            /** Format: int64 */
+            delta_bytes: number;
+        };
+        /**
+         * @description Quota grant creation body, blueprint §5 `QUOTA_GRANT`
+         *     (`used_bytes` / `reset_at` are server-managed).
+         */
+        QuotaGrantCreateRequest: {
+            /** Format: date-time */
+            expires_at?: string | null;
+            external_ref?: string | null;
+            metadata?: unknown;
+            /** Format: uuid */
+            policy_id: string;
+            /** Format: int64 */
+            total_bytes: number;
+            /** Format: uuid */
+            workspace_id: string;
+        };
+        /** @description Grant expiry extension. `[INFERENCE]` shape, frozen here. */
+        QuotaGrantExtendRequest: {
+            /** Format: date-time */
+            expires_at?: string | null;
+            /** Format: int32 */
+            extend_days?: number | null;
+        };
+        /** @description Grant counter reset body: empty. */
+        QuotaGrantResetRequest: Record<string, never>;
+        /** @description Quota grant view, blueprint §5 `QUOTA_GRANT`. */
+        QuotaGrantResponse: {
+            /** Format: date-time */
+            expires_at?: string | null;
+            external_ref?: string | null;
+            /** Format: uuid */
+            id: string;
+            metadata?: unknown;
+            /** Format: uuid */
+            policy_id: string;
+            /** @description Only the issuing service can modify this grant or reuse its policy. */
+            read_only: boolean;
+            /** Format: date-time */
+            reset_at?: string | null;
+            /** Format: int64 */
+            total_bytes: number;
+            /** Format: int64 */
+            used_bytes: number;
+            /** Format: uuid */
+            workspace_id: string;
+        };
         /** @description Quota policy creation body, blueprint §5 `QUOTA_POLICY`. */
         QuotaPolicyCreateRequest: {
             allow_direct?: boolean;
@@ -1553,17 +3259,80 @@ export interface components {
             /** Format: int32 */
             max_conns?: number;
         };
+        /** @description Reachability probe request, mirror of `ReachabilityProbeRequest`. */
+        ReachabilityProbeRequestDto: {
+            host: string;
+            /** Format: int32 */
+            port: number;
+            /** Format: uuid */
+            probe_id: string;
+            /** Format: int32 */
+            timeout_ms: number;
+        };
+        /** @description Reachability probe result, mirror of `ReachabilityProbeResult`. */
+        ReachabilityProbeResultDto: {
+            /**
+             * Format: int32
+             * @description DNS resolution elapsed (whole ms); omitted when the agent
+             *     reported none (proto 0 = unavailable, e.g. IP literals).
+             */
+            dns_ms?: number | null;
+            error_message?: string;
+            /** Format: double */
+            latency_ms: number;
+            /** Format: uuid */
+            probe_id: string;
+            reachable: boolean;
+            resolved_ip?: string;
+        };
+        /** @enum {string} */
+        RegistrationMode: "admin_only" | "invite_only" | "open";
         /**
          * @description Traffic reset cadence, blueprint §5 `reset_cycle` values.
          * @enum {string}
          */
         ResetCycle: "none" | "monthly" | "rolling_30d";
+        /** @description One ring-log entry, mirror of `RingLogEntry` (typed level only). */
+        RingLogEntryDto: {
+            level: components["schemas"]["LogLevel"];
+            message: string;
+            /** Format: uuid */
+            route_id?: string | null;
+            target: string;
+            /** Format: date-time */
+            timestamp: string;
+        };
+        /** @description Ring-log snapshot, mirror of `RingLogSnapshot`. */
+        RingLogSnapshotDto: {
+            entries: components["schemas"]["RingLogEntryDto"][];
+            /** Format: uuid */
+            node_id: string;
+        };
+        /** @enum {string} */
+        RotationAction: "prepare" | "activate" | "complete";
+        /** @enum {string} */
+        RotationPhase: "stable" | "preparing" | "renewing";
+        RotationRequest: {
+            action: components["schemas"]["RotationAction"];
+            /** @description SHA-256 of the exact trust bundle returned by the last status read. */
+            generation: string;
+        };
+        RotationStatus: {
+            active_sha256: string;
+            enrolled: number;
+            generation: string;
+            phase: components["schemas"]["RotationPhase"];
+            secondary_sha256?: string | null;
+            waiting: string[];
+        };
         /** @description Route creation body, blueprint §5 `ROUTE` plus proto listen-port range. */
         RouteCreateRequest: {
             /** Format: int64 */
             bandwidth_down_bps?: number | null;
             /** Format: int64 */
             bandwidth_up_bps?: number | null;
+            /** @description Required when this request explicitly sets the multiplier to zero. */
+            confirm_free_rate?: boolean;
             cutoff_mode_override?: components["schemas"]["CutoffMode"] | null;
             direction?: components["schemas"]["TunnelDirection"];
             dns_policy?: components["schemas"]["DnsPolicy"];
@@ -1572,7 +3341,7 @@ export interface components {
             expires_at?: string | null;
             external_ref?: string | null;
             guard?: components["schemas"]["GuardDto"];
-            hops?: components["schemas"]["HopDto"][];
+            hops?: components["schemas"]["HopWrite"][];
             inbound_proxy_protocol?: components["schemas"]["ProxyProtoMode"];
             /** Format: uuid */
             ingress_group_id?: string | null;
@@ -1614,12 +3383,68 @@ export interface components {
             /** Format: uuid */
             workspace_id: string;
         };
+        /** @description Expiry extension (`POST /routes/{id}/extend`). `[INFERENCE]` shape. */
+        RouteExtendRequest: {
+            /** Format: date-time */
+            expires_at?: string | null;
+            /** Format: int32 */
+            extend_days?: number | null;
+        };
         /**
          * @description Route lifecycle, blueprint §5 `ROUTE.lifecycle_state` vocabulary.
          *     Proto `RouteLifecycleState` has eight states; mapping is service-owned.
          * @enum {string}
          */
-        RouteLifecycleState: "active" | "suspended" | "expired_suspended" | "quota_exceeded" | "suspended_pro";
+        RouteLifecycleState: "active" | "suspended" | "expired_suspended" | "quota_exceeded" | "suspended_extension";
+        /**
+         * @description Per-node sync status, blueprint §5 `ROUTE_NODE_STATUS` plus the proto
+         *     report's `actual_listen_port`. The proto `ErrorDetail` is folded into
+         *     `last_error`.
+         */
+        RouteNodeStatusResponse: {
+            /** Format: int32 */
+            actual_listen_port?: number | null;
+            /**
+             * Format: int64
+             * @description Last generation the node actually activated. Zero until first success.
+             */
+            applied_version: number;
+            /** @description Current editable configuration, independent of transfer counters. */
+            config_revision: string;
+            /**
+             * Format: int64
+             * @description Current generation required by the panel.
+             */
+            desired_version: number;
+            last_error?: string | null;
+            /** Format: uuid */
+            node_id: string;
+            /**
+             * Format: int64
+             * @description Generation of the last report, including an unsuccessful one.
+             */
+            reported_version: number;
+            /** Format: uuid */
+            route_id: string;
+            state: components["schemas"]["SyncState"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /**
+         * @description Dry-run admission result. No port is reserved and no configuration
+         *     generation is published. Only authorized node administrators see IDs.
+         */
+        RoutePreviewResponse: {
+            affected_node_count: number;
+            affected_node_ids?: string[] | null;
+            hop_count: number;
+            /** Format: int32 */
+            listen_port_end: number;
+            /** Format: int32 */
+            listen_port_start: number;
+            /** Format: int32 */
+            max_hops: number;
+        };
         /**
          * @description Route view, blueprint §5 `ROUTE`. Hop secrets are never emitted
          *     (see `HopDto`).
@@ -1645,12 +3470,16 @@ export interface components {
             inbound_proxy_protocol: components["schemas"]["ProxyProtoMode"];
             /** Format: uuid */
             ingress_group_id?: string | null;
+            /** @description Resolved after route authorization on paginated lists. Never an editable field. */
+            ingress_public_addrs?: string[];
             lifecycle_state: components["schemas"]["RouteLifecycleState"];
             listen_ip_override?: string | null;
             /** Format: int32 */
             listen_port_end: number;
             /** Format: int32 */
             listen_port_start: number;
+            /** @description Omitted for ordinary routes. Hidden plans have empty hops and targets. */
+            management?: ("unavailable" | "managed" | "released") | null;
             matcher_type: components["schemas"]["MatcherType"];
             matcher_value: string;
             /** Format: int32 */
@@ -1688,6 +3517,21 @@ export interface components {
             /** Format: uuid */
             workspace_id: string;
         };
+        /** @description Route lifecycle counts for the public status page. */
+        RouteStatusCounts: {
+            /** Format: int64 */
+            active: number;
+            /** Format: int64 */
+            expired_suspended: number;
+            /** Format: int64 */
+            quota_exceeded: number;
+            /** Format: int64 */
+            suspended: number;
+            /** Format: int64 */
+            suspended_extension: number;
+            /** Format: int64 */
+            total: number;
+        };
         /**
          * @description Route update body: every field optional; `workspace_id` is immutable
          *     and therefore absent by design. Omission preserves a value, while
@@ -1698,6 +3542,8 @@ export interface components {
             bandwidth_down_bps?: number | null;
             /** Format: int64 */
             bandwidth_up_bps?: number | null;
+            /** @description Required when this request explicitly sets the multiplier to zero. */
+            confirm_free_rate?: boolean;
             cutoff_mode_override?: components["schemas"]["CutoffMode"] | null;
             direction?: components["schemas"]["TunnelDirection"] | null;
             dns_policy?: components["schemas"]["DnsPolicy"] | null;
@@ -1708,7 +3554,7 @@ export interface components {
             expires_at?: string | null;
             external_ref?: string | null;
             guard?: components["schemas"]["GuardDto"] | null;
-            hops?: components["schemas"]["HopDto"][] | null;
+            hops?: components["schemas"]["HopWrite"][] | null;
             inbound_proxy_protocol?: components["schemas"]["ProxyProtoMode"] | null;
             /** Format: uuid */
             ingress_group_id?: string | null;
@@ -1748,6 +3594,150 @@ export interface components {
             /** Format: int32 */
             udp_idle_timeout_secs?: number | null;
         };
+        S3Input: {
+            access_key_id?: string;
+            bucket?: string;
+            enabled: boolean;
+            endpoint?: string;
+            path_style?: boolean | null;
+            prefix?: string | null;
+            region?: string | null;
+            secret_access_key?: string | null;
+            /** Format: int64 */
+            timeout_secs?: number | null;
+        };
+        S3View: {
+            access_key_id?: string | null;
+            bucket?: string | null;
+            /** @description True when a secret key is stored (secret presence only). */
+            configured: boolean;
+            enabled: boolean;
+            endpoint?: string | null;
+            has_secret_access_key: boolean;
+            path_style: boolean;
+            prefix?: string | null;
+            region?: string | null;
+            /** Format: int64 */
+            timeout_secs: number;
+        };
+        ScheduledBackupStatus: {
+            failed_sinks: components["schemas"]["BackupDestination"][];
+            /** Format: int64 */
+            finished_at_unix: number;
+            outcome: components["schemas"]["BackupOutcome"];
+            pushed: components["schemas"]["BackupDestination"][];
+        };
+        SchedulerInput: {
+            /** Format: int64 */
+            interval_secs: number;
+            /** Format: int64 */
+            keep_last: number;
+            run_on_start: boolean;
+        };
+        SchedulerView: {
+            /** Format: int64 */
+            interval_secs: number;
+            /** Format: int64 */
+            keep_last: number;
+            run_on_start: boolean;
+        };
+        SecretString: string;
+        SecurityEventResponse: {
+            action: string;
+            /** Format: uuid */
+            actor_user_id?: string | null;
+            client_ip?: string | null;
+            /** Format: date-time */
+            created_at: string;
+            detail?: unknown;
+            /** Format: uuid */
+            id: string;
+            outcome: string;
+            target_label?: string | null;
+            /** Format: uuid */
+            target_user_id?: string | null;
+        };
+        /** @description Non-secret security settings as exposed to admin APIs. */
+        SecuritySettings: {
+            alert_smtp_enabled: boolean;
+            alert_smtp_from?: string | null;
+            alert_smtp_host?: string | null;
+            /** Format: int32 */
+            alert_smtp_port: number;
+            alert_smtp_to?: string | null;
+            alert_tg_api_base?: string | null;
+            alert_tg_chat_id?: string | null;
+            alert_tg_enabled: boolean;
+            alert_webhook_enabled: boolean;
+            alert_webhook_url?: string | null;
+            /** Format: int64 */
+            invite_ttl_hours: number;
+            registration_mode: components["schemas"]["RegistrationMode"];
+        };
+        /**
+         * @description Patch payload for settings updates (all fields optional).
+         *     Unknown fields are rejected (`deny_unknown_fields`) so a stray
+         *     `alert_tg_bot_token` key can never be silently accepted here —
+         *     secrets are runtime-injected, never stored.
+         */
+        SecuritySettingsPatch: {
+            alert_smtp_enabled?: boolean | null;
+            alert_smtp_from?: string | null;
+            alert_smtp_host?: string | null;
+            /** Format: int32 */
+            alert_smtp_port?: number | null;
+            alert_smtp_to?: string | null;
+            alert_tg_api_base?: string | null;
+            alert_tg_chat_id?: string | null;
+            alert_tg_enabled?: boolean | null;
+            alert_webhook_enabled?: boolean | null;
+            alert_webhook_url?: string | null;
+            /** Format: int64 */
+            invite_ttl_hours?: number | null;
+            registration_mode?: components["schemas"]["RegistrationMode"] | null;
+        };
+        SessionResponse: {
+            auth_method: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            role: string;
+            /** Format: uuid */
+            tenant_id?: string | null;
+            /** Format: uuid */
+            user_id: string;
+        };
+        /** @description Per-route drag-and-drop sort value (`set_sort_order`). */
+        SortOrderItem: {
+            /** Format: uuid */
+            route_id: string;
+            /** Format: int32 */
+            sort_order: number;
+        };
+        /**
+         * @description Per-node sync state of a route, blueprint §5 `ROUTE_NODE_STATUS.state`
+         *     vocabulary (`synced` here vs `applied` in proto `SyncState`).
+         * @enum {string}
+         */
+        SyncState: "received" | "bound" | "synced" | "pending" | "failed";
+        /** @description Route-node sync-state counts for the public status page. */
+        SyncStatusCounts: {
+            /** Format: int64 */
+            bound: number;
+            /** Format: int64 */
+            failed: number;
+            /** Format: int64 */
+            pending: number;
+            /** Format: int64 */
+            received: number;
+            /** Format: int64 */
+            synced: number;
+            /** Format: int64 */
+            total: number;
+        };
         /** @description One target in the target pool, mirror of proto `TargetSpec`. */
         TargetDto: {
             allow_private_lan?: boolean;
@@ -1758,8 +3748,61 @@ export interface components {
             /** Format: int32 */
             weight?: number;
         };
+        TestAlertRequest: {
+            channel: components["schemas"]["AlertChannel"];
+        };
+        TestAlertResult: {
+            /** Format: uuid */
+            audit_id: string;
+            channel: components["schemas"]["AlertChannel"];
+            status: components["schemas"]["AlertTestStatus"];
+        };
+        TgInput: {
+            api_base?: string | null;
+            bot_token?: string | null;
+            chat_id?: string;
+            enabled: boolean;
+            /** Format: int64 */
+            timeout_secs?: number | null;
+        };
+        TgView: {
+            api_base?: string | null;
+            chat_id?: string | null;
+            /** @description True when a bot token is stored (secret presence only). */
+            configured: boolean;
+            enabled: boolean;
+            has_bot_token: boolean;
+            /** Format: int64 */
+            timeout_secs: number;
+        };
         /**
-         * @description Tunnel establishment direction, blueprint §5 `ROUTE.direction`.
+         * @description Atomic traffic-counter adjustment (`POST /routes/{id}/traffic/adjust`).
+         *     Shape is an `[INFERENCE]` frozen here; blueprint §12.1 pins only the
+         *     action name. At least one field must be set (service-validated).
+         */
+        TrafficAdjustRequest: {
+            /** Format: int64 */
+            delta_bytes?: number | null;
+            reset_used?: boolean | null;
+        };
+        /** @description Per-route traffic rollup row, blueprint §5 `TRAFFIC_ROLLUP`. */
+        TrafficRollupResponse: {
+            /** Format: int64 */
+            billed_bytes: number;
+            /** Format: date-time */
+            bucket_start: string;
+            bucket_type: components["schemas"]["BucketType"];
+            /** Format: int64 */
+            raw_in_bytes: number;
+            /** Format: int64 */
+            raw_out_bytes: number;
+            /** Format: uuid */
+            route_id: string;
+            /** Format: int64 */
+            wire_bytes: number;
+        };
+        /**
+         * @description A reverse tunnel requires one fixed local TLS hop, a pinned public ingress, a different enrolled exit and one TCP or UDP target.
          * @enum {string}
          */
         TunnelDirection: "forward" | "reverse";
@@ -1797,6 +3840,26 @@ export interface components {
              */
             revision: string;
         };
+        WebdavInput: {
+            allow_http?: boolean | null;
+            base_url?: string;
+            enabled: boolean;
+            password?: string | null;
+            /** Format: int64 */
+            timeout_secs?: number | null;
+            username?: string;
+        };
+        WebdavView: {
+            allow_http: boolean;
+            base_url?: string | null;
+            /** @description True when a password is stored (secret presence only). */
+            configured: boolean;
+            enabled: boolean;
+            has_password: boolean;
+            /** Format: int64 */
+            timeout_secs: number;
+            username?: string | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -1829,7 +3892,13 @@ export interface operations {
     };
     list_announcements: {
         parameters: {
-            query?: never;
+            query?: {
+                include_inactive?: boolean;
+                page?: number;
+                per_page?: number;
+                q?: string;
+                sort?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1841,10 +3910,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["PageResponse_AnnouncementResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1861,17 +3944,35 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnnouncementCreateRequest"];
+            };
+        };
         responses: {
             /** @description Create announcement (admin; ApiResponse envelope) */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["AnnouncementResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1898,10 +3999,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["AnnouncementResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1921,17 +4036,35 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnnouncementUpdateRequest"];
+            };
+        };
         responses: {
             /** @description Update announcement (admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["AnnouncementResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -1969,6 +4102,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     patch_announcement: {
@@ -1981,17 +4123,98 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AnnouncementUpdateRequest"];
+            };
+        };
         responses: {
             /** @description Patch announcement (admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["AnnouncementResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    test_alert_channel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestAlertRequest"];
+            };
+        };
+        responses: {
+            /** @description Test one saved security alert channel. Accepted means relay acceptance only. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["TestAlertResult"];
+                        request_id?: string;
+                    };
+                };
+            };
+            /** @description Session required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Security admin and CSRF required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description One request per channel per 30 seconds */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2059,11 +4282,23 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     list_invites: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2075,10 +4310,39 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: {
+                            items: {
+                                /** Format: date-time */
+                                created_at: string;
+                                /** Format: uuid */
+                                created_by: string;
+                                /** Format: date-time */
+                                expires_at: string;
+                                /** Format: uuid */
+                                id: string;
+                                /** Format: date-time */
+                                used_at: string | null;
+                                /** Format: uuid */
+                                used_by: string | null;
+                            }[];
+                        };
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2102,10 +4366,31 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @description Only returned on creation. */
+                            code: string;
+                            /** Format: date-time */
+                            expires_at: string;
+                            /** Format: uuid */
+                            id: string;
+                        };
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2127,15 +4412,29 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Revoke invite (security admin) */
-            204: {
+            /** @description Success */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: Record<string, never>;
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2152,17 +4451,40 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: email */
+                    email: string;
+                    /** Format: password */
+                    password: string;
+                };
+            };
+        };
         responses: {
             /** @description Login (ApiResponse envelope; sets session + CSRF cookies) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["MeResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Invalid credentials */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2179,17 +4501,40 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: email */
+                    email: string;
+                } | {
+                    ip: string;
+                };
+            };
+        };
         responses: {
             /** @description Unlock login lockout (security admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: Record<string, never>;
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2206,17 +4551,35 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
         responses: {
             /** @description Logout (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: Record<string, never>;
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2240,10 +4603,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["MeResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2260,17 +4637,49 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: email */
+                    email: string;
+                    /** Format: password */
+                    invite_code?: string;
+                    /** Format: password */
+                    password: string;
+                };
+            };
+        };
         responses: {
             /** @description Register (ApiResponse envelope; no session cookie set) */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: {
+                            /** Format: email */
+                            email: string;
+                            /** Format: uuid */
+                            user_id: string;
+                            /** Format: uuid */
+                            workspace_id: string;
+                        };
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Invalid registration */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2282,7 +4691,11 @@ export interface operations {
     };
     list_security_events: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+                action?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2294,10 +4707,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["SecurityEventResponse"][];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2321,10 +4748,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["SecuritySettings"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2341,17 +4782,35 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SecuritySettingsPatch"];
+            };
+        };
         responses: {
             /** @description Update security settings (security admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["SecuritySettings"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2363,7 +4822,11 @@ export interface operations {
     };
     list_sessions: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+                user_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2375,10 +4838,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["SessionResponse"][];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2395,17 +4872,40 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Format: uuid */
+                    user_id: string;
+                };
+            };
+        };
         responses: {
             /** @description Revoke all own sessions (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: {
+                            revoked_count: number;
+                        };
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2427,15 +4927,29 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Revoke one session */
-            204: {
+            /** @description Success */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: Record<string, never>;
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2459,10 +4973,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["BackupConfigView"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2479,17 +5007,35 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BackupConfigRequest"];
+            };
+        };
         responses: {
             /** @description Persist backup config, returns redacted view (super admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["BackupConfigView"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2506,17 +5052,39 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /**
+                     * Format: password
+                     * @description 12–1024 UTF-8 bytes.
+                     */
+                    passphrase: string;
+                };
+            };
+        };
         responses: {
             /** @description Encrypted backup bundle download, application/octet-stream (super admin) */
             200: {
                 headers: {
+                    "Content-Disposition"?: string;
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/octet-stream": string;
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2533,17 +5101,41 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    sink: components["schemas"]["BackupDestination"];
+                };
+            };
+        };
         responses: {
             /** @description Push one backup to one sink now (super admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @constant */
+                            pushed: true;
+                            sink: components["schemas"]["BackupDestination"];
+                        };
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Sink not configured */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2560,17 +5152,52 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Complete encrypted backup file using standard base64. */
+                    bundle_base64: string;
+                    /**
+                     * Format: password
+                     * @description 12–1024 UTF-8 bytes.
+                     */
+                    passphrase: string;
+                };
+            };
+        };
         responses: {
             /** @description Stage restore for boot-time activation (super admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: {
+                            /** @constant */
+                            restart_required: true;
+                            validation: {
+                                ca_verified: boolean;
+                                manifest: components["schemas"]["BackupManifest"];
+                                /** @description When true, import into an empty database offline. Online staging is unavailable. */
+                                requires_offline_import: boolean;
+                            };
+                        };
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Invalid bundle or passphrase */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2587,17 +5214,48 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Complete encrypted backup file using standard base64. */
+                    bundle_base64: string;
+                    /**
+                     * Format: password
+                     * @description 12–1024 UTF-8 bytes.
+                     */
+                    passphrase: string;
+                };
+            };
+        };
         responses: {
             /** @description Dry-run restore validation report (super admin; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: {
+                            ca_verified: boolean;
+                            manifest: components["schemas"]["BackupManifest"];
+                            /** @description When true, import into an empty database offline. Online staging is unavailable. */
+                            requires_offline_import: boolean;
+                        };
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Invalid bundle or passphrase */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2622,7 +5280,60 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CapabilitiesResponse"];
+                    "application/json": {
+                        data: components["schemas"]["CapabilitiesResponse"];
+                        request_id?: string;
+                    };
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Most recent observed node pairs within one hour */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["Link"][];
+                        request_id?: string;
+                    };
+                };
+            };
+            /** @description Site operator session and diagnostics scope required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };
@@ -2645,6 +5356,15 @@ export interface operations {
                     "application/json": components["schemas"]["HealthResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     preview_import: {
@@ -2654,17 +5374,35 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportPreviewRequest"];
+            };
+        };
         responses: {
             /** @description Import preview rows and report (authenticated; ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ImportPreviewOutcome"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unsupported format or unparseable document (see params.reason_code) */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2676,7 +5414,12 @@ export interface operations {
     };
     list_groups: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                per_page?: number;
+                q?: string;
+                sort?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2688,7 +5431,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_NodeGroupResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2699,14 +5453,29 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeGroupCreateRequest"];
+            };
+        };
         responses: {
             /** @description Create node group (ApiResponse envelope) */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeGroupResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2727,10 +5496,21 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeGroupResponse"];
+                };
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2752,12 +5532,21 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Delete node group (ApiResponse envelope) */
-            200: {
+            /** @description Delete node group */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2771,14 +5560,29 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeGroupUpdateRequest"];
+            };
+        };
         responses: {
             /** @description Update node group (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeGroupResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2799,7 +5603,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_Vec_NodeGroupMemberDto"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2813,14 +5628,29 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeGroupMembersRequest"];
+            };
+        };
         responses: {
             /** @description Replace members (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_Vec_NodeGroupMemberDto"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2834,14 +5664,29 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeGroupMemberDto"];
+            };
+        };
         responses: {
             /** @description Add member (ApiResponse envelope) */
-            200: {
+            201: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeGroupMemberDto"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2859,18 +5704,171 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Remove member (ApiResponse envelope) */
-            200: {
+            /** @description Remove member */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    group_ports: {
+        parameters: {
+            query?: {
+                protocol?: components["schemas"]["Protocol"];
+                listen_ip?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Shared pool and available ports. Automatic allocation also excludes system and ephemeral ports. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeGroupPortsResponse"];
+                };
+            };
+            /** @description Invalid query */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Group not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Invalid ingress group or listen address */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Ingress source restrictions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_GroupSources"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    set_sources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Group id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GroupSources"];
+            };
+        };
+        responses: {
+            /** @description Updated source restrictions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_GroupSources"];
+                };
+            };
+            /** @description Stale revision */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     list_nodes: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                per_page?: number;
+                q?: string;
+                sort?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2882,7 +5880,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_NodeResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2908,6 +5917,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse_NodeResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     get_node: {
@@ -2927,10 +5945,21 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeResponse"];
+                };
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2952,12 +5981,21 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Delete node (ApiResponse envelope) */
-            200: {
+            /** @description Delete node */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -2986,6 +6024,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse_NodeResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     cert_revoke_node: {
@@ -2998,17 +6045,32 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CertRevokeRequest"];
+            };
+        };
         responses: {
             /** @description Revoke node certificate: CRL version bump + hub push (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_CertRevokeResponse"];
+                };
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3028,14 +6090,29 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["NodeDrainRequest"] | null;
+            };
+        };
         responses: {
             /** @description Drain node (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3049,14 +6126,29 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EnrollTokenCreateRequest"];
+            };
+        };
         responses: {
             /** @description Issue a one-time token separately from the interactive enrollment command. Never cache either. */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_EnrollTokenResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3077,7 +6169,134 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Directional limits for one user at this node */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeUserRate"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    set: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeUserRate"];
+            };
+        };
+        responses: {
+            /** @description Set or clear directional limits for one user at this node */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_NodeUserRate"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Enrolled TCP ingress node */
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ListenerCheck"];
+            };
+        };
+        responses: {
+            /** @description Installed listener and independent connection result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ListenerResult"];
+                        request_id?: string;
+                    };
+                };
+            };
+            /** @description No eligible published signed TCP listener */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3091,17 +6310,35 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReachabilityProbeRequestDto"];
+            };
+        };
         responses: {
             /** @description Cross-node reachability probe result (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["ReachabilityProbeResultDto"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3121,17 +6358,35 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiagTaskRequestDto"];
+            };
+        };
         responses: {
             /** @description Run segment (path) diagnostic on node (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["DiagProgressEventDto"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3151,17 +6406,83 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiagThroughputRequestDto"];
+            };
+        };
         responses: {
-            /** @description Run throughput diagnostic on node (ApiResponse envelope) */
+            /** @description Measure an authenticated adjacent edge */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["DiagProgressEventDto"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    run_path: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Enrolled ingress node */
+                node_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DiagPathRequestDto"];
+            };
+        };
+        responses: {
+            /** @description Acknowledged signed path measurement */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["DiagProgressEventDto"];
+                        request_id?: string;
+                    };
+                };
+            };
+            /** @description Operator speed-test scope required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3173,7 +6494,12 @@ export interface operations {
     };
     ring_log: {
         parameters: {
-            query?: never;
+            query?: {
+                route_id?: string;
+                max_entries?: number;
+                since_unix?: number;
+                min_level?: string;
+            };
             header?: never;
             path: {
                 /** @description Node id */
@@ -3183,15 +6509,35 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Fetch node ring-log snapshot (ApiResponse envelope) */
+            /** @description In-memory node or rule log */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RingLogSnapshotDto"];
+                };
             };
             /** @description Unauthenticated */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Operator session required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3203,7 +6549,13 @@ export interface operations {
     };
     list_grants: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                per_page?: number;
+                q?: string;
+                sort?: string;
+                workspace_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3215,7 +6567,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_QuotaGrantResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3226,14 +6589,29 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaGrantCreateRequest"];
+            };
+        };
         responses: {
             /** @description Create quota grant (ApiResponse envelope) */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_QuotaGrantResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3254,10 +6632,21 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_QuotaGrantResponse"];
+                };
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3279,12 +6668,21 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Delete quota grant (ApiResponse envelope) */
-            200: {
+            /** @description Delete quota grant */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3298,14 +6696,29 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaGrantAdjustRequest"];
+            };
+        };
         responses: {
             /** @description Adjust quota grant (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_QuotaGrantResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3319,14 +6732,29 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaGrantExtendRequest"];
+            };
+        };
         responses: {
             /** @description Extend quota grant (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_QuotaGrantResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3340,20 +6768,40 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QuotaGrantResetRequest"];
+            };
+        };
         responses: {
             /** @description Reset quota grant (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_QuotaGrantResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
     list_policies: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                per_page?: number;
+                q?: string;
+                sort?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -3365,7 +6813,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_QuotaPolicyResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3389,6 +6848,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiResponse_QuotaPolicyResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };
@@ -3423,6 +6891,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     update_policy: {
@@ -3450,6 +6927,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse_QuotaPolicyResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     delete_policy: {
@@ -3464,12 +6950,21 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Delete quota policy (ApiResponse envelope) */
-            200: {
+            /** @description Delete quota policy */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3498,23 +6993,54 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse_QuotaPolicyResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     list_routes: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Authorized workspace, defaults to the active session */
+                workspace_id?: string;
+                /** @description Exact protocol */
+                protocol?: components["schemas"]["Protocol"];
+                /** @description Exact lifecycle state */
+                lifecycle_state?: components["schemas"]["RouteLifecycleState"];
+                page?: number;
+                per_page?: number;
+                q?: string;
+                sort?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description List routes (ApiResponse envelope) */
+            /** @description List filtered routes in order */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_RouteResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3540,6 +7066,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse_RouteResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     batch_routes: {
@@ -3549,14 +7084,29 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchRoutesRequest"];
+            };
+        };
         responses: {
             /** @description Batch route operations (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_BatchRoutesResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3567,14 +7117,20 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchOpsRequest"];
+            };
+        };
         responses: {
-            /** @description Batch route operations over selected routes (ApiResponse envelope) */
+            /** @description Apply changes to selected routes */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_BatchOpsResponse"];
+                };
             };
             /** @description Unauthenticated */
             401: {
@@ -3585,33 +7141,59 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
-    get_route_by_ref: {
+    preview_batch_ops: {
         parameters: {
-            query: {
-                workspace_id: string;
-            };
+            query?: never;
             header?: never;
-            path: {
-                /** @description External reference */
-                external_ref: string;
-            };
+            path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BatchOpsRequest"];
+            };
+        };
         responses: {
-            /** @description Get route by external ref */
+            /** @description Read-only target, ingress or egress changes with per-rule checks */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ApiResponse_RouteResponse"];
+                    "application/json": components["schemas"]["ApiResponse_BatchOpsPreview"];
                 };
             };
-            /** @description Not found */
-            404: {
+            /** @description Invalid batch operation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Unauthenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3653,6 +7235,66 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    preview_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouteCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Check placement without reserving a port */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RoutePreviewResponse"];
+                };
+            };
+            /** @description Invalid route */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Placement conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     get_route: {
@@ -3678,6 +7320,15 @@ export interface operations {
             };
             /** @description Not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3712,6 +7363,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse_RouteResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     delete_route: {
@@ -3726,12 +7386,21 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Delete route (ApiResponse envelope) */
-            200: {
+            /** @description Delete route */
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3760,6 +7429,15 @@ export interface operations {
                     "application/json": components["schemas"]["ApiResponse_RouteResponse"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
     extend_route: {
@@ -3772,14 +7450,83 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouteExtendRequest"];
+            };
+        };
         responses: {
             /** @description Extend route (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RouteResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    preview_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Existing route */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouteUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Preview a route edit and the affected nodes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RoutePreviewResponse"];
+                };
+            };
+            /** @description Invalid route */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Revision or placement conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3800,7 +7547,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RouteResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3821,7 +7579,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_Vec_RouteNodeStatusResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3842,7 +7611,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RouteResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3856,14 +7636,118 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrafficAdjustRequest"];
+            };
+        };
         responses: {
             /** @description Adjust route traffic allowance (ApiResponse envelope) */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RouteResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    ca_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Private CA generation and outstanding node confirmations */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RotationStatus"];
+                };
+            };
+            /** @description Site administrator required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    advance_ca: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotationRequest"];
+            };
+        };
+        responses: {
+            /** @description Advance one CA rotation phase */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_RotationStatus"];
+                };
+            };
+            /** @description Site administrator required */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Stale generation or outstanding nodes */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -3876,15 +7760,26 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Agent control address and local IP suggestion (security admin; ApiResponse envelope) */
+            /** @description Current ordered private Agent endpoints and a local IP suggestion */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_AgentSettings"];
+                };
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3901,17 +7796,50 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentAddress"];
+            };
+        };
         responses: {
-            /** @description Apply and persist the private Agent listener (security admin; ApiResponse envelope) */
+            /** @description Apply, persist and publish the ordered private Agent endpoints */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_AgentSettings"];
+                };
             };
-            /** @description Port in use */
+            /** @description Invalid or duplicate addresses */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Local port unavailable */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3928,17 +7856,50 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentAddress"];
+            };
+        };
         responses: {
-            /** @description Check the private Agent name, port and certificate without saving (security admin; ApiResponse envelope) */
+            /** @description Validate addresses and certificate and check the local bind without saving */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_AgentSettings"];
+                };
             };
-            /** @description Port in use */
+            /** @description Invalid or duplicate addresses */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Local port unavailable */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3962,10 +7923,24 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["PublicStatusResponse"];
+                        request_id?: string;
+                    };
+                };
             };
             /** @description Rate limited */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3989,7 +7964,9 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "text/event-stream": string;
+                };
             };
             /** @description Unauthenticated */
             401: {
@@ -4000,26 +7977,46 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
         };
     };
-    traffic_batches: {
+    traffic_node_interfaces: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                per_page?: number;
+                bucket_type?: "minute" | "hour" | "day";
+                from?: string;
+                to?: string;
+            };
             header?: never;
-            path?: never;
+            path: {
+                /** @description Node id */
+                node_id: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Ingest one traffic batch (ApiResponse envelope; agent-authenticated node required) */
+            /** @description Received and transmitted bytes and observed seconds */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_InterfaceTrafficResponse"];
+                };
             };
-            /** @description Missing agent identity */
-            401: {
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4031,7 +8028,13 @@ export interface operations {
     };
     traffic_node_rollups: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                per_page?: number;
+                bucket_type?: "minute" | "hour" | "day";
+                from?: string;
+                to?: string;
+            };
             header?: never;
             path: {
                 /** @description Node id */
@@ -4041,18 +8044,35 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Per-node NIC rollups (ApiResponse envelope) */
+            /** @description Per-node forwarded traffic and counted quota */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_NodeTrafficRollupResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
     traffic_route_rollups: {
         parameters: {
-            query?: never;
+            query?: {
+                page?: number;
+                per_page?: number;
+                bucket_type?: "minute" | "hour" | "day";
+                from?: string;
+                to?: string;
+            };
             header?: never;
             path: {
                 /** @description Route id */
@@ -4067,7 +8087,18 @@ export interface operations {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["ApiResponse_PageResponse_TrafficRollupResponse"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
@@ -4106,6 +8137,15 @@ export interface operations {
             };
             /** @description Workspace access denied */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4169,6 +8209,15 @@ export interface operations {
             };
             /** @description Revision changed */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
                 headers: {
                     [name: string]: unknown;
                 };

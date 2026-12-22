@@ -207,8 +207,8 @@ impl TrustConfig {
                 .map_err(|_| TrustError::invalid("trust.cdn.signing_key"))?;
             // Listener lookup knows only this node's enrolled key
             // (standalone CLI trust carries no peer-key list); peer
-            // tokens from other enrolled nodes need a panel/Pro
-            // supplied lookup seam.
+            // tokens from other enrolled nodes need a key lookup
+            // supplied by the panel.
             let own_node = *local_node.as_bytes();
             let own_key = signer.verifying_key();
             let factory = CdnWssTransportModule::new(roots)

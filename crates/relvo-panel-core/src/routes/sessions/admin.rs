@@ -42,6 +42,10 @@ pub fn router() -> Router<AppState> {
             "/auth/login-lockouts/unlock",
             axum::routing::post(unlock_lockout),
         )
+        .route(
+            "/auth/alerts/test",
+            axum::routing::post(super::alerts::send),
+        )
         .route("/auth/security-events", axum::routing::get(list_events))
 }
 
@@ -53,6 +57,13 @@ pub struct PageQueryParams {
     pub action: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct InviteQuery {
+    limit: Option<u64>,
+    offset: Option<u64>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnlockRequest {
@@ -62,7 +73,7 @@ pub struct UnlockRequest {
     pub ip: Option<IpAddr>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityEventResponse {
     pub id: Uuid,
@@ -121,7 +132,7 @@ async fn create_invite(
 async fn list_invites(
     State(state): State<AppState>,
     AuthSubjectExtractor(subject): AuthSubjectExtractor,
-    Query(query): Query<PageQueryParams>,
+    Query(query): Query<InviteQuery>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
     require_admin(&state, &subject).await?;
     let rows = invites(&state)

@@ -71,7 +71,7 @@ async fn policy_search_and_deletion_across_page_boundary() {
         .expect("seed policy");
     let policies = (1..=202).rev().map(|n| quota_policy::ActiveModel {
         id: Set(Uuid::from_u128(n)),
-        name: Set(if n == 1 { "other" } else { "shared plan" }.to_owned()),
+        name: Set(if n == 1 { "other" } else { "shared policy" }.to_owned()),
         ..template.clone().into()
     });
     quota_policy::Entity::insert_many(policies)
@@ -82,12 +82,12 @@ async fn policy_search_and_deletion_across_page_boundary() {
     let admin = app(&w, "super_admin", None);
     assert_pages(&admin, "quota-policies", "", &all_ids(w.policy_id)).await;
     let matches: Vec<_> = (2..=202).map(Uuid::from_u128).collect();
-    assert_pages(&admin, "quota-policies", "&q=plan", &matches).await;
+    assert_pages(&admin, "quota-policies", "&q=policy", &matches).await;
     w.quotas()
         .delete_policy(matches[0], None)
         .await
         .expect("delete first matching policy");
-    assert_pages(&admin, "quota-policies", "&q=plan", &matches[1..]).await;
+    assert_pages(&admin, "quota-policies", "&q=policy", &matches[1..]).await;
     w.close().await;
 }
 

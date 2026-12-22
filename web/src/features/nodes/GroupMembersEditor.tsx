@@ -1,3 +1,4 @@
+import { useRoutePathOptions } from '../../app/plugins';
 import { Users } from 'lucide-react';
 import { Panel, usePanel } from '../../components/shared/Panel';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -61,7 +62,7 @@ export function GroupMembersEditor({
   onSaved,
   joining,
 }: {
-  group: NodeGroupResponse;
+  group: Pick<NodeGroupResponse, 'id' | 'name'>;
   onClose: () => void;
   onSaved: (hasMembers: boolean) => void;
   joining: NodeResponse | null;
@@ -69,6 +70,7 @@ export function GroupMembersEditor({
   const { t } = useTranslation('nodes');
   const { t: tCommon } = useTranslation('common');
   const queryClient = useQueryClient();
+  const policy = useRoutePathOptions().pathEditor?.membership;
   const panel = usePanel(onClose);
   const openingId = useId();
   const [ticket] = useState(() => Symbol());
@@ -164,6 +166,8 @@ export function GroupMembersEditor({
         is_backup: row.isBackup,
       });
     }
+    const issue = policy && members.map(policy.validate).find(Boolean);
+    if (issue) return setError(t(issue));
     if (new Set(members.map((m) => m.node_id)).size !== members.length) {
       setError(t('errors.validation'));
       return;
@@ -291,11 +295,13 @@ export function GroupMembersEditor({
                       <input
                         type="checkbox"
                         checked={row.isBackup}
-                        onChange={(event) => patchRow(index, { isBackup: event.target.checked })}
+                        onChange={(event) => patchRow(index, { isBackup: event.target.checked,
+                          ...(policy && { priority: String(policy.priority(event.target.checked)) }) })}
                         className="h-4 w-4 accent-primary"
                       />
                       {t('fields.isBackup')}
                     </label>
+                    {policy && <p className="col-span-full text-xs text-muted-foreground">{t(policy.hintKey)}</p>}
                   </div>
                 </details>
               </div>

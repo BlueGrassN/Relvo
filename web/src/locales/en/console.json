@@ -4,6 +4,8 @@
   "path": "Destination and path",
   "exit": "Exit",
   "direct": "Direct",
+  "withheld": "Managed path",
+  "released": "Released path",
   "speed": "Rule speed",
   "speedHint": "↑ Upload, ↓ Download. Directional limits override the default speed and are shared across connections.",
   "inventory": "Some node or group information is unavailable. Refresh before choosing a tunnel.",

@@ -19,14 +19,12 @@ import {
   alignBuckets,
   bucketWindow,
   formatBytes,
-  hasNicSeries,
   parseDiagSegments,
   quotaRemaining,
   trafficCardState,
   trafficWindows,
   type BucketType,
   type ChartPoint,
-  type DiagSegment,
 } from './aggregate';
 import {
   dashboardKeys,
@@ -34,6 +32,7 @@ import {
   fetchAllGrants,
   fetchAllNodes,
   fetchAllRoutes,
+  fetchLinkObservations,
 } from './dashboardApi';
 import { AlertSummary } from './AlertSummary';
 import { RuleSummary } from './RuleSummary';
@@ -45,11 +44,10 @@ import { NodeSummary } from './NodeSummary';
 import { OverviewCard } from './OverviewCard';
 import { RttHeatmap } from './RttHeatmap';
 import { TrafficChart } from './TrafficChart';
+import { InterfaceTraffic } from './InterfaceTraffic';
 /** Safety-net polling when the SSE stream is down or an event is missed. */
 const POLL_INTERVAL_MS = 30_000;
 const DesignDashboard = lazy(() => import('./DesignDashboard'));
-/** In-session diag segment retention (heatmap is session-scoped by design). */
-const MAX_SEGMENTS = 500;
 /** Quota-family SSE types that invalidate grants+routes+nodes (rollups via scheduleRollups). */
 const QUOTA_EVENT_TYPES: ReadonlySet<string> = new Set([
   'quota.grant_changed', 'quota.policy_changed', 'quota_alert', 'quota_exceeded',
@@ -63,8 +61,8 @@ const QUOTA_EVENT_TYPES: ReadonlySet<string> = new Set([
  *
  * Realtime: shell `PanelEventsProvider` owns SSE + `resync.required`
  * full invalidation; this page subscribes for TARGETED invalidation
- * (route/node/quota → affected families), accumulates `diag.progress`
- * segments, coalesces rollup-family invalidations (≥1s apart), and
+ * (route/node/quota → affected families), refreshes directed links on
+ * completion, coalesces rollup-family invalidations (≥1s apart), and
  * keeps a 30s polling fallback.
  *
  * Scoping/perspective: routes/grants pass session tenant as
@@ -88,7 +86,7 @@ export function DashboardPage() {
   const isAdminView = viewMode === 'admin';
   const skin = useContext(ThemeContext)?.skin;
   const design = useContext(DesignContext);
-  const { search } = useLocation();
+  const { search, hash } = useLocation();
   const trafficPage = isAdminView && new URLSearchParams(search).get('view') === 'traffic';
   const ownHome = !!design && isAdminView && !trafficPage;
   const studioHome = ownHome && skin === 'studio';
@@ -100,7 +98,9 @@ export function DashboardPage() {
   const detailRange = useState<BucketType>('day');
   const [selectedBucket, setBucket] = studioHome ? overviewRange : detailRange;
   const bucket = otherHome ? (period === '7D' || skin === 'flux' ? 'hour' : 'minute') : selectedBucket;
-  const [segments, setSegments] = useState<readonly DiagSegment[]>([]);
+  const canDiagnose = isAdminView && canOpenPage('/diag', me, []);
+  const matrixEnabled = canDiagnose && me?.role === 'super_admin';
+  const operatorId = me?.user_id;
   const rollupTimerRef = useRef<number | null>(null);
   const nodesQuery = useQuery({
     queryKey: dashboardKeys.nodes,
@@ -144,7 +144,7 @@ export function DashboardPage() {
         bucketType: 'day',
         from: window.from,
         to: window.to,
-      });
+      }).then(data => ({ ...data, capturedAt: Date.parse(window.to) }));
     },
   });
   // Chart-only rollups for minute/hour (day reuses cardsQuery above).
@@ -158,10 +158,13 @@ export function DashboardPage() {
         bucketType: bucket,
         from: window.from,
         to: window.to,
-      });
+      }).then(data => ({ ...data, capturedAt: Date.parse(window.to) }));
     },
   });
   const chartData = bucket === 'day' ? cardsQuery.data : chartQuery.data;
+  // A list of many rules may finish loading in the next UTC interval.
+  // Both plots must use the window requested when the read began.
+  const chartTime = chartData?.capturedAt ?? nodesQuery.dataUpdatedAt;
   const chartPending = bucket === 'day' ? cardsQuery.isPending : chartQuery.isPending;
   const chartError = bucket === 'day' ? cardsQuery.isError : chartQuery.isError;
 
@@ -196,9 +199,8 @@ export function DashboardPage() {
   const last30 = cardDisplay(hasLast30Sample, totals.last30Billed, totals.last30Wire);
   const cardsFootnote = partialNote(cardData?.failedRoutes ?? 0, cardData?.truncatedRoutes ?? 0);
 
-  // Minutes have no NIC track. The other views count a denied node as
-  // inapplicable only when the session is known to lack the operator role.
-  const chartNodes = hasNicSeries(bucket) ? chartData : undefined;
+  // Only a known non-operator's denied node reports are inapplicable.
+  const chartNodes = chartData;
   const role = me?.role;
   const knownNonOperator = typeof role === 'string' && role.trim() !== '' && role !== 'super_admin';
   const deniedNodes = knownNonOperator ? chartNodes?.forbiddenNodes ?? 0 : 0;
@@ -217,7 +219,7 @@ export function DashboardPage() {
   const onlineCount = nodes.filter((n) => n.status === 'online').length;
   const activeCount = routes.filter((r) => r.lifecycle_state === 'active').length;
 
-  // Targeted realtime invalidation + diag segment accumulation.
+  // Targeted realtime invalidation + signed link measurements.
   // Rollup-family invalidations (expensive fan-out) are coalesced:
   // at most one scheduled run, ≥1s apart, no matter how many events
   // arrive in a burst. Cheap list families invalidate immediately.
@@ -233,10 +235,20 @@ export function DashboardPage() {
         inv(dashboardKeys.monthly);
       }, 1000);
     };
+    let linkTimer: number | undefined;
     const unsubscribe = subscribe((event) => {
       if (event.type === 'diag.progress') {
-        const received = parseDiagSegments(event.data, new Date().toISOString());
-        if (received.length > 0) setSegments((prev) => [...prev, ...received].slice(-MAX_SEGMENTS));
+        // Progress can contain throughput path labels with placeholder RTTs.
+        // Only the panel's directed observation window contributes samples.
+        const payload = event.data;
+        if (matrixEnabled && linkTimer === undefined && payload && typeof payload === 'object'
+          && 'completed' in payload && payload.completed === true
+          && parseDiagSegments(payload, new Date().toISOString()).length) {
+          linkTimer = window.setTimeout(() => {
+            linkTimer = undefined;
+            void queryClient.invalidateQueries({ queryKey: ['dashboard', 'links', operatorId, workspaceId] });
+          }, 750);
+        }
         return;
       }
       if (QUOTA_EVENT_TYPES.has(event.type)) {
@@ -257,10 +269,11 @@ export function DashboardPage() {
     });
     return () => {
       unsubscribe();
+      window.clearTimeout(linkTimer);
       if (rollupTimerRef.current !== null) window.clearTimeout(rollupTimerRef.current);
       rollupTimerRef.current = null;
     };
-  }, [subscribe, queryClient, ownHome]);
+  }, [subscribe, queryClient, ownHome, matrixEnabled, operatorId, workspaceId]);
 
   useEffect(
     () =>
@@ -278,7 +291,28 @@ export function DashboardPage() {
 
   const nodeError = isAdminView && nodesQuery.isError;
   const listError = routesQuery.isError || nodeError;
-  const canDiagnose = isAdminView && canOpenPage('/diag', me, []);
+  const recentLinks = useQuery({
+    queryKey: ['dashboard', 'links', me?.user_id, workspaceId],
+    queryFn: ({ signal }) => fetchLinkObservations(signal),
+    enabled: matrixEnabled,
+    gcTime: 0, refetchInterval: POLL_INTERVAL_MS, retry: false,
+  });
+  const segments = useMemo(() => {
+    if (!matrixEnabled || !recentLinks.isSuccess) return [];
+    const cutoff = Math.max(recentLinks.dataUpdatedAt, nodesQuery.dataUpdatedAt) - 3600_000;
+    return recentLinks.data.filter(s => nameById.has(s.fromNodeId) && nameById.has(s.toLabel)
+      && s.fromNodeId !== s.toLabel && Date.parse(s.at) > cutoff);
+  }, [recentLinks.data, recentLinks.dataUpdatedAt, recentLinks.isSuccess, nodesQuery.dataUpdatedAt, matrixEnabled, nameById]);
+  const monthly = isAdminView && nodes.length > 0 && (
+    <details className="ov-usage" onToggle={e => setDetails(e.currentTarget.open)}>
+      <summary>{t('dashboard.monthly.title')} <ChevronDown size={16} aria-hidden /></summary>
+      {details && <NodeMonthlyTable />}
+    </details>
+  );
+  const observations = matrixEnabled && (nodes.length >= 2 || recentLinks.isError || hash === '#node-latency')
+    ? <RttHeatmap key={JSON.stringify([operatorId, workspaceId])} segments={segments} nameById={nameById}
+        loading={recentLinks.isFetching} failed={recentLinks.isError || nodeError} updatedAt={recentLinks.dataUpdatedAt}
+        refresh={() => { void recentLinks.refetch(); if (nodeError) void nodesQuery.refetch(); }} /> : null;
   const needsIngress = (!design || studioHome) && alertsState === 'ready' && isAdminView && me?.role === 'super_admin'
     && routesQuery.data?.total === 0 && onlineCount > 0;
   const ingress = useQuery({
@@ -304,6 +338,7 @@ export function DashboardPage() {
     const cutoff = cardsQuery.dataUpdatedAt - 30 * 86_400_000;
     return studioHome ? cardData?.nodeRows.filter(row => Date.parse(row.bucket_start) > cutoff) ?? [] : [];
   }, [cardData, cardsQuery.dataUpdatedAt, studioHome]);
+  const allRoutesFailedForChart = !!chartData?.attemptedRoutes && chartData.failedRoutes === chartData.attemptedRoutes;
   const chartUnavailable = listError && points.length === 0;
 
   if (otherHome && design && skin && skin !== 'studio') {
@@ -324,6 +359,8 @@ export function DashboardPage() {
           {cardsQuery.isError ? t('dashboard.states.error') : dailyNote || chartFootnote}
           {nodesTruncated || routesTruncated ? t('dashboard.chart.partialList') : null}
         </p>}
+      {observations}
+      {monthly}
       <AlertSummary state={alertsState} nodes={nodes} routes={routes} admin alertsOnly />
     </>;
   }
@@ -354,6 +391,8 @@ export function DashboardPage() {
             error={nodeError || cardsQuery.isError || !!nodeRollupsFailed}
             partial={nodesTruncated || !!cardData?.failedNodes || !!cardData?.truncatedNodes} />
         </div>
+        {observations}
+        {monthly}
         <AlertSummary state={alertsState} nodes={nodes} routes={routes} admin alertsOnly />
       </div>
     );
@@ -427,6 +466,14 @@ export function DashboardPage() {
       <div className="ov-panels">
         <TrafficChart
           points={points}
+          asOf={chartTime}
+          workspace={workspaceId}
+          routeError={routesQuery.isError || allRoutesFailedForChart}
+          nodeError={nodeError || nodeAttempts > 0 && nodeAttempts === (chartNodes?.failedNodes ?? 0) - deniedNodes}
+          network={isAdminView && role === 'super_admin' && operatorId && !nodeError && nodes.length > 0
+            ? <InterfaceTraffic nodes={nodes} bucket={bucket} asOf={chartError ? nodesQuery.dataUpdatedAt : chartTime}
+              operator={operatorId} workspace={workspaceId} />
+            : null}
           bucket={bucket}
           onBucketChange={setBucket}
           loading={chartPending || (points.length === 0 && alertsState === 'pending')}
@@ -442,17 +489,13 @@ export function DashboardPage() {
       </div>
       <div className="ov-detail">
         <AlertSummary state={alertsState} nodes={nodes} routes={routes} admin={isAdminView} />
-        {canDiagnose && (segments.length ? <RttHeatmap segments={segments} nameById={nameById} /> :
+        {canDiagnose && (observations ??
           <Link className="rv-card ov-diagnose" to="/diag" state={{ viewMode }}>
             <Activity size={19} aria-hidden /> {t('dashboard.heatmap.diag')}
             <span>{t('dashboard.start.diagHint')}</span>
           </Link>)}
       </div>
-      {isAdminView && nodes.length > 0 &&
-        <details className="ov-usage" onToggle={e => setDetails(e.currentTarget.open)}>
-          <summary>{t('dashboard.monthly.title')} <ChevronDown size={16} aria-hidden /></summary>
-          {details && <NodeMonthlyTable />}
-        </details>}
+      {monthly}
     </>
   );
   return (

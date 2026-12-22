@@ -90,9 +90,24 @@ pub fn registered_tls_endpoint(model: &node::Model) -> Result<String, ApiError> 
     ingress_endpoint_of(model).ok_or_else(missing)
 }
 
+/// A WSS listener must be explicitly advertised, even on a dual-stack
+/// node. A managed TLS listener never implies a second transport.
+pub fn registered_wss_endpoint(model: &node::Model) -> Result<String, ApiError> {
+    if super::streams::eligible(model)
+        && let Some(endpoint) =
+            crate::services::node::validate::websocket_address(&model.tunnel_endpoint)
+    {
+        return Ok(endpoint);
+    }
+    Err(validation(
+        "node.tunnel_endpoint",
+        "no eligible registered WSS listener",
+    ))
+}
+
 pub(crate) fn tls_address(value: &serde_json::Value) -> Option<String> {
     if crate::services::node::managed::requested(value) {
         return crate::services::node::managed::published(value);
     }
-    crate::services::node::validate::manual_address(value, None)
+    crate::services::node::validate::manual_address(value)
 }

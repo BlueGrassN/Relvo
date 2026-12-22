@@ -1,9 +1,11 @@
-import { DiagnosticRule } from './DiagnosticRule';
+import { useRoutePathOptions } from '../../../app/plugins';
+import { useDiagnosticRule } from './DiagnosticRule';
+import { useIngress, ListenerReport, type ListenerState } from './Ingress';
 import { LoaderCircle, Play, SlidersHorizontal } from 'lucide-react';
 import type { DiagProgressEventDto, ReachabilityProbeResultDto } from './api';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { ProbingNodeField } from './DiagnosticNode';
-import { useMemo, useState } from 'react';
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { NetworkSection } from '../NetworkSection';
@@ -33,7 +35,7 @@ interface SectionProps {
   onError: (error: unknown, id: string) => void;
 }
 
-export function SegmentSection({ ruleIdParam, ...props }: SectionProps & { ruleIdParam: string }) {
+export function SegmentSection({ ruleIdParam, ...props }: SectionProps & { ruleIdParam: string; onReset: () => void }) {
   const { t } = useTranslation('diag');
   const schema = useMemo(() => segmentFormSchema((key) => t(key)), [t]);
   const form = useForm<SegmentFormValues>({
@@ -49,9 +51,36 @@ export function SegmentSection({ ruleIdParam, ...props }: SectionProps & { ruleI
     mode: 'onBlur',
   });
   const { register, handleSubmit, formState: { errors, isSubmitting } } = form;
-  const [probingNodeId, setProbingNodeId] = useState('');
+  const verifier = useRoutePathOptions().pathEditor?.hop?.acceptsVerifier;
+  const rule = useDiagnosticRule({ form, initial: ruleIdParam });
+  const ingress = useIngress(rule.selected, isSubmitting);
+  const probingNodeId = ingress.node;
+  const [listener, setListener] = useState<ListenerState>();
+  const active = useRef<string | null>(null);
+  const reset = useEffectEvent(props.onReset);
+  useEffect(() => {
+    active.current = ingress.key;
+    reset();
+    return () => { active.current = null; };
+  }, [ingress.key]);
   const submit = handleSubmit(async (values) => {
-    if (!probingNodeId) return;
+    if (!probingNodeId || (!ingress.operator && !rule.selected)) return;
+    const route = rule.selected;
+    if (ingress.supported && route) {
+      const key = ingress.key;
+      props.onReset();
+      setListener({ key, data: 'loading' });
+      try {
+        const data = await diagApi.checkListener(probingNodeId, route.id, newId());
+        const next = route.hops[0];
+        const verified = verifier?.(next, data.checked_from_node_id) ?? (next.node_id === data.checked_from_node_id);
+        if (!verified) throw new Error('Unexpected verifier');
+        setListener({ key, data });
+      } catch {
+        setListener({ key, data:'failed' });
+      }
+      if (active.current !== key) return;
+    }
     const taskId = newId();
     props.onStart(taskId);
     try {
@@ -64,8 +93,6 @@ export function SegmentSection({ ruleIdParam, ...props }: SectionProps & { ruleI
         timeout_ms: Number(values.timeoutMs),
         include_hops: values.includeHops,
       });
-      // Activate only after dispatch resolves so a failed trigger
-      // never arms the watchdog behind an error.
       props.onSubmitTask(taskId, response);
     } catch (error) {
       props.onError(error, taskId);
@@ -74,13 +101,16 @@ export function SegmentSection({ ruleIdParam, ...props }: SectionProps & { ruleI
 
   return (
     <form onSubmit={(event) => void submit(event)} noValidate className="net-diag-form">
-      <ProbingNodeField id="diag-segment-node" value={probingNodeId} onChange={setProbingNodeId} disabled={isSubmitting} />
-      <DiagnosticRule form={form} initial={ruleIdParam} />
+      {rule.field}
+      {ingress.field}
+      {ingress.supported && <div className="net-test-wide">
+        <ListenerReport result={listener?.key === ingress.key ? listener.data : undefined} />
+      </div>}
       <FormField id="diag-host" label={t('fields.targetHost')} error={errors.targetHost?.message}>
-        <input id="diag-host" placeholder="app.example.com" {...register('targetHost')} disabled={isSubmitting} className={inputClass} aria-invalid={errors.targetHost ? true : undefined} />
+        <input id="diag-host" readOnly={!ingress.operator} placeholder="app.example.com" {...register('targetHost')} disabled={isSubmitting} className={inputClass} aria-invalid={errors.targetHost ? true : undefined} />
       </FormField>
       <FormField id="diag-port" label={t('fields.targetPort')} error={errors.targetPort?.message}>
-        <input id="diag-port" {...register('targetPort')} inputMode="numeric" disabled={isSubmitting} className={inputClass} aria-invalid={errors.targetPort ? true : undefined} />
+        <input id="diag-port" readOnly={!ingress.operator} {...register('targetPort')} inputMode="numeric" disabled={isSubmitting} className={inputClass} aria-invalid={errors.targetPort ? true : undefined} />
       </FormField>
       <NetworkSection icon={SlidersHorizontal} title={t('fields.probeOptions')}
         invalid={!!(errors.probeCount || errors.timeoutMs)}>

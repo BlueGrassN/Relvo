@@ -18,5 +18,5 @@ pub fn parse_operator_toml<T: serde::de::DeserializeOwned>(input: &str) -> io::R
     })
 }
 
-pub mod memory;
+pub use relvo_sys_io::memory;
 pub mod trust;

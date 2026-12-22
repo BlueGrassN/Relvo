@@ -75,6 +75,8 @@ pub struct AppState {
     pub rate_calculator: Option<Arc<dyn relvo_core::traits::RateCalculator>>,
     /// Optional additional lifetime managed by the embedding.
     pub route_activation_gate: Option<Arc<dyn crate::services::route::RouteActivationGate>>,
+    /// The same optional guard provider used by signing and settlement.
+    pub flow_coordinator: Option<Arc<dyn crate::hub::flow::FlowCoordinator>>,
     /// Certificate-only stream transports registered by the embedding.
     pub assigned_streams: AssignedStreams,
     /// Optional selector installed by the embedding. Route admission uses
@@ -92,6 +94,10 @@ pub struct AppState {
     /// (overwrite on reconnect) and removal on disconnect, so the map
     /// stays sized by the connected-node count, not connection churn.
     pub hub_registry: Arc<DashMap<Uuid, HubSender>>,
+    pub status_filter: Option<Arc<dyn crate::routes::status_page::PublicFilter>>,
+    pub diag_links: crate::routes::diag::links::LinkWindow,
+    /// User dispatchers share the same caps across all HTTP routers.
+    pub diag_limiter: Arc<crate::routes::diag_reach::DiagInflightLimiter>,
     pub secret_base_path: String,
     pub panel_domain: String,
     /// Published after the authenticated private listener has bound successfully.
@@ -109,6 +115,8 @@ pub struct AppState {
     pub session_store: Option<Arc<crate::services::auth::SessionStore>>,
     /// Private CA service handle, initially `None`.
     pub ca_service: Option<Arc<crate::services::ca::CaService>>,
+    /// Optional embedding policy, evaluated before issuing a login session.
+    pub login_policy: Option<Arc<dyn crate::services::auth::LoginPolicy>>,
     /// Database-backed login limiter handle, initially `None`.
     pub login_limiter: Option<Arc<crate::services::auth::LoginLimiter>>,
     /// Backup service handle. This stays `None` until
@@ -143,10 +151,17 @@ impl AppState {
             event_bus,
             rate_calculator: None,
             route_activation_gate: None,
+            flow_coordinator: None,
             assigned_streams: AssignedStreams::default(),
             target_selector: None,
             rule_billing_cache: Arc::new(DashMap::new()),
             hub_registry: Arc::new(DashMap::new()),
+            status_filter: None,
+            diag_links: crate::routes::diag::links::LinkWindow::default(),
+            diag_limiter: Arc::new(crate::routes::diag_reach::DiagInflightLimiter::new(
+                crate::routes::diag_reach::MAX_INFLIGHT_GLOBAL,
+                crate::routes::diag_reach::MAX_INFLIGHT_PER_SUBJECT,
+            )),
             secret_base_path: secret_base_path.into(),
             panel_domain: String::new(),
             agent_endpoints: tokio::sync::watch::Sender::new(Vec::new()),
@@ -155,6 +170,7 @@ impl AppState {
             crl_version: Arc::new(AtomicU64::new(0)),
             session_store: None,
             ca_service: None,
+            login_policy: None,
             login_limiter: None,
             backup_service: None,
             secret_dir: None,

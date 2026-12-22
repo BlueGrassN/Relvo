@@ -157,6 +157,12 @@ pub fn verify_endpoints_update(
     if update.panel_signature.len() != 64 {
         return Err(ConnError::Rejected("missing panel signature"));
     }
+    if update.agent_endpoints.is_empty()
+        || update.agent_endpoints.len() > relvo_proto::MAX_CONTROL_ENDPOINTS
+        || update.panel_spki_pins.len() > relvo_proto::MAX_CONTROL_ENDPOINTS
+    {
+        return Err(ConnError::Rejected("invalid endpoint or pin count"));
+    }
     for endpoint in &update.agent_endpoints {
         validate_wss_endpoint(endpoint).map_err(|_| ConnError::Rejected("invalid endpoint"))?;
     }

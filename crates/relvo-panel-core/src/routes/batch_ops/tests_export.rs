@@ -7,13 +7,13 @@ mod suite {
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::super::export::public_addr_hosts;
     use super::super::tests::suite::{
         World, admin_subject, get_raw, make_route, setup, user_subject,
     };
     use crate::dto::{NodeGroupUpdateRequest, NodeUpdateRequest};
     use crate::services::node::NodeService;
     use crate::services::node_group::NodeGroupService;
+    use crate::services::route::addresses::public_addr_hosts;
 
     #[test]
     fn public_addrs_parsing_shapes() {

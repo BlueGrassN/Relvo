@@ -2,7 +2,7 @@
 //! The `relvo-panel` community binary assembles panel-core services
 //! behind a secret base path.
 //!
-//! Subcommands: `serve` (default), `export-openapi`, `service`
+//! Subcommands: `serve` (default), `check-startup`, `service`
 //! (`install|uninstall|status|logs|restart`, `--purge` only with
 //! `uninstall`) via `PanelServiceManager` over production seams;
 //! init detection mirrors the agent (`service::detect_init_system`).
@@ -49,6 +49,8 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check a stopped database copy and expose only temporary loopback HTTPS health.
+    CheckStartup,
     /// Run the panel HTTP(S) server (default).
     Serve {
         /// Init-token file for first-run bootstrap (parent reads
@@ -71,6 +73,9 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let (init_token_file, bootstrap_email_override) = match args.command {
+        Some(Command::CheckStartup) => {
+            return relvo_panel::serve::startup::run(args.config.as_deref()).await;
+        }
         Some(Command::Local(command)) => return command.run().map_err(anyhow::Error::from_boxed),
         Some(Command::Serve {
             init_token_file,

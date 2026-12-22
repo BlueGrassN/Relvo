@@ -160,11 +160,11 @@ async fn checks_shared_pool_reservations_and_conflicts_without_writing() {
     ] {
         let error = &data["rows"][index]["error"];
         assert_eq!(error, &data["report"]["items"][index]["error"]);
-        assert_eq!(error["params"]["reason_code"], reason);
-        assert_eq!(error["params"].as_object().unwrap().len(), 2);
+        assert_eq!(error["details"]["reason_code"], reason);
+        assert_eq!(error["details"].as_object().unwrap().len(), 2);
         if index != 5 {
             assert_eq!(error["code"], "VALIDATION_FAILED");
-            assert_eq!(error["params"]["field"], "listen_port_start");
+            assert_eq!(error["details"]["field"], "listen_port_start");
         }
     }
     for hidden in [
@@ -186,7 +186,7 @@ async fn checks_shared_pool_reservations_and_conflicts_without_writing() {
     .await;
     assert_eq!(pinned["report"]["accepted"], 2);
     assert_eq!(
-        pinned["rows"][2]["error"]["params"]["reason_code"],
+        pinned["rows"][2]["error"]["details"]["reason_code"],
         "reserved_port"
     );
     w.routes()
@@ -194,6 +194,39 @@ async fn checks_shared_pool_reservations_and_conflicts_without_writing() {
         .await
         .expect("preview did not allocate");
     w.close().await;
+}
+
+#[tokio::test]
+async fn duplicate_points_to_the_original_source_row_and_never_reserves_a_port() {
+    let w = setup(PolicySpec::default()).await;
+    let data = preview(
+        &w,
+        Some(w.group_in),
+        None,
+        &json!([row(0), row(18053), row(18053), row(18054), row(18053)]),
+    )
+    .await;
+    assert_eq!(data["report"]["accepted"], 2);
+    assert_eq!(data["items"][0]["metadata"]["source_index"], 1);
+    assert_eq!(data["items"][1]["metadata"]["source_index"], 3);
+    for i in [2, 4] {
+        let error = &data["rows"][i]["error"];
+        assert_eq!(error, &data["report"]["items"][i]["error"]);
+        assert_eq!(error["details"]["reason_code"], "duplicate_item");
+        assert_eq!(error["details"]["conflict_index"], "1");
+    }
+    w.routes()
+        .create(&make_req(w.ws, w.group_in, "18053"), None)
+        .await
+        .expect("preview did not allocate");
+    w.close().await;
+}
+
+fn assert_unchecked(data: &Value, i: usize) {
+    let warnings = &data["rows"][i]["warnings"];
+    assert_eq!(warnings, &data["report"]["items"][i]["warnings"]);
+    assert_eq!(warnings[0]["code"], "placement_unchecked");
+    assert_eq!(warnings[0]["field"], "ingress");
 }
 
 struct DenyDirectory;
@@ -232,13 +265,18 @@ async fn unavailable_placement_or_missing_permissions_only_parse_the_file() {
     ] {
         let data = preview(&w, group, pin, &content).await;
         assert_eq!(data["report"]["accepted"], 3);
+        for i in 0..3 {
+            assert_unchecked(&data, i);
+        }
     }
     w.state.authorizer = Arc::new(DenyDirectory);
     let denied = preview(&w, Some(w.group_in), None, &content).await;
     assert_eq!(denied["report"]["accepted"], 3);
+    assert_unchecked(&denied, 0);
     w.state.authorizer = Arc::new(DenyAll);
     let denied = preview(&w, Some(w.group_in), None, &content).await;
     assert_eq!(denied["report"]["accepted"], 3);
+    assert_unchecked(&denied, 0);
     w.state.authorizer = Arc::new(AllowAll);
     workspace::ActiveModel {
         id: Set(w.ws),
@@ -250,6 +288,7 @@ async fn unavailable_placement_or_missing_permissions_only_parse_the_file() {
     .unwrap();
     let inactive = preview(&w, Some(w.group_in), None, &content).await;
     assert_eq!(inactive["report"]["accepted"], 3);
+    assert_unchecked(&inactive, 0);
     w.close().await;
 
     let w = setup(PolicySpec {
@@ -259,6 +298,7 @@ async fn unavailable_placement_or_missing_permissions_only_parse_the_file() {
     .await;
     let denied = preview(&w, Some(w.group_in), None, &content).await;
     assert_eq!(denied["report"]["accepted"], 3);
+    assert_unchecked(&denied, 0);
     w.close().await;
 }
 
@@ -273,8 +313,10 @@ async fn policy_is_checked_per_protocol() {
     udp["protocol"] = json!("udp");
     let data = preview(&w, Some(w.group_in), None, &json!([udp, row(18080)])).await;
     assert_eq!(data["rows"][0]["ok"], true, "{data}");
+    assert_unchecked(&data, 0);
+    assert_eq!(data["rows"][1]["warnings"], json!([]));
     assert_eq!(
-        data["rows"][1]["error"]["params"]["reason_code"],
+        data["rows"][1]["error"]["details"]["reason_code"],
         "reserved_port"
     );
     w.close().await;

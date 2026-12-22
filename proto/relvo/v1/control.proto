@@ -42,6 +42,9 @@ message ResumeCheck {
   reserved "supports_signed_tunnel_roles";
   // Required after authentication. A different revision ends the session.
   uint32 protocol_revision = 6;
+  // Request a new signature even at the same CRL version. Independent
+  // of the signed configuration baseline used for UpToDate.
+  bool refresh_crl = 7;
 }
 
 message UpToDate {
@@ -62,6 +65,11 @@ message SignedDeltaBatch {
   // relvo.tunnel-role.v1 for RuleSpec #23. Unknown key => reject the whole
   // batch fail-closed; unknown optional keys are ignored. Empty means no required extensions.
   repeated string required_extensions = 8;
+  // Node-wide projections stamp every rule and egress with config_version.
+  // When set, require all base rows at base_version and all upserts at
+  // target_version. Advance retained rows to target_version atomically.
+  // Only the version field is implicit. Sign this flag along with the ops.
+  bool advance_row_versions = 9;
   reserved 100 to 199;
 }
 
@@ -121,6 +129,7 @@ message Heartbeat {
   int64 unix_ts = 1;
   uint64 config_version = 2;
   uint64 crl_version = 3;
+  bool refresh_crl = 4;
 }
 
 message ControlEnvelope {
@@ -161,12 +170,14 @@ message ControlEnvelope {
     RingLogRequest ring_log_request = 36;
     DiagThroughputCommand diag_throughput_command = 37;
     DiagThroughputReady diag_throughput_ready = 38;
+    CaRotation ca_rotation = 39;
+    TrafficPageFrame traffic_page_frame = 201;
   }
 
   // 5..=9 reserved (envelope header extension only via contract change);
-  // 39..=199 reserved payload numbers; 200 = pro_extensions partition.
+  // 40..=199 reserved payload numbers; 200 = pro_extensions partition.
   reserved 5 to 9, 26;
   reserved "diag_throughput_request";
-  reserved 39 to 199;
+  reserved 40 to 199;
   map<string, bytes> pro_extensions = 200;
 }

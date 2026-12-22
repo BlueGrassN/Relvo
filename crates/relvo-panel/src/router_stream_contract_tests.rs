@@ -146,6 +146,82 @@ mod stream_contracts {
     }
 
     #[tokio::test]
+    async fn route_rate_stream_skips_foreign_unowned_and_misattributed_events() {
+        use relvo_panel_core::entity::node_group;
+        use relvo_panel_core::hub::{SnapshotSource, snapshot_db::DbSnapshotSource};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+
+        let fx = Fixture::serve("/s").await;
+        let first = login(&fx, "user").await;
+        let second = login(&fx, "user").await;
+        let group = Uuid::new_v4();
+        let node = Uuid::new_v4();
+        let own = Uuid::new_v4();
+        let foreign = Uuid::new_v4();
+        node_group::ActiveModel {
+            id: Set(group),
+            name: Set("test-group".into()),
+            role: Set("ingress".into()),
+            billing_direction: Set("both".into()),
+            multiplier_mode: Set("ingress_only".into()),
+            multiplier_bps: Set(10000),
+            overhead_factor_bps: Set(10000),
+            allow_private_targets: Set(false),
+            ..Default::default()
+        }
+        .insert(&fx.db)
+        .await
+        .expect("group");
+        for (rule, workspace) in [(own, first.workspace), (foreign, second.workspace)] {
+            fx.db.execute_raw(Statement::from_sql_and_values(DatabaseBackend::Sqlite,
+                "INSERT INTO route(id, workspace_id, ingress_group_id, remark, tags, lifecycle_state,
+                  protocol, matcher_type, matcher_value, port_map_mode, direction, hops_json,
+                  target_pool_json, dns_policy, inbound_proxy_protocol, outbound_proxy_protocol,
+                  guard_policy_json, traffic_reset_cycle)
+                 VALUES(?,?,?,'fixture','[]','active','tcp','port','12443','many_to_one',
+                  'forward','[]','[]','prefer_v4','off','off','{}','none')",
+                [rule.into(),workspace.into(),group.into()]
+            )).await.expect("route");
+        }
+        let source = DbSnapshotSource::new(fx.db.clone(), "test");
+        let owners = source
+            .rate_owners(&[own, foreign, Uuid::new_v4()])
+            .await
+            .expect("owners");
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[&own], first.workspace);
+        assert_eq!(owners[&foreign], second.workspace);
+        let mut response = open(&fx, &first).await;
+        for (id, owner, actor, rate) in [
+            (foreign, Some(owners[&foreign]), node, 101),
+            (foreign, Some(owners[&own]), node, 102),
+            (own, None, node, 103),
+            (own, Some(owners[&own]), Uuid::new_v4(), 104),
+            (own, Some(owners[&own]), node, 105),
+        ] {
+            fx.state
+                .event_bus
+                .publish(PanelEvent {
+                    event_id: Uuid::new_v4(),
+                    event_type: "route.rate".into(),
+                    actor_id: Some(actor),
+                    payload: serde_json::json!({
+                        "node_id":node,"route_id":id,"workspace_id":owner,"raw_in_bps":rate
+                    }),
+                    occurred_at_unix: chrono::Utc::now().timestamp(),
+                })
+                .await
+                .expect("publish sample");
+        }
+        let text = read_to(&mut response, r#""raw_in_bps":105"#).await;
+        assert_eq!(text.matches("event: route.rate").count(), 1);
+        assert!(text.contains("id: 1\n") && text.contains(&own.to_string()));
+        assert!(!text.contains(&foreign.to_string()));
+        drop(response);
+        fx.cleanup();
+    }
+
+    #[tokio::test]
     async fn workspace_events_have_recipient_local_ids_and_session_signout_ends_idle_stream() {
         let fx = Fixture::serve("/s").await;
         let first = login(&fx, "user").await;

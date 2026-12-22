@@ -30,6 +30,9 @@ use crate::{
     TunnelSession,
 };
 
+mod enrolled;
+pub use enrolled::EnrolledCdnWss;
+
 const TOKEN_LIMIT: usize = 512;
 const NONCE_CAPACITY: usize = 16_384;
 type NodeKeyLookup = dyn Fn([u8; 16]) -> Option<VerifyingKey> + Send + Sync;
@@ -171,21 +174,22 @@ impl CdnWssTransportModule {
     }
 }
 
-#[async_trait]
-impl TransportFactory for CdnWssTransportModule {
-    fn scheme(&self) -> &'static str {
-        "cdn_wss"
-    }
-
-    async fn connect(
+impl CdnWssTransportModule {
+    async fn connect_outer(
         &self,
         target: &TunnelEndpoint,
-    ) -> Result<Arc<dyn TunnelSession>, TransportError> {
+        certificate: Option<HeaderValue>,
+    ) -> Result<(std::net::SocketAddr, SessionStream), TransportError> {
         check_scheme(self.scheme(), &target.scheme)?;
         let endpoint = LogicalEndpoint::parse(target, self.scheme())?;
         let mut request = client_request(&endpoint)?;
         let name = server_name(target, &endpoint)?;
         let pin = parse_pin(target)?;
+        if let Some(leaf) = certificate {
+            request
+                .headers_mut()
+                .insert(HeaderName::from_static("x-relvo-node-certificate"), leaf);
+        }
         let header = HeaderName::from_bytes(cdn_token::HEADER_NAME.as_bytes())
             .map_err(|_| auth_error("invalid CDN credential header name"))?;
         let credential = self.token(target, &endpoint)?;
@@ -205,11 +209,24 @@ impl TransportFactory for CdnWssTransportModule {
                 verify_spki_pin(leaf.as_ref(), &pin).map_err(tls_error)?;
             }
             let peer = tls.get_ref().0.peer_addr()?;
-            // The CDN origin certificate is not a node identity; only the
-            // server side of this transport reports a peer node id.
-            Ok(session(peer, upgrade_client(tls, request, None).await?))
+            Ok((peer, upgrade_client(tls, request, None).await?))
         })
         .await
+    }
+}
+
+#[async_trait]
+impl TransportFactory for CdnWssTransportModule {
+    fn scheme(&self) -> &'static str {
+        "cdn_wss"
+    }
+
+    async fn connect(
+        &self,
+        target: &TunnelEndpoint,
+    ) -> Result<Arc<dyn TunnelSession>, TransportError> {
+        let (peer, stream) = self.connect_outer(target, None).await?;
+        Ok(session(peer, stream))
     }
 
     async fn listen(&self, cfg: &ListenerConfig) -> Result<BoxedSessionAcceptor, TransportError> {
@@ -243,42 +260,45 @@ impl AcceptedTransport for CdnAcceptor {
             self.tls.handshake(tcp).await?,
             &self.listener.path,
             |request| {
-                let mut values = request.headers().get_all(cdn_token::HEADER_NAME).iter();
-                let token = values
-                    .next()
-                    .filter(|value| value.len() <= TOKEN_LIMIT)
-                    .and_then(|value| value.to_str().ok())?;
-                if values.next().is_some() {
-                    return None;
-                }
-                // Audience binds the normalized request Host to THIS
-                // listener's configured path (not an arbitrary request URI
-                // path), mirroring the mint side in `token`.
-                let audience = request
-                    .headers()
-                    .get(HOST)
-                    .and_then(|host| host.to_str().ok())
-                    .map(|host| {
-                        format!(
-                            "{}|{}",
-                            cdn_token::normalize_authority(host),
-                            self.listener.path.as_str()
-                        )
-                    })?;
-                let now = unix_now().ok()?;
-                cdn_token::verify(
-                    token,
-                    now,
-                    &audience,
+                verify_request(
+                    request,
+                    &self.listener.path,
                     &self.nonces,
                     self.listener.lookup_key.as_ref(),
                 )
-                .ok()
-                .map(|node_id| Some(Uuid::from_bytes(node_id)))
+                .map(Some)
             },
         )
         .await
     }
+}
+
+fn verify_request(
+    request: &http::Request<()>,
+    path: &PathAndQuery,
+    nonces: &NonceCache,
+    lookup: impl FnOnce([u8; 16]) -> Option<VerifyingKey>,
+) -> Option<Uuid> {
+    let mut values = request.headers().get_all(cdn_token::HEADER_NAME).iter();
+    let token = values
+        .next()
+        .filter(|value| value.len() <= TOKEN_LIMIT)
+        .and_then(|value| value.to_str().ok())?;
+    if values.next().is_some() {
+        return None;
+    }
+    // Audience binds the normalized request Host to THIS
+    // listener's configured path (not an arbitrary request URI
+    // path), mirroring the mint side in `token`.
+    let audience = request
+        .headers()
+        .get(HOST)
+        .and_then(|host| host.to_str().ok())
+        .map(|host| format!("{}|{}", cdn_token::normalize_authority(host), path.as_str()))?;
+    let now = unix_now().ok()?;
+    cdn_token::verify(token, now, &audience, nonces, lookup)
+        .ok()
+        .map(Uuid::from_bytes)
 }
 
 fn token_header(credential: &[u8]) -> Result<HeaderValue, TransportError> {

@@ -1,8 +1,8 @@
 import { Gauge, Network, ShieldCheck, Timer } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { INBOUND_PP, OUTBOUND_PP } from './proxyProtocol';
 import { FormField } from './RuleField';
 import type { RouteFormState } from './routeForm';
-import { hardCutIssue } from './routeValidate';
 import { inputClass, TextListEditor } from './RouteEditors';
 import type { CutoffMode, OutboundProxyProto, ProxyProtoMode, ResetCycle, RouteResponse } from './routesApi';
 
@@ -28,22 +28,21 @@ function CheckField({ id, label, checked, onChange }: { id: string; label: strin
   );
 }
 
-const INBOUND_PP: ProxyProtoMode[] = ['off', 'auto_accept', 'v1_only', 'v2_only'];
-const OUTBOUND_PP: OutboundProxyProto[] = ['off', 'tcp_stream', 'udp_dgram', 'auto'];
 const RESET_CYCLES: ResetCycle[] = ['none', 'monthly', 'rolling_30d'];
 const CUTOFFS: CutoffMode[] = ['hard_cut', 'graceful_drain'];
 
 /** Collapsible advanced sections: PP+trusted_proxies, guard, rate-limit/bandwidth, traffic/multiplier, timeouts. */
-export function RouteAdvancedEditors({ form, errors, onPatch, clearHint, initial }: {
+export function RouteAdvancedEditors({ form, errors, onPatch, clearHint }: {
   form: RouteFormState; errors: Errs; onPatch: Patch; clearHint?: string;
   initial?: Pick<RouteResponse, 'protocol' | 'cutoff_mode_override'> | null;
 }) {
   const { t } = useTranslation('routes');
   const err = (key: string) => (errors[key] ? t(`validation.${errors[key]}`) : undefined);
   const set = (patch: Partial<RouteFormState>) => onPatch(patch);
-  const cutoffIssue = hardCutIssue(form.protocol, initial?.protocol);
+  const inbound = INBOUND_PP.includes(form.inbound_proxy_protocol) ? form.inbound_proxy_protocol : '';
+  const outbound = OUTBOUND_PP.includes(form.outbound_proxy_protocol) ? form.outbound_proxy_protocol : '';
   const hardCut = form.cutoff_mode_override === 'hard_cut';
-  const cutoffHint = cutoffIssue ? t(`validation.${cutoffIssue}`) : hardCut ? t('fields.hardCutHint') : clearHint;
+  const cutoffHint = hardCut ? t('fields.hardCutHint') : clearHint;
 
   return (
     <div className="space-y-2">
@@ -51,16 +50,21 @@ export function RouteAdvancedEditors({ form, errors, onPatch, clearHint, initial
         <summary><Network size={17} aria-hidden />{t('advanced.proxyProtocol')}</summary>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <FormField id="adv-inbound-pp" error={err('inbound_proxy_protocol')} label={t('fields.inboundProxyProtocol')} hint={t('fields.inboundProxyProtocolHint')}>
-            <select id="adv-inbound-pp" className={inputClass} value={form.inbound_proxy_protocol}
+            <select id="adv-inbound-pp" className={inputClass} value={inbound}
+              aria-invalid={errors.inbound_proxy_protocol ? true : undefined}
               onChange={(e) => set({ inbound_proxy_protocol: e.target.value as ProxyProtoMode })}>
-              {INBOUND_PP.map((v) => <option key={v} value={v}>{t(`proxyInbound.${v}`)}</option>)}
+              {!inbound && <option value="" disabled>{t('fields.chooseProxyVersion')}</option>}
+              {INBOUND_PP.map((v) => <option key={v} value={v}
+                disabled={v === 'v1' && form.protocol !== 'tcp'}>{t(`proxyInbound.${v}`)}</option>)}
             </select>
           </FormField>
-          <FormField id="adv-outbound-pp" error={err('outbound_proxy_protocol')} label={t('fields.outboundProxyProtocol')}>
-            <select id="adv-outbound-pp" className={inputClass} value={form.outbound_proxy_protocol}
+          <FormField id="adv-outbound-pp" error={err('outbound_proxy_protocol')} label={t('fields.outboundProxyProtocol')} hint={t('fields.outboundProxyProtocolHint')}>
+            <select id="adv-outbound-pp" className={inputClass} value={outbound}
+              aria-invalid={errors.outbound_proxy_protocol ? true : undefined}
               onChange={(e) => set({ outbound_proxy_protocol: e.target.value as OutboundProxyProto })}>
+              {!outbound && <option value="" disabled>{t('fields.chooseProxyVersion')}</option>}
               {OUTBOUND_PP.map((v) => <option key={v} value={v}
-                disabled={v === 'tcp_stream' ? form.protocol === 'udp' : v === 'udp_dgram' && form.protocol !== 'udp'}>
+                disabled={v === 'v1' && form.protocol !== 'tcp'}>
                 {t(`proxyOutbound.${v}`)}</option>)}
             </select>
           </FormField>
@@ -78,8 +82,11 @@ export function RouteAdvancedEditors({ form, errors, onPatch, clearHint, initial
           <div className="grid gap-2 sm:grid-cols-2">
             <p className="text-sm text-muted-foreground">{t('guard.blockPort25')}</p>
             <CheckField id="guard-block-ssrf" label={t('guard.blockSsrfPrivate')} checked={form.guard_block_ssrf_private} onChange={(v) => set({ guard_block_ssrf_private: v })} />
-            <CheckField id="guard-require-tls" label={t('guard.requireTls')} checked={form.guard_require_tls} onChange={(v) => set({ guard_require_tls: v })} />
-            <CheckField id="guard-peek" label={t('guard.blockPlainHttp')} checked={form.guard_block_plain_http} onChange={(v) => set({ guard_block_plain_http: v })} />
+            <CheckField id="guard-require-tls" label={t('guard.requireTls')} checked={form.guard_require_tls} onChange={(v) => set({ guard_require_tls: v, guard_allow_http_websocket: v ? false : form.guard_allow_http_websocket })} />
+            <CheckField id="guard-reject-empty-sni" label={t('guard.rejectEmptySni')} checked={form.guard_reject_empty_sni} onChange={(v) => set({ guard_reject_empty_sni: v, guard_allow_http_websocket: v ? false : form.guard_allow_http_websocket })} />
+            {form.guard_block_plain_http && !form.guard_require_tls && !form.guard_reject_empty_sni &&
+              <CheckField id="guard-websocket" label={t('guard.allowHttpWebsocket')} checked={form.guard_allow_http_websocket} onChange={(v) => set({ guard_allow_http_websocket: v })} />}
+            <CheckField id="guard-peek" label={t('guard.blockPlainHttp')} checked={form.guard_block_plain_http} onChange={(v) => set({ guard_block_plain_http: v, guard_allow_http_websocket: v && form.guard_allow_http_websocket })} />
             <CheckField id="guard-bittorrent" label={t('guard.blockHttpBittorrent')} checked={form.guard_block_http_bittorrent} onChange={(v) => set({ guard_block_http_bittorrent: v })} />
           </div>
           <div className="grid gap-3 sm:grid-cols-3">
@@ -95,7 +102,7 @@ export function RouteAdvancedEditors({ form, errors, onPatch, clearHint, initial
         </div>
       </details>
 
-      <details className="rt-fold" open={!!cutoffIssue && hardCut || undefined}>
+      <details className="rt-fold">
         <summary><Gauge size={17} aria-hidden />{t('advanced.rateLimit')}</summary>
         <div className="mt-3 grid gap-3 sm:grid-cols-2">
           <NumField id="rate-burst" label={t('rateLimit.burstBytes')} hint={t('advanced.zeroUnset')} value={form.rate_burst_bytes} error={err('rate_burst_bytes')} onChange={(v) => set({ rate_burst_bytes: v })} />
@@ -112,7 +119,7 @@ export function RouteAdvancedEditors({ form, errors, onPatch, clearHint, initial
             <select id="cutoff-override" className={inputClass} value={form.cutoff_mode_override}
               onChange={(e) => set({ cutoff_mode_override: e.target.value as '' | CutoffMode })}>
               <option value="">{t('fields.unset')}</option>
-              {CUTOFFS.map((c) => <option key={c} value={c} disabled={c === 'hard_cut' && !!cutoffIssue}>{t(`cutoff.${c}`)}</option>)}
+              {CUTOFFS.map((c) => <option key={c} value={c}>{t(`cutoff.${c}`)}</option>)}
             </select>
           </FormField>
           <div className="grid grid-cols-2 gap-3">

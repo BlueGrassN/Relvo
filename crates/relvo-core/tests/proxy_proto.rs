@@ -67,6 +67,55 @@ async fn socket() -> UdpSocket {
     UdpSocket::bind(loopback(0)).await.unwrap()
 }
 
+#[tokio::test]
+#[ignore = "requires an isolated loopback-only namespace with IPv6"]
+async fn physical_datagram_peers_obey_native_and_mapped_proxy_prefixes() {
+    use relvo_transport::proxy_proto::{ProxyProtoError, unwrap_udp_ppv2_endpoints};
+    use socket2::{Domain, Socket, Type};
+
+    let claimed = "192.0.2.5:2000".parse().unwrap();
+    let original = "192.0.2.6:3000".parse().unwrap();
+    let packet = wrap_udp_ppv2(claimed, original, b"data").unwrap();
+    for (address, native_v6) in [
+        (loopback(0), false),
+        ("[::ffff:127.0.0.1]:0".parse().unwrap(), false),
+        ("[::1]:0".parse().unwrap(), true),
+    ] {
+        let raw = Socket::new(Domain::for_address(address), Type::DGRAM, None).unwrap();
+        if address.is_ipv6() {
+            raw.set_only_v6(native_v6).unwrap();
+        }
+        raw.bind(&address.into()).unwrap();
+        raw.set_nonblocking(true).unwrap();
+        let receiver = UdpSocket::from_std(raw.into()).unwrap();
+        let sender = UdpSocket::bind(if native_v6 { "[::1]:0" } else { "127.0.0.1:0" })
+            .await
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let destination = SocketAddr::new(address.ip().to_canonical(), port);
+        sender.send_to(&packet, destination).await.unwrap();
+        let (wire, peer) = timeout(DEADLINE, recv_payload(&receiver)).await.unwrap();
+        assert_eq!(peer.ip(), address.ip());
+        assert_eq!(peer.port(), sender.local_addr().unwrap().port());
+        for (cidr, allowed) in [
+            ("127.0.0.1/32", !native_v6),
+            ("::ffff:127.0.0.1/128", !native_v6),
+            ("::/0", native_v6),
+            ("::1/128", native_v6),
+            ("192.0.2.5/32", false),
+        ] {
+            let result = unwrap_udp_ppv2_endpoints(&wire, peer, &[cidr.parse().unwrap()]);
+            if allowed {
+                assert_eq!(result.unwrap(), (Some((claimed, original)), &b"data"[..]));
+            } else {
+                assert!(
+                    matches!(result, Err(ProxyProtoError::UntrustedPeer(ip)) if ip == peer.ip())
+                );
+            }
+        }
+    }
+}
+
 // TCP ingress harness shared with `tcp_unit_test.rs` (plain loopback
 // listener + fake tunnel receiver; no namespace fixture needed for the
 // socket plumbing itself — the tests below stay netns-ignored alongside
@@ -338,14 +387,10 @@ impl TunnelPolicy for EgressOnly {
     }
 }
 
-/// E2E-11 (outbound v2 on the wire): final egress configured for PROXY v2
-/// must prepend the exact v2 signature/header (claimed source/destination
-/// from the approved metadata) before the payload, and forward the reply
-/// back untouched. The destination rides the netns fixture
-/// (198.18.0.1 DNATs to the loopback backend, port preserved).
+/// A raw sender cannot assert client identity, even when egress opts into v2.
 #[tokio::test]
 #[ignore = "requires an isolated loopback-only namespace with 198.18.0.1 DNAT to 127.0.0.1"]
-async fn outbound_ppv2_prefix_precedes_payload_at_final_egress() {
+async fn anonymous_tunnel_cannot_supply_a_proxy_origin() {
     timeout(DEADLINE, async {
         let backend = TcpListener::bind(loopback(0)).await.unwrap();
         let backend_port = backend.local_addr().unwrap().port();
@@ -355,7 +400,7 @@ async fn outbound_ppv2_prefix_precedes_payload_at_final_egress() {
             rule: EgressRulePolicy {
                 rule_id: RULE_ID.to_string(),
                 lifecycle_state: RouteLifecycleState::Active.into(),
-                outbound_proxy_proto: OutboundProxyProto::TcpStream.into(),
+                outbound_proxy_proto: OutboundProxyProto::V2.into(),
                 ..Default::default()
             },
             target: TargetEndpoint {
@@ -402,43 +447,30 @@ async fn outbound_ppv2_prefix_precedes_payload_at_final_egress() {
         write_header(
             &mut client,
             &RvFrameHeader {
-                flags: 0,
+                flags: relvo_transport::frame::FLAG_PROXY_PROTO,
                 hop_ttl: 1,
                 rule_id: RULE_ID,
                 cmd: FrameCmd::TcpConnect,
-                remaining_hops: Vec::new(),
+                plan: None,
                 target: destination.to_string(),
                 grant: None,
             },
         )
         .await
         .unwrap();
-        client.write_all(b"request").await.unwrap();
-        client.shutdown().await.unwrap();
-
-        let (mut upstream, _) = timeout(DEADLINE, backend.accept()).await.unwrap().unwrap();
-        let mut received = Vec::new();
-        timeout(DEADLINE, upstream.read_to_end(&mut received))
-            .await
-            .unwrap()
-            .unwrap();
-        let expected_header = encode_ppv2(source, destination).unwrap();
+        let claim =
+            relvo_transport::frame::proxy::Origin::new(source, ProxyProtoMode::V2Only).unwrap();
+        let _ = claim.write(&mut client).await;
+        let _ = client.write_all(b"request").await;
+        assert!(matches!(
+            handler.await.unwrap().unwrap().await.unwrap(),
+            Err(CoreError::PolicyDenied(_))
+        ));
         assert!(
-            received.starts_with(b"\r\n\r\n\0\r\nQUIT\n"),
-            "missing PROXY v2 signature: {received:02x?}"
+            timeout(Duration::from_millis(80), backend.accept())
+                .await
+                .is_err()
         );
-        let mut expected = expected_header.to_vec();
-        expected.extend_from_slice(b"request");
-        assert_eq!(received, expected);
-        upstream.write_all(b"response").await.unwrap();
-        upstream.shutdown().await.unwrap();
-        let mut response = Vec::new();
-        timeout(DEADLINE, client.read_to_end(&mut response))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(response, b"response");
-        handler.await.unwrap().unwrap().await.unwrap().unwrap();
     })
     .await
     .unwrap();

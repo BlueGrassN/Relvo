@@ -73,7 +73,7 @@ const EXTENSIONS: Record<ImportFormatId, readonly string[]> = {
   flux: ['.txt', '.json'],
   aurora: ['.json'],
   nyanpass: ['.jsonl', '.json', '.txt'],
-  nyanpass_legacy: ['.txt'],
+  nyanpass_legacy: ['.txt', '.json'],
   gost_v3: ['.yaml', '.yml'],
   realm: ['.toml'],
   generic_json: ['.json'],
@@ -162,20 +162,40 @@ export interface PreviewRow {
   error?: ApiErrorBody | null;
 }
 
-export const PREVIEW_ROW_FILTERS = ['all', 'rejected', 'warnings'] as const;
+export const PREVIEW_ROW_FILTERS = ['all', 'rejected', 'conflicts', 'warnings'] as const;
 export type PreviewRowFilter = (typeof PREVIEW_ROW_FILTERS)[number];
+
+export function isPreviewConflict(row: PreviewRow): boolean {
+  const reason = row.error?.details?.reason_code;
+  return !row.ok && (row.error?.code === 'CONFLICT' || reason === 'reserved_port' || reason === 'outside_port_pool');
+}
+
+/** Server and preview indices are zero-based. Only earlier source rows can cause a duplicate. */
+export function conflictingRow(row: PreviewRow): number | undefined {
+  if (row.error?.code !== 'CONFLICT' || row.error.details?.reason_code !== 'duplicate_item') return;
+  const raw = row.error.details.conflict_index;
+  if (typeof raw !== 'string' || !/^(0|[1-9]\d*)$/.test(raw)) return;
+  const index = Number(raw);
+  if (index < row.index && index < MAX_IMPORT_ITEMS) return index + 1;
+}
+
+export function uncheckedPlacement(row: PreviewRow): boolean {
+  return row.warnings.some((warning) => warning.code === 'placement_unchecked');
+}
 
 /** Row filters may overlap; group original rows in source order without renumbering. */
 export function groupPreviewRows(
   rows: readonly PreviewRow[],
 ): Readonly<Record<PreviewRowFilter, readonly PreviewRow[]>> {
   const rejected: PreviewRow[] = [];
+  const conflicts: PreviewRow[] = [];
   const warnings: PreviewRow[] = [];
   for (const row of rows) {
     if (!row.ok) rejected.push(row);
+    if (isPreviewConflict(row)) conflicts.push(row);
     if (row.warnings.length > 0) warnings.push(row);
   }
-  return { all: rows, rejected, warnings };
+  return { all: rows, rejected, conflicts, warnings };
 }
 
 export function summarizeRows(rows: readonly PreviewRow[]): { total: number; accepted: number; rejected: number } {
@@ -185,7 +205,7 @@ export function summarizeRows(rows: readonly PreviewRow[]): { total: number; acc
 
 /** Only translate known warning codes. Never render a server-supplied warning message. */
 const KNOWN_WARNING_CODES: ReadonlySet<string> = new Set([
-  'unsupported_field', 'truncated_field', 'direct_template', 'batch_too_large', 'best_effort_batch_too_large',
+  'unsupported_field', 'truncated_field', 'placement_unchecked', 'direct_template', 'batch_too_large', 'best_effort_batch_too_large',
 ]);
 
 export function warningKeyForCode(code: string): string {
@@ -194,15 +214,15 @@ export function warningKeyForCode(code: string): string {
 
 /** Row errors use the existing reason_code parameter on the frozen error envelope. */
 export function rowErrorKey(error: ApiErrorBody, directTemplate: boolean): string | null {
-  const reason = error.params?.reason_code;
+  const reason = error.details?.reason_code;
   if (error.code === 'VALIDATION_FAILED' && reason === 'udp_target_requires_ip') return 'templates.udpTarget';
   if (error.code === 'VALIDATION_FAILED' && reason === 'outside_port_pool') return 'templates.outsidePortPool';
   if (error.code === 'VALIDATION_FAILED' && reason === 'reserved_port') return 'templates.reservedPort';
   if (error.code === 'CONFLICT' && reason === 'listen_conflict') return 'templates.listenConflict';
   if (error.code === 'CONFLICT' && reason === 'external_ref_conflict') return 'templates.externalRefConflict';
-  if (error.code === 'VALIDATION_FAILED' && error.params?.field === 'expires_at') return 'templates.invalidExpiry';
-  if (!directTemplate) return null;
+  if (error.code === 'VALIDATION_FAILED' && error.details?.field === 'expires_at') return 'templates.invalidExpiry';
   if (error.code === 'CONFLICT' && reason === 'duplicate_item') return 'templates.duplicate';
+  if (!directTemplate) return null;
   if (error.code !== 'VALIDATION_FAILED') return null;
   switch (reason) {
     case 'invalid_listener': return 'templates.invalidListener';
@@ -222,7 +242,7 @@ export function rowErrorKey(error: ApiErrorBody, directTemplate: boolean): strin
 const KNOWN_ERROR_CODES: ReadonlySet<string> = new Set([
   'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'BAD_REQUEST', 'CONFLICT',
   'RATE_LIMITED', 'LOOP_DETECTED', 'QUOTA_EXCEEDED', 'SSRF_BLOCKED',
-  'VALIDATION_FAILED', 'PRO_FEATURE_REQUIRED', 'INTERNAL_ERROR',
+  'VALIDATION_FAILED', 'INTERNAL_ERROR',
   'NETWORK_ERROR', 'UNKNOWN_ERROR', 'UNAVAILABLE', UNSUPPORTED_FORMAT_CODE,
 ]);
 

@@ -95,6 +95,7 @@ export interface NodeGroupCreateRequest {
   billing_direction: NodeGroupBillingDirection;
   multiplier_mode: NodeGroupMultiplierMode;
   multiplier_bps: number;
+  confirm_free_rate?: boolean;
   overhead_factor_bps?: number;
   allow_private_targets?: boolean;
 }

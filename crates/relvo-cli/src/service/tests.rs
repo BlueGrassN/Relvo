@@ -99,6 +99,34 @@ fn all_service_actions_parse_without_a_foreground_config() {
 }
 
 #[test]
+fn install_rejects_nonlocal_paths_and_unauthenticated_stages() -> Result<()> {
+    let fixture = Fixture::new(InitSystem::Systemd)?;
+    let path = fixture.manager.paths.etc_dir.join("rules.toml");
+    let raw = RULES.replace("[[rules]]", "[trust]\nraw = true\n[[rules]]");
+    let hop = "[[rules.hops]]\nnode_id = '00000000-0000-0000-0000-000000000000'\nscheme = 'raw'\nendpoint = '127.0.0.1:9443'\n";
+    let stage = format!("plan_id = '{}'\nremaining = 2\n", Uuid::new_v4());
+    for invalid in [
+        format!("{raw}{hop}{hop}"),
+        format!("{raw}{hop}{stage}"),
+        format!("{raw}{hop}remaining = 1\n"),
+        format!("{RULES}{hop}"),
+    ] {
+        fs::write(&path, invalid)?;
+        assert!(fixture.run(Action::Install).is_err());
+        assert!(
+            !fixture
+                .manager
+                .paths
+                .binary_path(&spec(InitSystem::Systemd))
+                .exists()
+        );
+    }
+    fs::write(&path, format!("{raw}{hop}"))?;
+    fixture.run(Action::Install)?;
+    Ok(())
+}
+
+#[test]
 fn lifecycle_preserves_other_components_on_every_init() -> Result<()> {
     for init in [InitSystem::Systemd, InitSystem::OpenRc, InitSystem::Procd] {
         let fixture = Fixture::new(init)?;
@@ -279,7 +307,7 @@ fn procd_uses_persistent_cli_state_with_volatile_var() -> Result<()> {
     }
     fixture.run(Action::Install)?;
     let unit = paths.unit_dir.join("relvo");
-    assert!(fs::read_to_string(&unit)?.contains("procd_set_param cwd \"/etc/relvo/relvo\""));
+    assert!(fs::read_to_string(&unit)?.contains("\"$NAME\" \"/etc/relvo/relvo\" \"$PROG\""));
     let state = paths.etc_dir.join("relvo");
     fs::write(state.join("checkpoint"), b"saved")?;
     // Simulate a reboot with an empty volatile filesystem.

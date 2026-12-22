@@ -45,7 +45,7 @@ impl TunnelPolicy for Local {
             && frame.flags == 0
             && frame.rule_id == RULE
             && frame.hop_ttl == DEFAULT_HOP_TTL - 1
-            && frame.remaining_hops.is_empty()
+            && frame.plan.is_none()
             && frame.target == format!("{HOST}:{}", self.0.target.port))
         .then_some(&self.0)
     }

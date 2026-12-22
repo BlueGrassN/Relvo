@@ -55,11 +55,12 @@ const backupManifest = z.object({
 });
 const dryRunResponse = z.object({
   ca_verified: z.boolean(),
+  requires_offline_import: z.boolean(),
   manifest: backupManifest,
 });
 const stageResponse = z.object({
   restart_required: z.literal(true),
-  validation: dryRunResponse.extend({ ca_verified: z.literal(true) }),
+  validation: dryRunResponse.extend({ ca_verified: z.literal(true), requires_offline_import: z.literal(false) }),
 });
 
 export type BackupManifest = z.infer<typeof backupManifest>;

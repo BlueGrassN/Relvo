@@ -1,13 +1,14 @@
-import type { RouteTransport } from '../../../app/plugins';
+import type { RoutePathEditor, RouteTransport } from '../../../app/plugins';
 import { listenerAddress, registeredAddress } from '../../nodes/transport';
 import { formatHostPort } from '../../../lib/hostPort';
 import type { JsonValue } from '../../nodes/dto';
 import type { GroupMemberLike } from '../billing';
-import { isValidHost, isValidEndpoint, isUuid, NIL_UUID, MAX_HOPS, nativeTransport } from '../routeForm';
+import { isValidHost, hopAuthority, isValidEndpoint, isUuid, NIL_UUID, MAX_HOPS, nativeTransport } from '../routeForm';
 import type { NodeGroupResponse, NodeResponse } from '../routesApi';
 
 export interface PathInventory {
-  weightedExits?: boolean;
+  pathEditor?: RoutePathEditor;
+  maxHops?: number;
   transports?: readonly RouteTransport[];
   userId?: string;
   pending?: boolean;
@@ -60,7 +61,8 @@ export function transportOptions(node: NodeResponse | undefined, inventory: Path
 }
 
 export function nodeLeg(node?: NodeResponse, transport: Leg['transport'] = 'tls'): Leg {
-  const endpoint = nativeTransport(transport) || transport === 'weighted_tls' ? address(node?.tunnel_endpoint)
+  if (transport === 'cdn_wss') return { nodeId: node?.id ?? '', transport, endpoint: '', automatic: false };
+  const endpoint = transport === 'tls' ? address(node?.tunnel_endpoint)
     : registeredAddress(node?.tunnel_endpoint, transport);
   return { nodeId: node?.id ?? '', transport, endpoint, automatic: Boolean(endpoint) };
 }
@@ -83,22 +85,8 @@ export function ingressNodes(inventory: PathInventory, group: string) {
   return inventory.nodes.filter(node => ids.has(node.id) && eligible(node));
 }
 
-export function exitMembers(inventory: PathInventory) {
-  const exits = new Set(inventory.groups.filter(g => ['egress', 'hybrid'].includes(g.role)).map(g => g.id));
-  const members = new Map<string, GroupMemberLike | null>();
-  for (const member of inventory.members) {
-    if (!exits.has(member.group_id)) continue;
-    const usable = !members.has(member.node_id) && !member.is_backup && (member.weight ?? 0) > 0;
-    members.set(member.node_id, usable ? member : null);
-  }
-  return members;
-}
-
 export function legOptions(inventory: PathInventory, path: NamedPath, index: number) {
-  const pair = path.legs[index]?.transport === 'weighted_tls' ? exitMembers(inventory) : undefined;
-  const other = path.legs[1 - index];
-  const sharedGroup = pair?.get(other?.nodeId)?.group_id;
-  const exit = !!pair || index === path.legs.length - 1;
+  const exit = index === path.legs.length - 1;
   const groups = new Set(inventory.groups.filter(g =>
     g.role === 'egress' || g.role === 'hybrid' || (!exit && g.role === 'relay')).map(g => g.id));
   const candidates = new Set(inventory.members.filter(m => groups.has(m.group_id)).map(m => m.node_id));
@@ -107,9 +95,7 @@ export function legOptions(inventory: PathInventory, path: NamedPath, index: num
   else for (const m of inventory.members) {
     if (m.group_id === path.group) unavailable.add(m.node_id);
   }
-  return inventory.nodes.filter(n => eligible(n) && candidates.has(n.id) && !unavailable.has(n.id)
-    && (!pair || (pair.get(n.id) && (!sharedGroup || pair.get(n.id)?.group_id === sharedGroup)
-      && hasIngressAddress(n) && nodeLeg(n).endpoint !== other?.endpoint)));
+  return inventory.nodes.filter(n => eligible(n) && candidates.has(n.id) && !unavailable.has(n.id));
 }
 
 export function hasIngressAddress(node: NodeResponse) {
@@ -126,31 +112,30 @@ export function inventoryIssue(path: NamedPath, inventory: PathInventory): strin
   if (!ingress.length) return pin ? 'errors.pin' : 'errors.ingress';
   if (ingress.length > 256) return 'errors.needPin';
   if (!ingress.some(hasIngressAddress)) return 'errors.ingressAddress';
-  if (!legs.length || legs.length > MAX_HOPS) return 'errors.count';
-  const weighted = legs.some(l => l.transport === 'weighted_tls');
-  if (weighted && (!inventory.weightedExits || legs.length !== 2 || legs.some(l => l.transport !== 'weighted_tls'))) return 'errors.mode';
+  const limit = legs.every(leg => nativeTransport(leg.transport)) ? inventory.maxHops ?? MAX_HOPS : MAX_HOPS;
+  if (!legs.length || legs.length > limit) return 'errors.count';
+  const editor = inventory.pathEditor;
+  const custom = editor && legs.some(leg => leg.transport === editor.scheme);
   if (legs.some(l => !l.nodeId)) return 'errors.choose';
   const used = new Set(ingress.map(n => n.id));
-  for (const [index, leg] of legs.entries()) {
+  for (const leg of legs) {
     if (used.has(leg.nodeId)) return 'errors.loop';
     used.add(leg.nodeId);
     if (inventory.nodes.some(n => n.id === leg.nodeId && !enrolled(n))) return 'errors.enroll';
+  }
+  if (custom) return editor.inventoryIssue(path, inventory);
+  for (const [index, leg] of legs.entries()) {
     const node = legOptions(inventory, path, index).find(n => n.id === leg.nodeId);
-    if (weighted) {
-      if (!node || !leg.automatic) return 'weightedHint';
-      if (nodeLeg(node).endpoint !== leg.endpoint) return 'errors.changed';
-      continue;
-    }
     if (!node) return index === legs.length - 1 ? 'errors.exit' : 'errors.relay';
     if (!nativeTransport(leg.transport)) {
       if (!leg.automatic || !transportOptions(node, inventory, legs.length).some(t => t.scheme === leg.transport)) return 'errors.listener';
       if (nodeLeg(node, leg.transport).endpoint !== leg.endpoint) return 'errors.changed';
       continue;
     }
-    if (!validAddress(leg.endpoint)) return 'errors.address';
-    const current = address(node.tunnel_endpoint);
-    if (leg.automatic && leg.endpoint !== current) return 'errors.changed';
-    if (managedListener(node) && leg.endpoint === current && leg.transport !== 'tls') return 'errors.tls';
+    const authority = hopAuthority(leg.endpoint, leg.transport);
+    if (!validAddress(authority) || (leg.transport === 'cdn_wss' && leg.automatic)) return 'errors.address';
+    if (managedListener(node) && authority === address(node.tunnel_endpoint) && leg.transport !== 'tls') return 'errors.tls';
+    if (leg.automatic && leg.endpoint !== nodeLeg(node, leg.transport).endpoint) return 'errors.changed';
   }
   return null;
 }

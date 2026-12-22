@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use relvo_crypto::Zeroizing;
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DbBackend, EntityTrait, Set, Statement};
+use sea_orm::{ActiveModelTrait, EntityTrait, QuerySelect, Set};
 
 use super::config::{
     BackupConfigRequest, BackupConfigView, S3Input, TgInput, WebdavInput, row_to_view,
@@ -84,7 +84,12 @@ pub async fn ensure_row(
 }
 
 pub async fn load_view(state: &AppState) -> Result<BackupConfigView, ApiError> {
-    Ok(row_to_view(&ensure_row(&state.db).await?))
+    let mut view = row_to_view(&ensure_row(&state.db).await?);
+    view.last_run = state
+        .backup_service
+        .as_ref()
+        .and_then(|service| service.last_scheduled_backup());
+    Ok(view)
 }
 
 fn check_timeout(field: &'static str, value: Option<i64>, fallback: i64) -> Result<i64, ApiError> {
@@ -451,20 +456,13 @@ fn stored_passphrase(
 pub async fn peek_scheduler_updated_at(
     db: &sea_orm::DatabaseConnection,
 ) -> Result<Option<i64>, ApiError> {
-    let row = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            "SELECT updated_at FROM backup_config WHERE id = ? LIMIT 1",
-            vec![CONFIG_ROW_ID.into()],
-        ))
+    let updated = backup_config::Entity::find_by_id(CONFIG_ROW_ID)
+        .select_only()
+        .column(backup_config::Column::UpdatedAt)
+        .into_tuple::<DateTime<Utc>>()
+        .one(db)
         .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let updated_at: DateTime<Utc> = row
-        .try_get_by_index(0)
-        .map_err(|_| ApiError::internal("backup config unavailable"))?;
-    Ok(Some(updated_at.timestamp_millis()))
+    Ok(updated.map(|at| at.timestamp_millis()))
 }
 
 pub async fn resolve_scheduler(state: &AppState) -> Result<Option<ResolvedBackup>, ApiError> {

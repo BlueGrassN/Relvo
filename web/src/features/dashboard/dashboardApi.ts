@@ -1,5 +1,6 @@
 import { isApiClientError } from '../../api/client';
 import { apiRequest, type PageResponse } from '../../api/request';
+import type { RouteManagement } from '../routes/routesApi';
 import {
   mapBounded,
   type BucketType,
@@ -9,11 +10,8 @@ import {
 } from './aggregate';
 
 /**
- * Dashboard wire adapter — the ONLY file in this feature that names
- * wire paths/fields. Mirrors the landed backend DTOs locally because
- * `generated.ts` types bodies as `content?: never` (same seam as
- * `features/auth/authApi.ts`); a future regeneration replaces these
- * mirrors without touching pages.
+ * Dashboard data sources. The HTTP calls select the wire fields below.
+ * Regional display metadata is optional and local to the view.
  *
  * Landed contracts:
  * - `GET /api/v1/nodes` → `ApiResponse<PageResponse<NodeResponse>>`
@@ -34,17 +32,11 @@ import {
  */
 
 /** Mirror of the `NodeResponse` fields this feature renders (`dto/node.rs`). */
-export interface NodeRow {
+interface NodeWire {
   id: string;
   name: string;
   status: string;
   provider?: string | null;
-  city?: string;
-  city_en?: string;
-  country_code?: string;
-  code?: string;
-  latitude?: number;
-  longitude?: number;
   monthly_traffic_limit_bytes?: number | null;
   billing_reset_day: number;
   billing_timezone: string;
@@ -53,12 +45,23 @@ export interface NodeRow {
   expires_at?: string | null;
 }
 
+export interface NodeRow extends NodeWire {
+  city?: string;
+  city_en?: string;
+  country_code?: string;
+  code?: string;
+  latitude?: number;
+  longitude?: number;
+}
+
 /** Mirror of the `RouteResponse` fields this feature renders (`dto/route.rs`). */
 export interface RouteRow {
   id: string;
+  readonly management?: RouteManagement;
   remark: string;
   pinned_ingress_node_id?: string;
   protocol?: string;
+  hops?: readonly unknown[];
   targets?: { host: string; port: number }[];
   listen_port_start?: number;
   lifecycle_state: string;
@@ -83,12 +86,14 @@ export async function fetchAllPages<T>(
   query: Record<string, unknown> = {},
   perPage = 200,
   maxPages = 10,
+  signal?: AbortSignal,
 ): Promise<{ items: T[]; total: number }> {
   const items: T[] = [];
   let total = 0;
   for (let page = 1; page <= maxPages; page += 1) {
     const data = await apiRequest<PageResponse<T>>('GET', url, {
       params: { query: { ...query, page, per_page: perPage } },
+      ...(signal ? { signal } : {}),
     });
     total = data.total;
     items.push(...data.items);
@@ -98,11 +103,11 @@ export async function fetchAllPages<T>(
 }
 
 export function fetchNodesPage(page: number, perPage: number): Promise<PageResponse<NodeRow>> {
-  return apiRequest('GET', '/api/v1/nodes', { params: { query: { page, per_page: perPage } } });
+  return apiRequest<PageResponse<NodeWire>>('GET', '/api/v1/nodes', { params: { query: { page, per_page: perPage } } });
 }
 
 export function fetchAllNodes(): Promise<{ items: NodeRow[]; total: number }> {
-  return fetchAllPages<NodeRow>('/api/v1/nodes');
+  return fetchAllPages<NodeWire>('/api/v1/nodes');
 }
 
 /**
@@ -156,6 +161,26 @@ export function fetchNodeRollups(
     `/api/v1/traffic/nodes/${nodeId}/rollups`,
     { bucket_type: params.bucketType, from: params.from, to: params.to },
   ).then((r) => r.items);
+}
+
+export interface InterfaceRollup {
+  node_id: string;
+  bucket_type: BucketType;
+  bucket_start: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  observed_seconds: number;
+}
+
+/** One selected node, at most 1,440 minute buckets in the longest dense grid. */
+export async function fetchNodeInterfaces(nodeId: string, params: RollupQueryParams, signal: AbortSignal) {
+  const { items, total } = await fetchAllPages<InterfaceRollup>(
+    `/api/v1/traffic/nodes/${encodeURIComponent(nodeId)}/interfaces`,
+    { bucket_type: params.bucketType, from: params.from, to: params.to },
+    200, 10, signal,
+  );
+  if (items.length !== total) throw new Error('Incomplete interface report');
+  return items;
 }
 
 export interface AggregatedRollups {
@@ -239,3 +264,41 @@ export const dashboardKeys = {
   rollups: ['dashboard', 'rollups'] as const,
   monthly: ['dashboard', 'monthly'] as const,
 } as const;
+
+/** Last real directional measurements, already restricted to current nodes. */
+type LinkObservation = {
+  from_node_id: string; to_node_id: string; reachable: boolean;
+  latency_ms: number | null; packet_loss_pct: number; age_secs: number;
+  samples:number; min_ms:number; avg_ms:number; p95_ms:number; max_ms:number;
+  jitter_ms:number; loss_pct:number;
+  history: Array<{age_secs:number; latency_ms:number | null; packet_loss_pct:number}>;
+};
+
+function linkSeries(row: LinkObservation, now: number) {
+  const { samples, min_ms, avg_ms, p95_ms, max_ms, jitter_ms, loss_pct } = row;
+  const latency = (ms: number) => Number.isFinite(ms) && ms >= 0;
+  if (!Number.isSafeInteger(samples) || samples < 0
+    || ![min_ms, avg_ms, p95_ms, max_ms, jitter_ms, loss_pct].every(latency) || loss_pct > 100
+    || !Array.isArray(row.history) || !row.history.length || row.history.length > 1024) return undefined;
+  const history = row.history.flatMap((item, i) => {
+    if (!item || !Number.isInteger(item.age_secs) || item.age_secs < 0 || item.age_secs >= 3600
+      || (i && item.age_secs > row.history[i - 1]?.age_secs)
+      || (item.latency_ms !== null && !latency(item.latency_ms))
+      || !latency(item.packet_loss_pct) || item.packet_loss_pct > 100) return [];
+    return [{ at: now - item.age_secs * 1000, latency_ms: item.latency_ms, packet_loss_pct: item.packet_loss_pct }];
+  });
+  return history.length === row.history.length
+    ? { samples, min_ms, avg_ms, p95_ms, max_ms, jitter_ms, loss_pct, history } : undefined;
+}
+export async function fetchLinkObservations(signal?: AbortSignal) {
+  const data = await apiRequest<LinkObservation[]>('GET', '/api/v1/diag/links', { params: { query: {} }, signal });
+  const now = Date.now();
+  return data.filter(r => r.from_node_id && r.to_node_id && typeof r.reachable === 'boolean'
+      && Number.isInteger(r.age_secs) && r.age_secs >= 0 && r.age_secs < 3600
+      && Number.isFinite(r.packet_loss_pct) && r.packet_loss_pct >= 0 && r.packet_loss_pct <= 100
+      && (!r.reachable || (r.latency_ms !== null && Number.isFinite(r.latency_ms) && r.latency_ms >= 0)))
+    .map(r => ({
+      fromNodeId: r.from_node_id, toLabel: r.to_node_id, reachable: r.reachable, latencyMs: r.latency_ms ?? 0,
+      stats: linkSeries(r, now), packetLossPct: r.packet_loss_pct, at: new Date(now - r.age_secs * 1000).toISOString(),
+    }));
+}

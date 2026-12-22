@@ -11,10 +11,11 @@ use ipnet::IpNet;
 use relvo_cli::{memory::MemoryProfile, parse_operator_toml, trust::TrustConfig};
 use relvo_core::ResolvedHop;
 use relvo_core::guard::SourceIpPolicy;
-use relvo_core::udp::UdpProxyConfig;
+use relvo_proto::stage::{CAPABILITY, Stage};
+use relvo_proto::v1::{OutboundProxyProto, ProxyProtoMode};
 use relvo_transport::TunnelEndpoint;
-use relvo_transport::proxy_proto::ProxyProtoMode;
-use relvo_transport::registry::validate_builtin_address;
+mod proxy;
+use relvo_transport::registry::{TransportRegistry, validate_builtin_address};
 use serde::{Deserialize, de::DeserializeOwned};
 use toml::Table;
 use uuid::Uuid;
@@ -69,21 +70,15 @@ pub struct RuleConfig {
     /// default. Rejected without a nonzero rate, where it would be ignored.
     #[serde(default)]
     pub rate_burst_bytes: usize,
-    /// CIDR or bare-IP allowlist of inbound proxy peers for Proxy Protocol.
-    /// Required when `proxy_mode` is not `"off"` (TCP) and when `udp_proxy`
-    /// is enabled (UDP). An empty list trusts nobody.
+    /// CIDR or bare-IP allowlist. Required for inbound Proxy Protocol.
     #[serde(default)]
     pub trusted_proxies: Vec<String>,
-    /// Inbound TCP Proxy Protocol mode: `"off"` (default), `"v1"`, `"v2"`,
-    /// or `"auto"`. Any other value is rejected at startup.
-    #[serde(default)]
-    pub proxy_mode: ProxyMode,
-    /// Require a PROXY v2 header on each UDP datagram from `trusted_proxies`.
-    /// Maps to `UdpProxyConfig { trusted_proxies: Some(..), send_v2: false }`;
-    /// the standalone binary only dials direct UDP upstreams, so it never
-    /// wraps outbound datagrams. Absent/false accepts direct datagrams.
-    #[serde(default)]
-    pub udp_proxy: bool,
+    /// Defaults to off. UDP accepts only v2 datagrams when set to auto.
+    #[serde(default, deserialize_with = "proxy::inbound")]
+    pub inbound_proxy_protocol: ProxyProtoMode,
+    /// Defaults to off. Text v1 is accepted only for TCP-only rules.
+    #[serde(default, deserialize_with = "proxy::outbound")]
+    pub outbound_proxy_protocol: OutboundProxyProto,
     /// Share a single authenticated RV `UdpMux` stream for this UDP rule.
     #[serde(default)]
     pub udp_mux: bool,
@@ -122,27 +117,6 @@ pub struct PeekRuleConfig {
     pub reject_empty_sni: bool,
     #[serde(default)]
     pub peek_for_sni: bool,
-}
-
-#[derive(Clone, Copy, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyMode {
-    #[default]
-    Off,
-    V1,
-    V2,
-    Auto,
-}
-
-impl From<ProxyMode> for ProxyProtoMode {
-    fn from(value: ProxyMode) -> Self {
-        match value {
-            ProxyMode::Off => Self::Off,
-            ProxyMode::V1 => Self::V1Only,
-            ProxyMode::V2 => Self::V2Only,
-            ProxyMode::Auto => Self::AutoAccept,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -200,33 +174,6 @@ fn canonical_proxy_network(network: IpNet, entry: &str) -> Result<IpNet> {
     Ok(network)
 }
 
-/// Builds the engine `UdpProxyConfig` for one rule. `udp_proxy = true`
-/// requires a non-empty trust list (an empty list would silently trust
-/// nobody yet look enabled). A nonempty trust list on a UDP-bearing rule
-/// without the switch is likewise rejected instead of being silently
-/// dropped for UDP; TCP-only rules may carry the list for `proxy_mode`.
-pub fn udp_proxy_config(
-    rule_carries_udp: bool,
-    udp_proxy: bool,
-    trusted_proxies: Vec<IpNet>,
-) -> Result<UdpProxyConfig> {
-    if udp_proxy {
-        ensure!(
-            !trusted_proxies.is_empty(),
-            "udp_proxy requires at least one trusted_proxies entry"
-        );
-        return Ok(UdpProxyConfig {
-            trusted_proxies: Some(trusted_proxies),
-            send_v2: false,
-        });
-    }
-    ensure!(
-        !rule_carries_udp || trusted_proxies.is_empty(),
-        "trusted_proxies on a UDP rule requires udp_proxy = true"
-    );
-    Ok(UdpProxyConfig::default())
-}
-
 /// Resolves the global UDP worker count: the explicit operator value when
 /// present, otherwise the memory-profile budget. Zero is a startup error.
 pub fn effective_udp_workers(
@@ -250,6 +197,8 @@ struct Hop {
     via_endpoint: Option<String>,
     server_name: Option<String>,
     pinned_spki_sha256: Option<String>,
+    plan_id: Option<Uuid>,
+    remaining: Option<u8>,
 }
 
 // Require a table before decoding a struct, which Serde can also decode positionally.
@@ -276,11 +225,59 @@ pub fn load(path: &Path, profile: MemoryProfile) -> Result<Config> {
     Ok(config)
 }
 
-pub fn resolve_hop(index: u32, row: Table) -> Result<ResolvedHop> {
-    let hop: Hop = decode(row)?;
-    let identity = hop.server_name.is_some() || hop.pinned_spki_sha256.is_some();
-    ensure!(index == 0 || !identity, "later-hop TLS override in RV v1");
-    let endpoint = TunnelEndpoint {
+impl RuleConfig {
+    /// Foreground startup and service installation accept the same local
+    /// route. Downstream addresses belong to the receiving nodes.
+    pub fn take_path(
+        &mut self,
+        local: Uuid,
+        transports: &TransportRegistry,
+    ) -> Result<Vec<ResolvedHop>> {
+        ensure!(self.hops.len() <= 1, "configure only the local next hop");
+        ensure!(
+            !self.udp_mux || (self.protocol == "udp" && !self.hops.is_empty()),
+            "udp_mux requires a UDP tunnel"
+        );
+        let Some(row) = self.hops.pop() else {
+            return Ok(Vec::new());
+        };
+        let hop: Hop = decode(row)?;
+        let private = matches!(hop.scheme.as_str(), "tls" | "wss");
+        ensure!(
+            transports.get(&hop.scheme).is_some()
+                && private != hop.node_id.is_nil()
+                && hop.node_id != local,
+            "invalid transport configuration or next node identity"
+        );
+        ensure!(!self.udp_mux || private, "udp_mux requires TLS or WSS");
+        ensure!(
+            private
+                || matches!(
+                    self.outbound_proxy_protocol,
+                    OutboundProxyProto::Off | OutboundProxyProto::Unspecified
+                ),
+            "outbound Proxy Protocol requires a direct target or an authenticated tunnel"
+        );
+        let stage = match (hop.plan_id, hop.remaining) {
+            (None, None) => None,
+            (Some(id), Some(remaining @ 1..=3))
+                if !id.is_nil() && private && (self.protocol == "tcp" || self.udp_mux) =>
+            {
+                Some(Stage {
+                    plan: id.into_bytes(),
+                    remaining,
+                })
+            }
+            _ => anyhow::bail!(
+                "plan_id and remaining require an authenticated TCP or udp_mux route, a nonzero UUID and 1 to 3 segments"
+            ),
+        };
+        Ok(vec![resolve_hop(hop, stage)?])
+    }
+}
+
+fn resolve_hop(hop: Hop, stage: Option<Stage>) -> Result<ResolvedHop> {
+    let mut endpoint = TunnelEndpoint {
         scheme: hop.scheme,
         endpoint: hop.endpoint,
         via_endpoint: hop.via_endpoint,
@@ -290,8 +287,13 @@ pub fn resolve_hop(index: u32, row: Table) -> Result<ResolvedHop> {
         pro_extensions: std::collections::HashMap::new(),
     };
     validate_builtin_address(&endpoint).map_err(|_| anyhow!("invalid hop address or identity"))?;
+    if let Some(stage) = stage {
+        endpoint
+            .pro_extensions
+            .insert(CAPABILITY.to_owned(), stage.encode().into());
+    }
     Ok(ResolvedHop {
-        hop_index: index,
+        hop_index: 0,
         node_id: hop.node_id,
         scheme: endpoint.scheme,
         endpoint: endpoint.endpoint,
@@ -325,22 +327,24 @@ mod tests {
             ))
         };
         assert_eq!(
-            ProxyProtoMode::from(rule("").unwrap().proxy_mode),
-            ProxyProtoMode::Off
+            rule("").unwrap().inbound_proxy_protocol,
+            ProxyProtoMode::Unspecified
         );
         for (name, mode) in [
             ("off", ProxyProtoMode::Off),
-            ("v1", ProxyProtoMode::V1Only),
-            ("v2", ProxyProtoMode::V2Only),
-            ("auto", ProxyProtoMode::AutoAccept),
+            ("v1", ProxyProtoMode::V1),
+            ("v2", ProxyProtoMode::V2),
+            ("auto", ProxyProtoMode::Auto),
         ] {
             assert_eq!(
-                ProxyProtoMode::from(rule(&format!("proxy_mode = '{name}'")).unwrap().proxy_mode),
+                rule(&format!("inbound_proxy_protocol = '{name}'"))
+                    .unwrap()
+                    .inbound_proxy_protocol,
                 mode
             );
         }
         for name in ["v1_only", "v2_only", "auto_accept", "v3", ""] {
-            assert!(rule(&format!("proxy_mode = '{name}'")).is_err());
+            assert!(rule(&format!("inbound_proxy_protocol = '{name}'")).is_err());
         }
         for name in ["port_to_port", "range_1_to_1"] {
             assert!(rule(&format!("port_map_mode = '{name}'")).is_ok());
@@ -376,23 +380,6 @@ mod tests {
                 "{invalid}: {error}"
             );
         }
-    }
-
-    #[test]
-    fn udp_proxy_config_requires_trust_list_and_never_silently_drops_it() {
-        let trusted = vec!["127.0.0.0/8".parse::<IpNet>().unwrap()];
-        let enabled = udp_proxy_config(true, true, trusted.clone()).unwrap();
-        assert_eq!(enabled.trusted_proxies, Some(trusted.clone()));
-        assert!(!enabled.send_v2);
-        // Enabled without any trusted proxy is a startup error, not a no-op.
-        assert!(udp_proxy_config(true, true, vec![]).is_err());
-        // A trust list on a UDP rule without the switch must not vanish.
-        assert!(udp_proxy_config(true, false, trusted.clone()).is_err());
-        // TCP-only rules may carry the list for proxy_mode alone.
-        let tcp_only = udp_proxy_config(false, false, trusted).unwrap();
-        assert_eq!(tcp_only.trusted_proxies, None);
-        let plain = udp_proxy_config(true, false, vec![]).unwrap();
-        assert_eq!(plain.trusted_proxies, None);
     }
 
     #[test]

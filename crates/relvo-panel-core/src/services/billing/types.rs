@@ -42,6 +42,7 @@ pub struct TrafficBatchAck {
     /// A transient hint for the reporter. Never part of the durable receipt.
     pub accelerated_rule_ids: Vec<Uuid>,
     pub quota_near_limit: bool,
+    pub remaining_bytes: Option<u64>,
 }
 
 pub fn validation(message: impl Into<String>) -> ApiError {
@@ -73,6 +74,33 @@ pub fn leg_to_proto(leg_role: &str) -> Result<LegRole, ApiError> {
         "diag" => Ok(LegRole::Diag),
         other => Err(validation(format!("unknown leg_role {other:?}"))),
     }
+}
+
+/// A replay page is one bounded request. Keep each original receipt:
+/// gaps are allowed but a report must not shadow a previous sequence.
+pub(crate) fn validate_page(
+    node: Uuid,
+    page: &relvo_proto::v1::TrafficBatchPage,
+    limit: usize,
+) -> Result<(), ApiError> {
+    let mut remaining = limit.min(relvo_proto::MAX_TRAFFIC_ITEMS);
+    let mut previous = 0;
+    if page.reports.is_empty() || page.reports.len() > remaining {
+        return Err(validation("invalid traffic replay length"));
+    }
+    for report in &page.reports {
+        if Uuid::try_parse(&report.node_id).ok() != Some(node) {
+            return Err(ApiError::forbidden("traffic replay node mismatch"));
+        }
+        if report.seq_id <= previous || report.items.is_empty() {
+            return Err(validation("invalid traffic replay sequence"));
+        }
+        previous = report.seq_id;
+        remaining = remaining
+            .checked_sub(report.items.len())
+            .ok_or_else(|| validation("traffic replay item limit exceeded"))?;
+    }
+    Ok(())
 }
 
 fn checked_i64(value: u64, field: &str) -> Result<i64, ApiError> {

@@ -13,9 +13,11 @@ export interface RingLogFilters {
   limit: number;
   level: string;
   minutes: number;
+  routeId?: string;
 }
 
 const entry = z.object({
+  route_id: z.uuid().optional(),
   timestamp: z.iso.datetime({ offset: true }),
   level: z.enum(LOG_LEVELS),
   target: z.string().max(2048),
@@ -37,7 +39,7 @@ export function ringLogActor(me?: MeResponse | null): string | null {
   return JSON.stringify([me.user_id, me.role, me.tenant_id ?? null, me.auth_method, [...new Set(me.scopes)].sort()]);
 }
 
-// generated.ts declares this GET, but omits its RingLogQuery and response DTO.
+// Keep runtime checks on the response even with the generated DTO.
 type RingLogGet = (path: string, init: {
   cache: 'no-store'; signal: AbortSignal; params: { query: Record<string, string | number> };
 }) => Parameters<typeof unwrapApiData>[0];
@@ -49,6 +51,10 @@ async function fetchLog(nodeId: string, filters: RingLogFilters, signal: AbortSi
   if (!LOG_LIMITS.some((n) => n === limit) || !LOG_WINDOWS.some((n) => n === minutes)
     || (level !== '' && !LOG_LEVELS.some((v) => v === level))) throw new InvalidLog();
   const query: Record<string, string | number> = { max_entries: limit };
+  if (filters.routeId !== undefined) {
+    if (!z.uuid().safeParse(filters.routeId).success) throw new InvalidLog();
+    query.route_id = filters.routeId;
+  }
   if (level) query.min_level = level;
   if (minutes) query.since_unix = Math.max(0, Math.floor(Date.now() / 1000) - minutes * 60);
   const get = apiClient.GET as unknown as RingLogGet;
@@ -56,7 +62,9 @@ async function fetchLog(nodeId: string, filters: RingLogFilters, signal: AbortSi
     cache: 'no-store', signal, params: { query },
   }));
   const parsed = z.object({ node_id: z.literal(nodeId), entries: z.array(entry).max(limit) }).safeParse(data);
-  if (!parsed.success) throw new InvalidLog();
+  if (!parsed.success || (filters.routeId && parsed.data.entries.some(row => row.route_id !== filters.routeId))) {
+    throw new InvalidLog();
+  }
   // The agent returns the latest matching records in chronological order.
   return parsed.data.entries.reverse();
 }
@@ -104,18 +112,20 @@ export function createRingLogViewer(client: QueryClient) {
         if (!listeners.size) close();
       };
     },
-    open(node: Node, actor: string) {
+    open(node: Node, actor: string, routeId?: string) {
       close();
       owner = auth();
       if (!listeners.size || !authorized(actor) || !node.id) return;
       publish({
         node: { id: node.id, name: node.name }, actor,
-        filters: { limit: 100, level: '', minutes: 0 },
+        filters: routeId
+          ? { limit: 20, level: 'error', minutes: 0, routeId }
+          : { limit: 100, level: '', minutes: 0 },
         result: { status: 'idle' },
       });
     },
     close,
-    filter(current: RingLogView, patch: Partial<RingLogFilters>) {
+    filter(current: RingLogView, patch: Partial<Omit<RingLogFilters, 'routeId'>>) {
       if (view !== current) return;
       pending?.abort();
       pending = undefined;

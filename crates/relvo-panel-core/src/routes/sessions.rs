@@ -13,6 +13,7 @@
 //! through the frozen CSRF/Origin guard (`routes::auth::csrf`).
 
 pub mod admin;
+pub mod alerts;
 
 use std::net::{IpAddr, SocketAddr};
 

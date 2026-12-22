@@ -1,3 +1,5 @@
+import { useContext } from 'react';
+import { PortalExtensionContext } from './extensions';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { listRoutes, type PageResponse, type RouteResponse } from '../routes/routesApi';
 import { memberIngress, type MemberIngress } from './memberIngress';
@@ -42,6 +44,7 @@ export function usePortalRoutes(scope: Scope | null, page: number, q = '') {
 /** Always start at the unfiltered first page. Share verified reads for the
  * same actor and page, never the list's search term or pagination controls. */
 export function useMemberIngress(scope: Scope | null, page: number, grantPage: number, go: (page: number) => void): MemberIngress | undefined {
+  const { selectPolicy } = useContext(PortalExtensionContext);
   const client = useQueryClient();
   const { query, data, listError } = usePortalRoutes(scope, page);
   const { grants, policies } = useMemberQuota(scope, grantPage);
@@ -63,7 +66,7 @@ export function useMemberIngress(scope: Scope | null, page: number, grantPage: n
   if (grants.kind === 'unavailable') {
     return { reason: 'readError', routes: [], allowUdp: false, retry: grants.pager.reload };
   }
-  const result = memberIngress(data.items, scope.workspaceId, grants, policies);
+  const result = memberIngress(data.items, scope.workspaceId, grants, policies, Date.now(), selectPolicy);
   if (result.reason === 'checkPlan' && policies.pager.pages > 1 && grants.kind === 'ready') {
     return { ...result, policyPager: policies.pager };
   }

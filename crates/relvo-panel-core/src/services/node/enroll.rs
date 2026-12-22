@@ -112,6 +112,22 @@ impl NodeService {
         req: &EnrollTokenCreateRequest,
         public_base: Option<&str>,
     ) -> Result<EnrollTokenResponse, ApiError> {
+        let txn = crate::services::quota::begin_immediate(&self.db).await?;
+        let response = self
+            .issue_enroll_token_in(&txn, node_id, req, public_base)
+            .await?;
+        txn.commit().await?;
+        Ok(response)
+    }
+
+    /// Replace the node's unconsumed tokens inside the caller's transaction.
+    pub async fn issue_enroll_token_in(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        node_id: Uuid,
+        req: &EnrollTokenCreateRequest,
+        public_base: Option<&str>,
+    ) -> Result<EnrollTokenResponse, ApiError> {
         let ttl_secs = match req.ttl_secs {
             Some(0) => {
                 return Err(validation_failed(
@@ -131,14 +147,13 @@ impl NodeService {
             None => install_command(&self.panel_domain, &self.secret_base_path),
         };
 
-        let txn = crate::services::quota::begin_immediate(&self.db).await?;
-        let node = super::managed::lock_node(&txn, node_id).await?;
+        let node = super::managed::lock_node(txn, node_id).await?;
         let listener = super::managed::listener(&node.tunnel_endpoint)?.unwrap_or_default();
         let command = command.replace("{{TLS_LISTEN}}", &listener);
         enroll_token::Entity::delete_many()
             .filter(enroll_token::Column::NodeId.eq(node_id))
             .filter(enroll_token::Column::ConsumedAt.is_null())
-            .exec(&txn)
+            .exec(txn)
             .await?;
         enroll_token::ActiveModel {
             id: Set(Uuid::new_v4()),
@@ -148,9 +163,8 @@ impl NodeService {
             consumed_at: Set(None),
             created_at: Set(now),
         }
-        .insert(&txn)
+        .insert(txn)
         .await?;
-        txn.commit().await?;
 
         Ok(EnrollTokenResponse {
             token: SecretString::from(token),

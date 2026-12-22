@@ -1,9 +1,7 @@
 //! Backup container format, bundle verification, and the
 //! `BackupService` export/validate/stage operations.
 
-use super::sqlite::{
-    ca_store_aad, inspect_open, open_existing_read_only, vacuum_into, verify_bundle,
-};
+use super::sqlite::{inspect_open, open_existing_read_only, vacuum_into, verify_bundle};
 use super::{
     BACKUP_FORMAT_VERSION, BackupManifest, BackupService, ExportReport, MAX_BACKUP_PLAINTEXT,
     MAX_BUNDLE_BYTES, PENDING_MARKER_FILENAME, PendingRestore, STAGED_CA_PREFIX, STAGED_DB_PREFIX,
@@ -12,15 +10,14 @@ use super::{
 };
 use crate::entity::{ca_store, system_meta};
 use crate::error::ApiError;
-use crate::services::auth::sha256::hex_decode;
 use crate::services::ca::storage;
 use relvo_crypto::aead;
 use sea_orm::EntityTrait;
 use std::path::Path;
 use uuid::Uuid;
 
-pub(crate) const CONTAINER_MAGIC: &[u8; 6] = b"RVOL1\n";
-const STAGED_CA_MAGIC: &[u8; 6] = b"RVST1\n";
+pub(crate) const CONTAINER_MAGIC: &[u8; 6] = b"RVOL2\n";
+const STAGED_CA_MAGIC: &[u8; 6] = b"RVST2\n";
 
 fn put_len_prefixed(out: &mut Vec<u8>, data: &[u8]) {
     out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -63,7 +60,7 @@ pub(crate) fn frames<'a>(
 pub(crate) fn assemble_container(
     manifest: &BackupManifest,
     sqlite: &[u8],
-    rvca_pair: &[Vec<u8>; 2],
+    wrapped: &[Vec<u8>; 3],
     cert_pem: &str,
 ) -> Result<Vec<u8>, ApiError> {
     let manifest_json =
@@ -71,15 +68,11 @@ pub(crate) fn assemble_container(
     let mut out =
         Vec::with_capacity(16 + manifest_json.len() + sqlite.len() + cert_pem.len() + 128);
     out.extend_from_slice(CONTAINER_MAGIC);
-    for part in [
-        manifest_json.as_slice(),
-        sqlite,
-        &rvca_pair[0],
-        &rvca_pair[1],
-    ] {
+    for part in [manifest_json.as_slice(), sqlite, &wrapped[0], &wrapped[1]] {
         put_len_prefixed(&mut out, part);
     }
     put_len_prefixed(&mut out, cert_pem.as_bytes());
+    put_len_prefixed(&mut out, &wrapped[2]);
     Ok(out)
 }
 pub(crate) fn build_outer(metadata: &[u8], bundle: &[u8]) -> Vec<u8> {
@@ -88,44 +81,44 @@ pub(crate) fn build_outer(metadata: &[u8], bundle: &[u8]) -> Vec<u8> {
     out.extend_from_slice(bundle);
     out
 }
-/// Staged CA blob: target-master `RVCK1` pair + backup metadata
+/// Staged CA blob: target-master `RVCK1` keys + backup metadata
 /// (its AAD) + root cert PEM, written by stage, read by activation.
 pub(crate) struct StagedCa {
     pub(crate) metadata: Vec<u8>,
     pub(crate) root_rvck1: Vec<u8>,
     pub(crate) panel_rvck1: Vec<u8>,
+    pub(crate) retiring_rvck1: Vec<u8>,
     pub(crate) cert_pem: String,
 }
 impl StagedCa {
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, ApiError> {
-        let f = frames(bytes, STAGED_CA_MAGIC, 4)?;
+        let f = frames(bytes, STAGED_CA_MAGIC, 5)?;
         Ok(Self {
             metadata: f[0].to_vec(),
             root_rvck1: f[1].to_vec(),
             panel_rvck1: f[2].to_vec(),
+            retiring_rvck1: f[4].to_vec(),
             cert_pem: std::str::from_utf8(f[3])
                 .map_err(|_| bad("invalid staged CA certificate"))?
                 .to_owned(),
         })
     }
 }
-pub(crate) fn assemble_staged_ca(v: &Verified) -> Vec<u8> {
+pub(crate) fn assemble_staged_ca(v: &StagedCa) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(STAGED_CA_MAGIC);
     put_len_prefixed(&mut out, &v.metadata);
     put_len_prefixed(&mut out, &v.root_rvck1);
     put_len_prefixed(&mut out, &v.panel_rvck1);
     put_len_prefixed(&mut out, v.cert_pem.as_bytes());
+    put_len_prefixed(&mut out, &v.retiring_rvck1);
     out
 }
 /// A bundle that passed decrypt + CA + sqlite verification.
 pub(crate) struct Verified {
     pub(crate) manifest: BackupManifest,
-    pub(crate) metadata: Vec<u8>,
     pub(crate) sqlite: Vec<u8>,
-    pub(crate) root_rvck1: Vec<u8>,
-    pub(crate) panel_rvck1: Vec<u8>,
-    pub(crate) cert_pem: String,
+    pub(crate) ca: StagedCa,
 }
 /// Translate a `ca_store`-sealed key (store AAD) into a passphrase
 /// `RVCA1` backup entry (backup-metadata AAD): decrypt, re-seal
@@ -155,7 +148,7 @@ async fn verify_archive(
     use relvo_crypto::Zeroizing;
 
     let namespace = super::temporary::ValidationNamespace::new(&std::env::temp_dir())?;
-    // The verifier rewraps and opens both archive keys. It needs a wrapping
+    // The verifier rewraps and opens all archive keys. It needs a wrapping
     // key, not the destination's identity. Nothing sealed under this one-use
     // OS-random key is published or returned to the caller of validate_restore.
     let ephemeral = Zeroizing::new(random_bytes_32());
@@ -202,12 +195,15 @@ impl BackupService {
         // the vacuumed dump, never from later live reads.
         let work = super::temporary::PrivateWorkDir::new(&self.staging_dir, "export")?;
         let tmp = work.database();
-        vacuum_into(&self.db, &tmp).await?;
+        if let Some(writer) = &self.snapshot {
+            writer.write(&tmp).await?;
+        } else {
+            vacuum_into(&self.db, &tmp).await?;
+        }
         let (migrations, row, system_epoch) = {
             let dump = open_existing_read_only(&tmp).await?;
             let inspect = async {
                 let migrations = inspect_open(&dump, &self.schema).await?;
-                super::retirement::require_v1_export(&dump).await?;
                 let row = ca_store::Entity::find_by_id(1)
                     .one(&dump)
                     .await
@@ -230,6 +226,15 @@ impl BackupService {
             closed?;
             result
         };
+        let master = self.target_master()?;
+        super::destinations::rewrap(
+            &tmp,
+            &master,
+            passphrase,
+            &row.cluster_epoch,
+            super::destinations::Direction::Export,
+        )
+        .await?;
         let sqlite_bytes = read_bounded_async(&tmp, MAX_BACKUP_PLAINTEXT).await?;
         work.finish()?;
         let cert_pem = row
@@ -238,28 +243,7 @@ impl BackupService {
             .filter(|pem| !pem.trim().is_empty())
             .ok_or_else(|| internal("CA material not provisioned"))?;
         let metadata = backup_metadata(&row.cluster_epoch)?;
-        let master = self.target_master()?;
-        let decode = |hex: &Option<String>| {
-            hex.as_deref()
-                .and_then(hex_decode)
-                .ok_or_else(|| internal("CA material corrupt"))
-        };
-        let rvca_pair = [
-            rewrap_stored(
-                &master,
-                passphrase,
-                &metadata,
-                &ca_store_aad(&row.cluster_epoch),
-                &decode(&row.ca_key_wrapped_hex)?,
-            )?,
-            rewrap_stored(
-                &master,
-                passphrase,
-                &metadata,
-                &ca_store_aad(&row.cluster_epoch),
-                &decode(&row.panel_key_wrapped_hex)?,
-            )?,
-        ];
+        let wrapped = super::retirement::export(&row, &master, passphrase, &metadata)?;
         let manifest = BackupManifest {
             format: BACKUP_FORMAT_VERSION,
             created_at_unix: chrono::Utc::now().timestamp(),
@@ -269,7 +253,7 @@ impl BackupService {
             db_len: u64::try_from(sqlite_bytes.len()).unwrap_or(u64::MAX),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
         };
-        let container = assemble_container(&manifest, &sqlite_bytes, &rvca_pair, &cert_pem)?;
+        let container = assemble_container(&manifest, &sqlite_bytes, &wrapped, &cert_pem)?;
         if container.len() > MAX_BACKUP_PLAINTEXT {
             return Err(bad("database exceeds backup size limit"));
         }
@@ -310,6 +294,7 @@ impl BackupService {
         Ok(ValidateReport {
             manifest: v.manifest,
             ca_verified: true,
+            requires_offline_import: self.snapshot.is_some(),
         })
     }
     /// Dry-run restore from a file, read bounded
@@ -338,6 +323,11 @@ impl BackupService {
         passphrase: &[u8],
     ) -> Result<StageReport, ApiError> {
         let _guard = self.try_op_lock()?;
+        if self.snapshot.is_some() {
+            return Err(bad(
+                "external database restoration requires an offline import into an empty database",
+            ));
+        }
         self.refuse_if_pending()?;
         let v = self.verify(bytes, passphrase).await?;
         let db_name = format!("{STAGED_DB_PREFIX}{}.db", Uuid::new_v4().simple());
@@ -352,7 +342,7 @@ impl BackupService {
             e
         };
         atomic_write_0600(&staged_db, &v.sqlite).map_err(cleanup)?;
-        atomic_write_0600(&staged_ca, &assemble_staged_ca(&v)).map_err(cleanup)?;
+        atomic_write_0600(&staged_ca, &assemble_staged_ca(&v.ca)).map_err(cleanup)?;
         let marker = PendingRestore {
             format: BACKUP_FORMAT_VERSION,
             staged_db_file: db_name,
@@ -371,6 +361,7 @@ impl BackupService {
             validation: ValidateReport {
                 manifest: v.manifest,
                 ca_verified: true,
+                requires_offline_import: false,
             },
         })
     }

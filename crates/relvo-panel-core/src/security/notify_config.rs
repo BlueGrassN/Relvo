@@ -19,11 +19,9 @@
 //!   redirects and proxies, so a 3xx cannot bounce the request to
 //!   an internal target.
 //!
-//! Residual HTTP risk: a public hostname that *resolves* to a private
-//! address (DNS rebinding) is not re-validated after resolution.
-//! That is accepted for operator-trusted destinations and is why
-//! the writer side stays admin-only; pinning resolved addresses is
-//! future hardening, not done here.
+//! The production HTTP resolver validates every DNS answer and passes
+//! exactly those addresses to the dialer. Empty, oversized or mixed
+//! private/public answer sets fail closed.
 //!
 //! SMTP requires a TLS relay. Check DNS answers before dialing and
 //! authenticate the original relay host. The HTTP loopback exception
@@ -283,27 +281,7 @@ impl AlertConfig {
 /// IPv6 unique-local / documentation ranges reqwest would dial.
 #[must_use]
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40)
-        }
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || ((v6.segments()[0] & 0xff00) == 0x0100 && v6.segments()[1] == 0xdb8)
-        }
-    }
+    relvo_core::dns::is_ssrf_forbidden_ip(&ip, false)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -340,6 +318,9 @@ pub fn validate_https_url(raw: &str, allow_loopback_http: bool) -> Result<(), Ap
     }
     let canon = canonical_host(host);
     if matches!(canon.as_str(), "metadata" | "metadata.google.internal") {
+        return Err(ssrf_blocked());
+    }
+    if matches!(url.port(), Some(0 | 25)) {
         return Err(ssrf_blocked());
     }
     let loopback = is_loopback_host(host);

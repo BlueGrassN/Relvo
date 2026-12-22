@@ -10,8 +10,9 @@
 //! as alerts ([`ALERT_EVENT_TYPES`]): `quota_alert` /
 //! `quota_exceeded` (billing), `node_quota_alert` /
 //! `node_quota_no_new` / `node_quota_fused` (lifecycle sweep),
-//! `route_reactivated` (lifecycle reactivation). `route.changed`
-//! is informational and is **not** alerted.
+//! `route_reactivated` and `routes_expired` (lifecycle), plus
+//! scheduled backup failures, node disconnects and failed route reports.
+//! Successful route reports and `route.changed` are informational.
 //!
 //! HTTP delivery guarantees: bounded timeout ([`ALERT_TIMEOUT_SECS`]),
 //! redirects and proxies disabled, at most [`ALERT_MAX_ATTEMPTS`]
@@ -23,21 +24,30 @@
 //! Never retry an ambiguous submission. The relay may already have
 //! accepted the message when its response was lost.
 
+mod resolver;
 mod smtp;
 
 use std::fmt;
 use std::time::Duration;
 
 use relvo_crypto::Zeroizing;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::notify_config::{ALERT_MAX_ATTEMPTS, ALERT_TIMEOUT_SECS, AlertConfig};
+use crate::backup::scheduler::status::{FAILURE_EVENT, Failure};
 use crate::error::ApiError;
 use crate::traits::PanelEvent;
 
 /// Landed panel event types that warrant an operator alert.
 pub const ALERT_EVENT_TYPES: &[&str] = &[
+    FAILURE_EVENT,
+    "node_offline",
+    "node_expired",
+    "quota_grant_expired",
+    "workspace_quota_alert",
+    "routes_expired",
+    "route.status",
     "quota_alert",
     "quota_exceeded",
     "node_quota_alert",
@@ -59,14 +69,70 @@ pub struct AlertEvent {
 }
 
 /// Map a landed [`PanelEvent`] to an alert, if its type is in
-/// [`ALERT_EVENT_TYPES`]. The payload is rendered compactly and
-/// truncated; panel payloads carry ids/counters, never secrets.
+/// [`ALERT_EVENT_TYPES`]. Project the fields for each event before
+/// rendering so newly added internal fields cannot leak into a channel.
 #[must_use]
 pub fn alert_event_from_panel(event: &PanelEvent) -> Option<AlertEvent> {
     if !ALERT_EVENT_TYPES.contains(&event.event_type.as_str()) {
         return None;
     }
-    let detail = serde_json::to_string(&event.payload).unwrap_or_default();
+    let id = |key: &str| uuid::Uuid::parse_str(event.payload.get(key)?.as_str()?).ok();
+    let detail = match event.event_type.as_str() {
+        FAILURE_EVENT => {
+            let failure: Failure = serde_json::from_value(event.payload.clone()).ok()?;
+            serde_json::to_string(&failure).ok()?
+        }
+        "node_offline" => format!("node_id={}", id("node_id")?),
+        "node_expired" => format!(
+            "node_id={} expires_at={}",
+            id("node_id")?,
+            event.payload["deadline_unix"].as_i64()?
+        ),
+        "quota_grant_expired" => format!(
+            "workspace_id={} grant_id={} expires_at={}",
+            id("workspace_id")?,
+            id("grant_id")?,
+            event.payload["deadline_unix"].as_i64()?
+        ),
+        "workspace_quota_alert" => format!(
+            "workspace_id={} usage={}%",
+            id("workspace_id")?,
+            event.payload["percent"]
+                .as_u64()
+                .filter(|n| matches!(*n, 80 | 100))?
+        ),
+        "routes_expired" => format!(
+            "count={}",
+            event.payload["count"].as_u64().filter(|n| *n > 0)?
+        ),
+        "route.status" => {
+            // Never forward agent-supplied errors, port numbers or addresses.
+            let state = i32::try_from(event.payload["sync_state"].as_i64()?).ok()?;
+            if relvo_proto::v1::SyncState::try_from(state).ok()?
+                != relvo_proto::v1::SyncState::Failed
+            {
+                return None;
+            }
+            format!(
+                "failed node_id={} route_id={} version={}",
+                id("node_id")?,
+                id("route_id")?,
+                event.payload["version"].as_u64()?
+            )
+        }
+        "route_reactivated" => format!("route_id={}", id("route_id")?),
+        "quota_alert" | "quota_exceeded" => {
+            let quota: RouteQuota = serde_json::from_value(event.payload.clone()).ok()?;
+            serde_json::to_string(&quota).ok()?
+        }
+        "node_quota_alert" | "node_quota_no_new" | "node_quota_fused" => {
+            let quota: NodeQuota = serde_json::from_value(event.payload.clone()).ok()?;
+            // The ledger can exceed u64 and emits this counter as decimal text.
+            quota.counted_quota_bytes.parse::<u128>().ok()?;
+            serde_json::to_string(&quota).ok()?
+        }
+        _ => return None,
+    };
     let detail: String = detail.chars().take(MAX_MESSAGE_CHARS).collect();
     Some(AlertEvent {
         event_type: event.event_type.clone(),
@@ -74,6 +140,29 @@ pub fn alert_event_from_panel(event: &PanelEvent) -> Option<AlertEvent> {
         message: format!("{}\n{}", event.event_type, detail),
         occurred_at_unix: event.occurred_at_unix,
     })
+}
+
+#[derive(Serialize, Deserialize)]
+struct RouteQuota {
+    route_id: uuid::Uuid,
+    traffic_used_bytes: u64,
+    traffic_limit_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic_alert_pct: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cutoff_mode: Option<crate::dto::CutoffMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant_exhausted: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overrun_bytes: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NodeQuota {
+    node_id: uuid::Uuid,
+    action: crate::dto::OverLimitAction,
+    counted_quota_bytes: String,
+    monthly_traffic_limit_bytes: u64,
 }
 
 /// Each enabled channel counts as attempted even if its configuration
@@ -91,6 +180,21 @@ impl NotifyReport {
     pub fn is_clean(&self) -> bool {
         self.errors.is_empty()
     }
+}
+
+/// Channels that accepted a notification. The caller controls how long a
+/// delivery is remembered and resets it when a destination changes.
+#[derive(Default)]
+pub struct DeliveredChannels {
+    pub telegram: bool,
+    pub webhook: bool,
+    pub smtp: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Acknowledgement {
+    Http,
+    Telegram,
 }
 
 pub struct Notifier {
@@ -129,6 +233,7 @@ impl Notifier {
             .timeout(Duration::from_secs(ALERT_TIMEOUT_SECS))
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
+            .dns_resolver(std::sync::Arc::new(resolver::AlertResolver))
             .build()
             .map_err(|_| ApiError::internal("alert client build failed"))?;
         Ok(Self { config, client })
@@ -151,23 +256,39 @@ impl Notifier {
     /// never prevents the others; failures are collected in the
     /// report (generic strings) rather than failing the caller.
     pub async fn dispatch(&self, event: &AlertEvent) -> NotifyReport {
+        self.dispatch_pending(event, &mut DeliveredChannels::default())
+            .await
+    }
+
+    /// Retry only the channels that have not yet accepted this alert.
+    pub async fn dispatch_pending(
+        &self,
+        event: &AlertEvent,
+        delivered: &mut DeliveredChannels,
+    ) -> NotifyReport {
         let mut report = NotifyReport::default();
-        if self.config.tg_enabled {
+        if self.config.tg_enabled && !delivered.telegram {
             report.telegram_attempted = true;
             if let Err(e) = self.send_telegram(event).await {
                 report.errors.push(format!("telegram: {e}"));
+            } else {
+                delivered.telegram = true;
             }
         }
-        if self.config.webhook_enabled {
+        if self.config.webhook_enabled && !delivered.webhook {
             report.webhook_attempted = true;
             if let Err(e) = self.send_webhook(event).await {
                 report.errors.push(format!("webhook: {e}"));
+            } else {
+                delivered.webhook = true;
             }
         }
-        if self.config.smtp_enabled {
+        if self.config.smtp_enabled && !delivered.smtp {
             report.smtp_attempted = true;
             if let Err(e) = self.send_smtp(event).await {
                 report.errors.push(format!("smtp: {}", e.message));
+            } else {
+                delivered.smtp = true;
             }
         }
         report
@@ -184,7 +305,8 @@ impl Notifier {
             .take(MAX_MESSAGE_CHARS)
             .collect();
         let body = serde_json::json!({ "chat_id": chat_id, "text": text });
-        self.post_json(&url, body, None).await
+        self.post_json(&url, body, None, Acknowledgement::Telegram)
+            .await
     }
 
     /// Generic webhook: JSON payload plus, when a secret is
@@ -205,7 +327,8 @@ impl Notifier {
             .as_ref()
             .filter(|secret| !secret.is_empty())
             .map(|secret| secret.as_str());
-        self.post_json(url, body, secret).await
+        self.post_json(url, body, secret, Acknowledgement::Http)
+            .await
     }
 
     /// Submit to a TLS relay authorized to accept mail from this host.
@@ -218,6 +341,7 @@ impl Notifier {
         url: &str,
         body: Value,
         bearer: Option<&str>,
+        expected: Acknowledgement,
     ) -> Result<(), ApiError> {
         let last_err = ApiError::internal("alert delivery failed");
         for attempt in 0..ALERT_MAX_ATTEMPTS {
@@ -231,9 +355,7 @@ impl Notifier {
             let sent = req.send().await;
             if let Ok(resp) = sent {
                 let status = resp.status();
-                // Bounded drain; body content is never logged.
-                let _ = read_bounded(resp).await;
-                if status.is_success() {
+                if accepted(resp, expected).await {
                     return Ok(());
                 }
                 let retryable =
@@ -249,20 +371,87 @@ impl Notifier {
     }
 }
 
-async fn read_bounded(resp: reqwest::Response) -> usize {
+#[derive(Deserialize)]
+struct TelegramAck {
+    ok: bool,
+}
+
+// Only a successful Telegram response needs a JSON acknowledgement. Generic
+// webhooks accept any 2xx, even when the bounded drain cannot finish.
+async fn accepted(resp: reqwest::Response, expected: Acknowledgement) -> bool {
+    let success = resp.status().is_success();
+    let telegram = success && matches!(expected, Acknowledgement::Telegram);
+    let body = read_bounded(resp, telegram).await;
+    if !telegram {
+        return success;
+    }
+    body.is_some_and(|bytes| {
+        // Serde can also decode a struct from a sequence. Only objects qualify.
+        bytes.trim_ascii_start().starts_with(b"{")
+            && serde_json::from_slice::<TelegramAck>(&bytes).is_ok_and(|ack| ack.ok)
+    })
+}
+
+async fn read_bounded(resp: reqwest::Response, collect: bool) -> Option<Vec<u8>> {
     use futures_util::StreamExt as _;
-    let mut total: usize = 0;
+    let mut remaining = MAX_RESPONSE_BYTES;
+    let mut body = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(bytes) => {
-                total += bytes.len();
-                if total > MAX_RESPONSE_BYTES {
-                    break;
-                }
-            }
-            Err(_) => break,
+        let bytes = chunk.ok()?;
+        remaining = remaining.checked_sub(bytes.len())?;
+        if collect {
+            body.extend_from_slice(&bytes);
         }
     }
-    total
+    Some(body)
+}
+
+#[cfg(test)]
+mod acknowledgement_tests {
+    use super::{
+        Acknowledgement::{Http, Telegram},
+        MAX_RESPONSE_BYTES, accepted,
+    };
+
+    fn response(status: u16, body: &[u8]) -> reqwest::Response {
+        http::Response::builder()
+            .status(status)
+            .body(body.to_vec())
+            .unwrap()
+            .into()
+    }
+
+    #[tokio::test]
+    async fn telegram_requires_an_explicit_success() {
+        let ok = br#"{"ok":true,"result":{"message_id":7}}"#;
+        assert!(accepted(response(200, ok), Telegram).await);
+        assert!(!accepted(response(503, ok), Telegram).await);
+        for body in [
+            r#"{"ok":false}"#,
+            r#"{"ok":"true"}"#,
+            r#"{"ok":false,"ok":true}"#,
+            "[true]",
+            r#"{"result":{"ok":true}}"#,
+            "{}",
+            "null",
+            "",
+            r#"{"ok":true"#,
+        ] {
+            assert!(!accepted(response(200, body.as_bytes()), Telegram).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_body_and_webhook_status_are_independent() {
+        let mut padded = br#"{"ok":true}"#.to_vec();
+        padded.resize(MAX_RESPONSE_BYTES, b' ');
+        assert!(accepted(response(200, &padded), Telegram).await);
+        padded.push(b' ');
+        assert!(!accepted(response(200, &padded), Telegram).await);
+        assert!(accepted(response(200, &padded), Http).await);
+        assert!(accepted(response(200, br#"{"ok":false}"#), Http).await);
+        assert!(accepted(response(204, b""), Http).await);
+        assert!(!accepted(response(503, b""), Http).await);
+    }
 }

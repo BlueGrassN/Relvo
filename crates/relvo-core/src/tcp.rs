@@ -3,13 +3,12 @@
 #[cfg(target_os = "linux")]
 mod backpressure;
 mod dial;
+mod inspection;
 mod selection;
 pub use selection::{DIRECT_TARGETS, DirectTargets, MAX_DIRECT_TARGETS};
 pub mod pacing;
 mod relay;
 mod udp_tunnel;
-mod weighted;
-pub use weighted::WeightedExits;
 
 use pacing::RateBuckets;
 
@@ -38,7 +37,6 @@ use uuid::Uuid;
 const HEADER_TIMEOUT: Duration = Duration::from_secs(3);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 const CANCEL_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
-const MAX_TUNNEL_HOPS: usize = 3;
 /// Live gauge ownership follows the connection future, including an abort
 /// or unwind between admission, dialing and the end of the relay.
 struct ConnectionGauge<'a>(&'a RuleMetrics);
@@ -68,11 +66,8 @@ struct DialOutcome {
 pub struct TcpConfig {
     pub rule_id: Uuid,
     pub proxy_mode: ProxyProtoMode,
-    /// Outbound Proxy Protocol header written to a DIRECT upstream before
-    /// any payload (`Off` = none). Tunnel dials fail closed when this is
-    /// not `Off`: tunnel egress metadata wiring is a later protocol
-    /// slice, and silently dropping the header would break the target's
-    /// expectations. `AutoAccept` (an inbound-only mode) encodes as v2.
+    /// Send v1 or v2 before any upstream payload. An authenticated tunnel
+    /// transports only the verified client address to an opted-in egress.
     pub outbound_proxy_mode: ProxyProtoMode,
     pub trusted_proxies: Vec<IpNet>,
     pub peek: PeekPolicy,
@@ -141,8 +136,7 @@ pub struct TcpModule {
     pub dns: Arc<DnsResolver>,
     pub transports: Arc<TransportRegistry>,
     pub pipes: Arc<PipePool>,
-    /// Optional route-matcher injection point (e.g. Pro TLS-SNI
-    /// matcher). Consulted in `handle` after the pre-dial peek has
+    /// Optional route matcher. Consulted in `handle` after the pre-dial peek has
     /// populated `ConnectionContext::sni`, before the static route is
     /// selected: `None` (default) leaves routing unchanged; `Some`
     /// returning the current rule (or no rule) confirms the static
@@ -267,6 +261,46 @@ impl TcpModule {
         Ok(())
     }
 
+    async fn inspect_prefix(
+        &self,
+        client: &mut TcpStream,
+        ctx: &mut ConnectionContext,
+        mut prefix: Bytes,
+        hello: Option<(Bytes, String)>,
+    ) -> Result<Bytes, CoreError> {
+        let cfg = &self.config;
+        if let Some((bytes, name)) = hello {
+            // Only the exact-SNI dispatcher can supply a prefetched ClientHello.
+            // The selected handler still enforces its own policy before dialing.
+            if cfg.proxy_mode != ProxyProtoMode::Off || cfg.sni_policy.is_none() {
+                return Err(CoreError::PolicyDenied("invalid shared SNI handler".into()));
+            }
+            prefix = bytes;
+            ctx.sni = Some(name);
+        } else if cfg.peek.require_tls || cfg.peek_for_sni || cfg.sni_policy.is_some() {
+            (prefix, ctx.sni) = inspect(
+                &mut *client,
+                prefix,
+                &cfg.peek,
+                true,
+                cfg.sni_policy.is_some() || cfg.peek.reject_empty_sni,
+                cfg.peek_timeout(),
+            )
+            .await?;
+        }
+        if let Some(policy) = &cfg.sni_policy
+            && !ctx.sni.as_deref().is_some_and(|name| policy.permits(name))
+        {
+            return Err(CoreError::PolicyDenied("TLS SNI mismatch".to_owned()));
+        }
+        if let Some(inspector) = self.interceptor.inspector() {
+            prefix =
+                inspection::preflight(inspector, ctx, &mut *client, prefix, cfg.peek_timeout())
+                    .await?;
+        }
+        Ok(prefix)
+    }
+
     async fn handle(
         &self,
         mut client: TcpStream,
@@ -283,7 +317,11 @@ impl TcpModule {
             .map_err(|error| CoreError::PolicyDenied(error.to_string()))?;
         let mut ctx = ConnectionContext {
             peer_addr: peer,
-            local_addr: client.local_addr()?,
+            local_addr: if let Some(adapter) = self.interceptor.listener() {
+                adapter.local_tcp(&client)?
+            } else {
+                client.local_addr()?
+            },
             rule_id: Some(rule),
             client_addr: proxy.client_addr.unwrap_or(peer).ip().to_canonical(),
             protocol: Protocol::Tcp,
@@ -291,65 +329,63 @@ impl TcpModule {
             pro_extensions: HashMap::new(),
         };
         // Admission uses the authenticated source for the selected rule.
-        let _permit = self.interceptor.check_and_acquire(&ctx, None).await?;
-        let source_addr = proxy.client_addr.unwrap_or(peer);
-        let mut prefix = proxy.leftover;
-        if let Some((bytes, name)) = hello {
-            // Only the exact-SNI dispatcher can supply a prefetched ClientHello.
-            // The selected handler still enforces its own policy before dialing.
-            if mode != ProxyProtoMode::Off || cfg.sni_policy.is_none() {
-                return Err(CoreError::PolicyDenied("invalid shared SNI handler".into()));
+        let permit = self.interceptor.check_and_acquire(&ctx, None).await?;
+        let termination = permit.termination();
+        let run = async {
+            let source_addr = proxy.client_addr.unwrap_or(peer);
+            let prefix = self
+                .inspect_prefix(&mut client, &mut ctx, proxy.leftover, hello)
+                .await?;
+            self.check_route_matcher(&ctx, rule)?;
+            if let Some(pool) = &cfg.direct_targets {
+                let _gauge = cfg.metrics.as_deref().map(ConnectionGauge::track);
+                let upstream = self
+                    .dial_candidates(pool, &mut ctx, source_addr, dial)
+                    .await?;
+                self.relay_direct(client, upstream, prefix).await?;
+                return Ok(());
             }
-            prefix = bytes;
-            ctx.sni = Some(name);
-        } else if cfg.peek.require_tls || cfg.peek_for_sni || cfg.sni_policy.is_some() {
-            (prefix, ctx.sni) = inspect(
-                &mut client,
-                prefix,
-                &cfg.peek,
-                true,
-                cfg.sni_policy.is_some(),
-                cfg.peek_timeout(),
-            )
-            .await?;
-        }
-        if let Some(policy) = &cfg.sni_policy
-            && !ctx.sni.as_deref().is_some_and(|name| policy.permits(name))
-        {
-            return Err(CoreError::PolicyDenied("TLS SNI mismatch".to_owned()));
-        }
-        self.check_route_matcher(&ctx, rule)?;
-        if let Some(pool) = &cfg.direct_targets {
+            let mut route = self.selector.select_route(rule, &ctx).await?;
+            if let Some(adapter) = self.interceptor.listener() {
+                if !route.hops.is_empty() || route.rule_id != rule {
+                    return Err(CoreError::RouteNotFound(rule));
+                }
+                if let Some(target) = route.target.as_mut() {
+                    target.port = adapter.target_port(ctx.local_addr, target.port)?;
+                }
+            }
+            let Some(target) = route.target.as_ref().filter(|_| route.rule_id == rule) else {
+                return Err(CoreError::RouteNotFound(rule));
+            };
             let _gauge = cfg.metrics.as_deref().map(ConnectionGauge::track);
-            let upstream = self
-                .dial_candidates(pool, &mut ctx, source_addr, dial)
-                .await?;
-            self.relay_direct(client, upstream, prefix).await?;
-            return Ok(());
-        }
-        let route = self.selector.select_route(rule, &ctx).await?;
-        let Some(target) = route.target.as_ref().filter(|_| route.rule_id == rule) else {
-            return Err(CoreError::RouteNotFound(rule));
+            let dial = dial.insert(DialOutcome {
+                endpoint: format!("{}:{}", target.host, target.port),
+                rtt_ms: None,
+                reporting: None,
+            });
+            let dial_started = Instant::now();
+            if route.hops.is_empty() {
+                let upstream = self.dial_direct(target, source_addr, ctx.local_addr).await;
+                dial.rtt_ms = u32::try_from(dial_started.elapsed().as_millis()).ok();
+                self.relay_direct(client, upstream?, prefix).await?;
+            } else {
+                let upstream = self.dial_tunnel(&route, target, source_addr).await;
+                dial.rtt_ms = u32::try_from(dial_started.elapsed().as_millis()).ok();
+                let (stream, _session) = upstream?;
+                self.relay_buffered(client.split(), tokio::io::split(stream), prefix)
+                    .await?;
+            }
+            Ok(())
         };
-        let _gauge = cfg.metrics.as_deref().map(ConnectionGauge::track);
-        let dial = dial.insert(DialOutcome {
-            endpoint: format!("{}:{}", target.host, target.port),
-            rtt_ms: None,
-            reporting: None,
-        });
-        let dial_started = Instant::now();
-        if route.hops.is_empty() {
-            let upstream = self.dial_direct(target, source_addr, ctx.local_addr).await;
-            dial.rtt_ms = u32::try_from(dial_started.elapsed().as_millis()).ok();
-            self.relay_direct(client, upstream?, prefix).await?;
+        if let Some(signal) = termination {
+            tokio::select! {
+                biased;
+                () = signal.cancelled() => Err(CoreError::PolicyDenied("flow authorization ended".into())),
+                result = run => result,
+            }
         } else {
-            let upstream = self.dial_tunnel(&route, target).await;
-            dial.rtt_ms = u32::try_from(dial_started.elapsed().as_millis()).ok();
-            let (stream, _session) = upstream?;
-            self.relay_buffered(client.split(), tokio::io::split(stream), prefix)
-                .await?;
+            run.await
         }
-        Ok(())
     }
 }
 

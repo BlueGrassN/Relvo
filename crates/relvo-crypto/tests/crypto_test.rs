@@ -1048,3 +1048,62 @@ fn test_certificate_expiry_unix_matches_lifetime() {
     assert!(!needs_renewal(leaf.certificate_der(), now, Duration::days(1)).unwrap());
     assert!(needs_renewal(leaf.certificate_der(), now, Duration::days(31)).unwrap());
 }
+
+#[test]
+fn enrolled_transports_share_deadlines_but_never_bootstrap_exemptions() {
+    use relvo_crypto::ca::MtlsConnectivity;
+
+    let now = Utc::now();
+    let earlier = now - Duration::days(31);
+    let root = RootCa::generate("test issuer", earlier).unwrap();
+    let old = root.issue_node(NODE, &[], &[], earlier).unwrap();
+    let valid = root.issue_node(NODE, &[], &[], now).unwrap();
+    let client = root.issue_node(PEER, &[], &[], now).unwrap();
+    let panel = ed25519::generate_keypair().unwrap();
+    let crl = Arc::new(CrlVerifier::new(panel.verifying_key()));
+    let local = MtlsConnectivity::default();
+    let control = local.policy(crl.clone());
+    control.set_allow_unseeded_crl(true);
+    let data = local.policy(crl.clone());
+    let unrelated = MtlsPeerPolicy::new(crl.clone());
+    let connect = |leaf, policy| {
+        handshake(
+            &root.certificate_pem(),
+            leaf,
+            &client,
+            node_dns_name(NODE),
+            policy,
+        )
+    };
+
+    connect(&valid, &control).unwrap();
+    assert!(connect(&valid, &data).is_err());
+    crl.update(&CrlSnapshot::sign(&panel, 0, crl_now(), &[]).unwrap())
+        .unwrap();
+    let expiry = now.timestamp() + 600;
+    local.set_connected(false, None, expiry);
+    connect(&old, &data).unwrap();
+    let next = local.policy(crl.clone());
+    connect(&old, &next).unwrap();
+    assert!(connect(&old, &unrelated).is_err());
+    local.set_connected(true, None, expiry);
+    for policy in [&control, &data, &next] {
+        assert!(connect(&old, policy).is_err());
+        connect(&valid, policy).unwrap();
+    }
+    local.set_connected(false, Some(0), expiry);
+    local.set_connected(false, Some(600), expiry);
+    assert!(connect(&old, &data).is_err());
+    local.set_connected(true, None, expiry);
+    local.set_connected(false, None, crl_now() - 1);
+    assert!(connect(&old, &data).is_err());
+    local.set_connected(true, None, expiry);
+    local.set_connected(false, None, expiry);
+    let serial = certificate_serial_hex(valid.certificate_der().as_ref()).unwrap();
+    crl.update(&CrlSnapshot::sign(&panel, 1, crl_now(), &[serial]).unwrap())
+        .unwrap();
+    assert!(matches!(
+        connect(&valid, &data),
+        Err(TlsError::InvalidCertificate(CertificateError::Revoked))
+    ));
+}

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { MAX_HOPS } from '../routeForm';
+import { MAX_HOPS, hopAuthority } from '../routeForm';
 import { validAddress, validId, type NamedPath } from './inventory';
 
 const LIMIT = 100;
@@ -14,16 +14,17 @@ const record = z.strictObject({
     // Preserve a well-formed extension even if this browser currently
     // lacks its provider. inventoryIssue checks live listener admission.
     transport: z.string().regex(/^[a-z][a-z0-9_]{0,31}$/),
-    endpoint: z.string().refine(validAddress),
+    endpoint: z.string(),
     automatic: z.boolean(),
-  })).min(1).max(MAX_HOPS),
+  }).refine(leg => validAddress(hopAuthority(leg.endpoint, leg.transport))
+    && (leg.transport !== 'cdn_wss' || !leg.automatic))).min(1).max(255),
 });
 const templates = z.array(record).max(LIMIT).refine(paths =>
   new Set(paths.map(path => path.name.toLowerCase())).size === paths.length,
 );
 
-export function parsePaths(value: unknown): NamedPath[] {
-  return templates.parse(value);
+export function parsePaths(value: unknown, maxHops = MAX_HOPS): NamedPath[] {
+  return templates.refine(paths => paths.every(path => path.legs.length <= maxHops)).parse(value);
 }
 
 export function catalogScope(userId?: string, workspaceId?: string): string | null {

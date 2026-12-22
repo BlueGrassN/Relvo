@@ -1,9 +1,9 @@
-//! The encrypted v1 archive carries both historical ownership and the live
+//! The encrypted v2 archive carries both historical ownership and the live
 //! batch receipt. An offline report can arrive after activation under a new CA epoch.
 use super::*;
 use chrono::SubsecRound;
 use relvo_panel_core::entity::{
-    late_traffic_delta, node_traffic_rollup, retired_leg, retired_route, route,
+    late_traffic_delta, node_traffic_rollup, retired_leg, retired_route, route, route_rate_snapshot,
 };
 use relvo_panel_core::services::billing::{BillingService, IngestBatch, IngestItem};
 use serde_json::json;
@@ -25,11 +25,31 @@ async fn seed(fx: &Fixture) -> (IngestBatch, retired_leg::Model) {
     let old_exit = seed_node(fx, "old-exit").await;
     let id = Uuid::new_v4();
     let now = chrono::Utc::now().trunc_subsecs(6);
+    for (effective_from, reference) in [(0, None), (1, Some("renewed"))] {
+        route_rate_snapshot::ActiveModel {
+            route_id: Set(id),
+            workspace_id: Set(fx.workspace_id),
+            effective_from: Set(effective_from),
+            rate_from: Set(0),
+            external_ref: Set(reference.map(str::to_owned)),
+            billing_direction: Set("both_sum".into()),
+            applied_multiplier_bps: Set(15_000),
+            applied_overhead_bps: Set(10_000),
+        }
+        .insert(&fx.db)
+        .await
+        .unwrap();
+    }
     let leg = retired_leg::ActiveModel {
         route_id: Set(id),
         node_id: Set(old_exit),
         leg_role: Set("egress".into()),
+        group_id: Set(Some(Uuid::new_v4())),
         workspace_id: Set(fx.workspace_id),
+        previous_groups: Set(Some(serde_json::json!({
+            "since": 1_735_689_600_i64,
+            "closed": [{"since":0,"until":"2025-01-01T00:00:00Z","group":Uuid::new_v4()}]
+        }))),
         replaced_at: Set(now),
     }
     .insert(&fx.db)
@@ -80,6 +100,15 @@ async fn check(db: &DatabaseConnection, batch: &IngestBatch, workspace: Uuid, co
         .unwrap()
         .unwrap();
     assert_eq!(owner.workspace_id, workspace);
+    for (effective_from, reference) in [(0, None), (1, Some("renewed"))] {
+        let snapshot = route_rate_snapshot::Entity::find_by_id((id, effective_from))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.rate_from, 0);
+        assert_eq!(snapshot.external_ref.as_deref(), reference);
+    }
     assert_eq!(
         owner.reporters,
         json!({"ingress":[batch.node_id],"relay":[],"egress":[]})
@@ -89,7 +118,8 @@ async fn check(db: &DatabaseConnection, batch: &IngestBatch, workspace: Uuid, co
     for item in rows {
         assert_eq!((item.node_id, item.route_id), (batch.node_id, id));
         assert_eq!(item.billed_bytes, 30);
-        assert_eq!(item.applied_multiplier_bps, 15_000);
+        assert_eq!(item.applied_multiplier_bps, Some(15_000));
+        assert!(item.rate_segments.is_none());
     }
     let rollups = node_traffic_rollup::Entity::find().all(db).await.unwrap();
     let daily = rollups.iter().find(|row| row.bucket_type == "day").unwrap();

@@ -3,20 +3,23 @@ import { ArrowRight, Gauge, LoaderCircle, Play, RefreshCw, Route } from 'lucide-
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
+import { useRoutePathOptions } from '../../../app/plugins';
 import { usePanelEvents } from '../../../app/PanelEvents';
 import { canOpenPage } from '../../../app/pageAccess';
 import { FormField } from '../../../components/shared/FormField';
 import { useSession, type SessionContextValue } from '../../auth/useSession';
 import { diagApi, type DiagProgressEventDto } from './api';
-import { loadEdges, type Edge } from './edges';
+import type { Measurement } from './resultExtension';
+import { edgeTransport, loadEdges } from './edges';
 import { newId } from './Forms';
 
-function useEdges(me: SessionContextValue['me']) {
+function useEdges(me: SessionContextValue['me'], whole: boolean) {
   const { subscribe } = usePanelEvents();
+  const { maxHops, pathEditor } = useRoutePathOptions();
   const workspace = me?.tenant_id ?? '';
   const query = useQuery({
-    queryKey: ['routes', 'measurement', workspace, me?.user_id],
-    queryFn: ({ signal }) => loadEdges(workspace, signal),
+    queryKey: ['routes', 'measurement', workspace, me?.user_id, maxHops, whole],
+    queryFn: ({ signal }) => loadEdges(workspace, signal, maxHops, whole, pathEditor?.hop?.measurementOptions),
     enabled: Boolean(workspace && me?.user_id),
     gcTime: 0, retry: false, refetchInterval: 30_000,
   });
@@ -36,7 +39,7 @@ function useEdges(me: SessionContextValue['me']) {
 }
 
 interface Props {
-  onStart: (id: string, edge: Edge) => void;
+  onStart: (measurement: Measurement) => void;
   onSubmitTask: (taskId: string, response: DiagProgressEventDto) => void;
   onError: (error: unknown, id: string) => void;
   pending: boolean;
@@ -45,12 +48,19 @@ interface Props {
 export function ThroughputSection({ onStart, onSubmitTask, onError, pending }: Props) {
   const { t } = useTranslation('diag');
   const { me } = useSession();
-  const query = useEdges(me);
+  const [whole, setWhole] = useState(false);
+  const query = useEdges(me, whole);
   const edges = query.isSuccess ? query.data : [];
   const [source, chooseSource] = useState('');
   const [target, chooseTarget] = useState('');
   const [path, choosePath] = useState('');
-  const [seconds, setSeconds] = useState('10');
+  const [seconds, setSeconds] = useState('15');
+  const [protocol, setProtocol] = useState<'tcp' | 'udp'>('tcp');
+  const [streams, setStreams] = useState('1');
+  const [maxBytes, setMaxBytes] = useState('67108864');
+  const [bandwidth, setBandwidth] = useState('');
+  const valid = (text: string, min: number, max: number) => /^\d+$/.test(text) && Number(text) >= min && Number(text) <= max;
+  const validLimits = valid(maxBytes, 1024, 268435456) && (!bandwidth || valid(bandwidth, 8192, 10000000000));
   const [stale, setStale] = useState(false);
   const sources = new Map(edges.map(e => [e.source.id, e.source.name]));
   const from = source || (sources.size === 1 ? edges[0].source.id : '');
@@ -68,14 +78,19 @@ export function ThroughputSection({ onStart, onSubmitTask, onError, pending }: P
     choosePath('');
     setStale(false);
   };
+  const blockedUdp = protocol === 'udp' && selected?.via;
   const submit = async () => {
-    if (!selected || pending || query.isFetching) return;
+    if (!selected || blockedUdp || pending || query.isFetching || !validLimits) return;
     const edge = selected;
     const id = newId();
-    onStart(id, edge);
+    const parameters = {
+      task_id: id, duration_secs: Number(seconds), protocol, streams: protocol === 'udp' ? 1 : Number(streams),
+      max_bytes: Number(maxBytes), ...(bandwidth ? { bandwidth_bps: Number(bandwidth) } : {}),
+    };
+    onStart({ edge, parameters });
     try {
       const fresh = await query.refetch({ throwOnError: true });
-      if (!fresh.data?.some(e => e.key === edge.key)) {
+      if (!fresh.data?.some(e => e.key === edge.key && e.path?.ruleId === edge.path?.ruleId)) {
         chooseSource(edge.source.id);
         chooseTarget(edge.target.id);
         choosePath(edge.key);
@@ -83,20 +98,27 @@ export function ThroughputSection({ onStart, onSubmitTask, onError, pending }: P
         onError(null, id);
         return;
       }
-      const receipt = await diagApi.triggerThroughput(edge.source.id, {
-        task_id: id, target_node_id: edge.target.id,
-        scheme: edge.scheme, endpoint: edge.endpoint,
-        duration_secs: Number(seconds), streams: 1,
-        via_endpoint: '', server_name: '', pinned_spki_sha256: '',
-      });
+      const receipt = edge.path
+        ? await diagApi.triggerPathThroughput(edge.source.id, { ...parameters, rule_id: edge.path.ruleId })
+        : await diagApi.triggerThroughput(edge.source.id, {
+          ...parameters, target_node_id: edge.target.id, scheme: edge.scheme, endpoint: edge.endpoint,
+          via_endpoint: '', server_name: '', pinned_spki_sha256: '',
+        });
       onSubmitTask(id, receipt);
     } catch (error) {
       onError(error, id);
     }
   };
   return <div className="net-test">
+    <FormField id="diag-mode" label={t('throughput.scope')}>
+      <select id="diag-mode" className="rv-field" value={whole ? 'path' : 'edge'} disabled={pending}
+        onChange={e => { setWhole(e.currentTarget.value === 'path'); reset(''); }}>
+        <option value="edge">{t('throughput.edge')}</option>
+        <option value="path">{t('throughput.whole')}</option>
+      </select>
+    </FormField>
     <div className="net-test-intro">
-      <p>{t('throughput.available')}</p>
+      <p>{t(whole ? 'throughput.fullPath' : 'throughput.available')}</p>
       <button type="button" className="rv-btn" id="diag-refresh" disabled={query.isFetching || pending}
         onClick={() => void query.refetch()}>
         <RefreshCw aria-hidden size={14} className={query.isFetching ? 'animate-spin' : ''} />
@@ -121,7 +143,7 @@ export function ThroughputSection({ onStart, onSubmitTask, onError, pending }: P
             {[...sources].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
         </FormField>
-        <FormField id="diag-node" label={t('fields.node')}>
+        <FormField id="diag-node" label={t(outgoing.some(e => e.observed) ? 'throughput.destination' : 'fields.node')}>
           <select className="rv-field" id="diag-node" disabled={pending || !targets.size}
             value={targets.has(to) ? to : ''} onChange={e => reset(from, e.target.value)}>
             <option value="" disabled>{t('throughput.receiver')}</option>
@@ -133,12 +155,13 @@ export function ThroughputSection({ onStart, onSubmitTask, onError, pending }: P
             <select className="rv-field" id="diag-path" disabled={pending}
               value={selected?.key ?? ''} onChange={e => { choosePath(e.target.value); setStale(false); }}>
               <option value="" disabled>{t('throughput.selectPath')}</option>
-              {paths.map(e => <option value={e.key} key={e.key}>{e.scheme.toUpperCase()} · {e.endpoint}</option>)}
+              {paths.map(e => <option value={e.key} key={e.key}>{edgeTransport(e)} · {e.endpoint}</option>)}
             </select>
           </FormField>
         </div>}
         {selected && <div key={selected.key} className="net-test-edge net-test-wide rv-enter" aria-live="polite">
-          <span className="rv-badge">{selected.scheme.toUpperCase()}</span>
+          <span className="rv-badge">{edgeTransport(selected)}</span>
+          {selected.path && <span>{t('throughput.signed', { id: selected.path.ruleId })}</span>}
           <output id="diag-endpoint" className="font-mono" aria-label={t('fields.endpoint')}>{selected.endpoint}</output>
         </div>}
         <div className="net-test-wide">
@@ -149,8 +172,31 @@ export function ThroughputSection({ onStart, onSubmitTask, onError, pending }: P
             </select>
           </FormField>
         </div>
+        <FormField id="diag-protocol" label={t('throughput.protocol')}>
+          <select className="rv-field" id="diag-protocol" disabled={pending} value={protocol}
+            onChange={e => setProtocol(e.currentTarget.value === 'udp' ? 'udp' : 'tcp')}>
+            <option value="tcp">TCP</option>
+            <option value="udp" disabled={selected?.via}>UDP</option>
+          </select>
+        </FormField>
+        <FormField id="diag-streams" label={t('throughput.streams')}>
+          <select className="rv-field" id="diag-streams" disabled={pending || protocol === 'udp'}
+            value={protocol === 'udp' ? '1' : streams} onChange={e => setStreams(e.currentTarget.value)}>
+            {Array.from({ length: 8 }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+          </select>
+        </FormField>
+        <FormField id="diag-max-bytes" label={t('throughput.limit')}>
+          <input id="diag-max-bytes" className="rv-field" disabled={pending} required inputMode="numeric"
+            value={maxBytes} onChange={e => setMaxBytes(e.currentTarget.value)} />
+        </FormField>
+        <FormField id="diag-bandwidth" label={t('throughput.rate')}>
+          <input id="diag-bandwidth" className="rv-field" disabled={pending} inputMode="numeric"
+            value={bandwidth} onChange={e => setBandwidth(e.currentTarget.value)} />
+        </FormField>
+        {selected?.via && <p className="net-test-wide" role={blockedUdp ? 'alert' : 'note'}>{t('throughput.via')}</p>}
+        {!validLimits && <p className="net-test-wide text-danger" role="alert">{t('throughput.limits')}</p>}
         <aside className="net-test-wide net-note"><Gauge size={16} aria-hidden />{t('guard.adminOnlyNote')}</aside>
-        <button type="submit" className="rv-btn rv-primary" disabled={pending || query.isFetching || !selected} aria-busy={pending}>
+        <button type="submit" className="rv-btn rv-primary" disabled={pending || query.isFetching || !selected || blockedUdp || !validLimits} aria-busy={pending}>
           {pending ? <LoaderCircle aria-hidden className="animate-spin" /> : <Play aria-hidden />}
           {t(pending ? 'throughput.running' : 'throughput.start')}
         </button>

@@ -1,38 +1,42 @@
-//! Placement of a single externally authorized hop. Only an installed
-//! grant source may turn its opaque commitment into a signed snapshot.
-use std::net::SocketAddr;
-
-use chrono::Utc;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, Set,
-};
+//! Guard externally managed assignments against ordinary CRUD. Extensions
+//! prepare their own policy, while the panel owns port locks, storage layout,
+//! node invalidation and publication after commit.
+use sea_orm::{DatabaseConnection, DatabaseTransaction};
 use uuid::Uuid;
 
 use super::{RouteService, helpers, model::input_from_create, ports};
 use crate::{
     dto::{
-        enums::{NodeOrigin, Protocol},
+        enums::{NodeOrigin, RouteLifecycleState},
         route::RouteCreateRequest,
-        route_parts::HopDto,
     },
-    entity::{node, node_group, node_group_member, route, workspace},
+    entity::{node, route},
     error::ApiError,
-    services::quota::{QuotaService, begin_immediate, conflict, map_db},
+    services::quota::{begin_immediate, conflict},
 };
 
-/// A route with a remote identity must never be editable through ordinary
-/// route CRUD, even if a caller removes all the hops in a single patch.
+/// A route with externally managed credentials must never be editable
+/// through ordinary CRUD, even if a caller removes all hops in one patch.
 pub fn ordinary(model: &route::Model) -> Result<(), ApiError> {
-    if paired(model) {
+    if managed(model) {
         return Err(conflict(
-            "use the peer agreement to withdraw or replace this route",
+            "use the owning service to change this externally managed route",
         ));
     }
     Ok(())
 }
 
-pub(crate) fn paired(model: &route::Model) -> bool {
+pub(super) fn managed(model: &route::Model) -> bool {
+    model.guard_policy_json.external_reservation.is_some()
+        || model.hops_json.as_array().is_some_and(|hops| {
+            hops.iter().any(|hop| {
+                hop["origin"] == "peer" || !hop["grant_id"].is_null() || !hop["proof"].is_null()
+            })
+        })
+}
+
+#[must_use]
+pub fn paired(model: &route::Model) -> bool {
     paired_hops(&model.hops_json)
 }
 
@@ -43,24 +47,47 @@ pub(crate) fn paired_hops(hops: &serde_json::Value) -> bool {
 
 /// Only the locally enrolled endpoint is reserved. Group membership
 /// alone never assigns a second node to an existing agreement.
-pub(super) fn dedicated_node(model: &route::Model) -> Result<Option<Uuid>, ApiError> {
+pub fn dedicated_node(model: &route::Model) -> Result<Option<Uuid>, ApiError> {
     if !paired(model) || withdrawn(model) {
         return Ok(None);
     }
-    if let Some(id) = model.pinned_ingress_node_id {
-        return Ok(Some(id));
-    }
-    serde_json::from_value::<Uuid>(model.hops_json[0]["node_id"].clone())
-        .map(Some)
-        .map_err(|_| ApiError::internal("invalid peer placement"))
+    reporter(model).map(Some)
 }
 
-pub(crate) fn withdrawn(model: &route::Model) -> bool {
-    paired(model)
-        && model
-            .metadata
-            .as_ref()
-            .is_some_and(|m| m["withdrawn"] == true)
+pub(crate) fn reporter(model: &route::Model) -> Result<Uuid, ApiError> {
+    model
+        .guard_policy_json
+        .external_reservation
+        .as_ref()
+        .map(|r| r.reporter)
+        .filter(|id| !id.is_nil())
+        .ok_or_else(|| ApiError::internal("missing local assignment reporter"))
+}
+
+#[must_use]
+pub fn withdrawn(model: &route::Model) -> bool {
+    model
+        .guard_policy_json
+        .external_reservation
+        .as_ref()
+        .is_some_and(|r| r.released)
+}
+
+/// Keep the original reporter for late traffic after releasing its socket.
+pub fn release_reservation(row: route::Model, local: Uuid) -> Result<route::ActiveModel, ApiError> {
+    if !paired(&row) || reporter(&row)? != local {
+        return Err(conflict("external assignment changed"));
+    }
+    let mut guard = row.guard_policy_json.clone();
+    let reservation = guard
+        .external_reservation
+        .as_mut()
+        .ok_or_else(|| ApiError::internal("missing external reservation"))?;
+    reservation.released = true;
+    let mut model: route::ActiveModel = row.into();
+    model.guard_policy_json = sea_orm::Set(guard);
+    model.lifecycle_state = sea_orm::Set(RouteLifecycleState::Suspended);
+    Ok(model)
 }
 
 pub async fn begin(db: &DatabaseConnection) -> Result<DatabaseTransaction, ApiError> {
@@ -72,185 +99,94 @@ pub fn endpoint(node: &node::Model) -> Option<String> {
     crate::services::node::managed::published(&node.tunnel_endpoint)
 }
 
-/// Validate local resources using the same transaction used to persist
-/// the agreement. There is never an enrollment or status row for a peer.
-pub async fn dedicated(
+/// Lock candidates before reading reservations. A preflight must be repeated
+/// in the transaction that actually assigns the listener.
+pub async fn check_pinned_listener(
     tx: &DatabaseTransaction,
-    workspace_id: Uuid,
-    group_id: Uuid,
-    node_id: Uuid,
-    ingress: bool,
-) -> Result<node::Model, ApiError> {
-    let local = node::Entity::find_by_id(node_id)
-        .one(tx)
-        .await
-        .map_err(map_db)?
-        .filter(|n| {
-            n.origin == "local"
-                && n.peer_grant_id.is_none()
-                && matches!(n.status.as_str(), "online" | "offline")
-                && n.expires_at.is_none_or(|t| t > Utc::now())
-        })
-        .ok_or_else(|| ApiError::bad_request("expected an active local node"))?;
-    if workspace::Entity::find_by_id(workspace_id)
-        .filter(workspace::Column::Status.eq("active"))
-        .one(tx)
-        .await
-        .map_err(map_db)?
-        .is_none()
-    {
-        return Err(ApiError::bad_request("expected an active workspace"));
-    }
-    let role = if ingress { "ingress" } else { "egress" };
-    let groups = node_group_member::Entity::find()
-        .filter(node_group_member::Column::NodeId.eq(node_id))
-        .all(tx)
-        .await
-        .map_err(map_db)?;
-    if !groups.iter().any(|g| g.group_id == group_id)
-        || node_group::Entity::find_by_id(group_id)
-            .filter(node_group::Column::Role.is_in([role, "hybrid"]))
-            .one(tx)
-            .await
-            .map_err(map_db)?
-            .is_none()
-    {
-        return Err(ApiError::bad_request("node lacks the requested local role"));
-    }
-    for row in route::Entity::find().all(tx).await.map_err(map_db)? {
-        if paired(&row) {
-            if dedicated_node(&row)? == Some(node_id) {
-                return Err(conflict("choose a dedicated node without assigned routes"));
-            }
-            continue;
-        }
-        let hops = serde_json::from_value::<Vec<HopDto>>(row.hops_json)
-            .map_err(|_| ApiError::internal("invalid route placement"))?;
-        if row.pinned_ingress_node_id.map_or_else(
-            || groups.iter().any(|g| g.group_id == row.ingress_group_id),
-            |id| id == node_id,
-        ) || hops.iter().any(|h| h.node_id == node_id)
-        {
-            return Err(conflict("choose a dedicated node without assigned routes"));
-        }
-    }
-    if let Some(policy) = QuotaService::resolve_policy(tx, workspace_id).await? {
-        let allowed = if ingress {
-            &policy.allowed_ingress_group_ids
-        } else {
-            &policy.allowed_egress_group_ids
-        };
-        if !allowed.is_empty() && !allowed.contains(&group_id) {
-            return Err(ApiError::forbidden("workspace cannot use this peer group"));
-        }
-        let existing = ports::load_existing(tx).await?;
-        let (count, used) = ports::workspace_usage(&existing, workspace_id, None);
-        policy.check_counts(count, used + 1, true)?;
-    }
-    Ok(local)
-}
-
-/// Apply the actual ingress pool, reservations and socket conflict rules
-/// to the invitation as well as the final local commit.
-pub async fn check_listener(
-    tx: &DatabaseTransaction,
-    workspace_id: Uuid,
-    group_id: Uuid,
-    node_id: Uuid,
-    listen: SocketAddr,
+    request: &RouteCreateRequest,
 ) -> Result<(), ApiError> {
-    let request: RouteCreateRequest = serde_json::from_value(serde_json::json!({
-        "workspace_id":workspace_id, "ingress_group_id":group_id,
-        "pinned_ingress_node_id":node_id,"protocol":"tcp","matcher_type":"port",
-        "matcher_value":listen.port().to_string(),"listen_ip_override":listen.ip().to_string(),
-        "targets":[]
-    }))
-    .map_err(|_| ApiError::internal("invalid peer listener mapping"))?;
-    let nodes = ports::candidate_nodes(tx, group_id, Some(node_id)).await?;
-    let scope = ports::IngressScope::Pinned(node_id);
+    let group = request
+        .ingress_group_id
+        .ok_or_else(|| ApiError::bad_request("a group is required"))?;
+    let node = request
+        .pinned_ingress_node_id
+        .ok_or_else(|| ApiError::bad_request("a pinned node is required"))?;
+    let nodes = ports::candidate_nodes(tx, group, Some(node)).await?;
+    let scope = ports::IngressScope::Pinned(node);
     let existing = ports::load_listeners(tx).await?;
-    let (low, high) = ports::resolve_for_nodes(
-        &input_from_create(&request),
-        &existing,
-        None,
-        &nodes,
-        &scope,
-    )?;
+    let input = input_from_create(request);
+    let (low, high) = ports::resolve_for_nodes(&input, &existing, None, &nodes, &scope)?;
     ports::check_conflicts(
         &existing,
         None,
         &scope,
-        &listen.ip().to_canonical().to_string(),
-        Protocol::Tcp,
+        &ports::effective_ip(&request.listen_ip_override),
+        request.protocol,
         low,
         high,
     )
 }
 
-pub async fn insert(
-    tx: &DatabaseTransaction,
+/// Map an externally validated assignment without committing or publishing it.
+/// Ordinary routes must still go through the panel's save-time validation.
+pub fn assignment_record(
     id: Uuid,
     local: Uuid,
-    req: &RouteCreateRequest,
-) -> Result<route::Model, ApiError> {
-    let [hop] = req.hops.as_slice() else {
-        return Err(ApiError::bad_request("missing peer hop"));
+    request: &RouteCreateRequest,
+) -> Result<route::ActiveModel, ApiError> {
+    let [hop, tail @ ..] = request.hops.as_slice() else {
+        return Err(ApiError::bad_request("external placement required"));
     };
-    if hop.origin != NodeOrigin::Peer
-        || req.protocol != Protocol::Tcp
-        || hop.grant_id.is_none()
-        || hop.proof.is_none()
-        || req.targets.len() != 1
-        || (local != hop.node_id && req.pinned_ingress_node_id != Some(local))
+    if hop.origin == NodeOrigin::Local
+        || hop.hop_index != 0
+        || hop.grant_id.is_none_or(|id| id.is_nil())
+        || !hop
+            .proof
+            .as_ref()
+            .is_some_and(|proof| super::scalars::valid_grant_proof(proof.expose()))
+        || !(tail.is_empty()
+            || matches!(tail,[next] if request.pinned_ingress_node_id.is_none()
+            && next.origin == NodeOrigin::Local && next.node_id != hop.node_id && !next.node_id.is_nil()
+            && next.grant_id.is_none() && next.proof.is_none() && next.hop_index == 1))
+        || local.is_nil()
+        || request.pinned_ingress_node_id.unwrap_or(hop.node_id) != local
+        || request.pinned_ingress_node_id == Some(hop.node_id)
     {
-        return Err(ApiError::bad_request("invalid peer placement"));
+        return Err(ApiError::bad_request("external placement required"));
     }
-    let input = input_from_create(req);
-    let model = helpers::active_from_input(&input, id)?
-        .insert(tx)
-        .await
-        .map_err(map_db)?;
-    helpers::bump_nodes(tx, &[local]).await?;
-    helpers::insert_status_rows(tx, id, &[local]).await?;
+    let mut model = helpers::active_from_input(&input_from_create(request), id)?;
+    let sea_orm::Set(guard) = &mut model.guard_policy_json else {
+        return Err(ApiError::internal("missing assignment guard"));
+    };
+    guard.external_reservation = Some(super::model::ExternalReservation {
+        hold_id: None,
+        reporter: local,
+        released: false,
+    });
     Ok(model)
 }
 
-/// Keep the billing history when the agreement is closed. Its socket can
-/// be reused immediately, but the same agreement can never be resumed.
-pub async fn withdraw(
+/// Changes only affect a locally enrolled node. A new assignment also
+/// starts tracking the node's application status in this transaction.
+pub async fn invalidate_node(
     tx: &DatabaseTransaction,
-    id: Uuid,
     local: Uuid,
-) -> Result<Option<route::Model>, ApiError> {
+    new_rule: Option<Uuid>,
+) -> Result<(), ApiError> {
     helpers::bump_nodes(tx, &[local]).await?;
-    let Some(row) = route::Entity::find_by_id(id)
-        .one(tx)
-        .await
-        .map_err(map_db)?
-    else {
-        return Ok(None);
-    };
-    if !paired(&row) {
-        return Err(conflict("peer route was replaced"));
+    if let Some(id) = new_rule {
+        crate::services::billing::meta::ensure_billable(tx, &[id]).await?;
+        helpers::insert_status_rows(tx, id, &[local]).await?;
     }
-    let mut metadata = row.metadata.clone().unwrap_or_default();
-    if let Some(fields) = metadata.as_object_mut() {
-        fields.insert("withdrawn".to_owned(), true.into());
-    } else {
-        metadata = serde_json::json!({"withdrawn":true});
-    }
-    let mut model: route::ActiveModel = row.into();
-    model.lifecycle_state = Set(crate::dto::enums::RouteLifecycleState::Suspended);
-    model.metadata = Set(Some(metadata));
-    Ok(Some(model.update(tx).await.map_err(map_db)?))
+    Ok(())
 }
 
 impl RouteService {
-    pub async fn publish_peer(&self, model: &route::Model, actor: Option<Uuid>) {
+    pub async fn publish_assignment(&self, model: &route::Model, actor: Option<Uuid>) {
         self.finish(
             model,
             actor,
-            if withdrawn(model) {
+            if model.lifecycle_state == RouteLifecycleState::Suspended {
                 "suspended"
             } else {
                 "created"
@@ -258,4 +194,53 @@ impl RouteService {
         )
         .await;
     }
+}
+
+/// Release a managed, locally pinned single-hop route. Retain both reporters
+/// and their final accounting history, but retire the listener immediately.
+pub async fn retire_local(
+    tx: &DatabaseTransaction,
+    route_id: Uuid,
+    credential: Uuid,
+) -> Result<(), ApiError> {
+    use sea_orm::{ActiveModelTrait, Set};
+    let row = super::actions::locked_route(tx, route_id).await?;
+    let invalid = || conflict("managed route changed");
+    let local = row.pinned_ingress_node_id.ok_or_else(invalid)?;
+    let [hop] = row.hops_json.as_array().ok_or_else(invalid)?.as_slice() else {
+        return Err(invalid());
+    };
+    let decode = |field: &str| hop[field].as_str().and_then(|s| s.parse::<Uuid>().ok());
+    let next = decode("node_id").ok_or_else(invalid)?;
+    if local.is_nil()
+        || next.is_nil()
+        || local == next
+        || credential.is_nil()
+        || decode("grant_id") != Some(credential)
+        || paired(&row)
+    {
+        return Err(invalid());
+    }
+    if withdrawn(&row) {
+        return Ok(());
+    }
+    let mut guard = row.guard_policy_json.clone();
+    if guard.external_reservation.is_some() {
+        return Err(invalid());
+    }
+    guard.external_reservation = Some(super::model::ExternalReservation {
+        hold_id: None,
+        reporter: local,
+        released: true,
+    });
+    let mut active: route::ActiveModel = row.into();
+    active.guard_policy_json = Set(guard);
+    if active.lifecycle_state.as_ref() != &RouteLifecycleState::SuspendedExtension {
+        active.lifecycle_state = Set(RouteLifecycleState::Suspended);
+    }
+    active.update(tx).await?;
+    let mut nodes = [local, next];
+    nodes.sort_unstable();
+    helpers::bump_nodes(tx, &nodes).await?;
+    super::actions::reset_status_rows(tx, route_id, &nodes).await
 }

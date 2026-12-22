@@ -1,7 +1,11 @@
 //! Route and tunnel template inventory for the API export.
 use super::{
-    ApiErrorBody, ApiResponse, Path, RouteCreateRequest, RouteResponse, RouteUpdateRequest,
-    TunnelTemplateCatalog, TunnelTemplateUpdate, Uuid,
+    ApiErrorBody, ApiResponse, Path, RouteCreateRequest, RoutePreviewResponse, RouteResponse,
+    RouteUpdateRequest, TunnelTemplateCatalog, TunnelTemplateUpdate, Uuid,
+};
+use relvo_panel_core::dto::{
+    BatchRoutesRequest, BatchRoutesResponse, RouteExtendRequest, RouteNodeStatusResponse,
+    TrafficAdjustRequest,
 };
 
 #[utoipa::path(
@@ -30,17 +34,35 @@ pub fn read_templates(Path(_workspace_id): Path<Uuid>) {}
 )]
 pub fn replace_templates(Path(_workspace_id): Path<Uuid>) {}
 
-#[utoipa::path(get, path = "/api/v1/routes", responses((status = 200, description = "List routes (ApiResponse envelope)")))]
+#[utoipa::path(get, path = "/api/v1/routes",
+    params(
+        ("workspace_id" = Option<Uuid>, Query, description = "Authorized workspace, defaults to the active session"),
+        ("q" = Option<String>, Query, description = "Literal remark, external ID, matcher, destination or port, plus permitted user and workspace names"),
+        ("protocol" = Option<relvo_panel_core::dto::enums::Protocol>, Query, description = "Exact protocol"),
+        ("lifecycle_state" = Option<relvo_panel_core::dto::enums::RouteLifecycleState>, Query, description = "Exact lifecycle state"),
+        ("page" = Option<u32>, Query, description = "One-based page number"),
+        ("per_page" = Option<u32>, Query, description = "Rows per page")
+    ),
+    responses((status = 200, description = "List filtered routes in order", body=ApiResponse<relvo_panel_core::dto::envelope::PageResponse<RouteResponse>>))
+)]
 pub fn list_routes() {}
 
 #[utoipa::path(post, path = "/api/v1/routes", request_body = RouteCreateRequest, responses((status = 201, description = "Create route", body = ApiResponse<RouteResponse>)))]
 pub fn create_route() {}
 
-#[utoipa::path(post, path = "/api/v1/routes/batch", responses((status = 200, description = "Batch route operations (ApiResponse envelope)")))]
-pub fn batch_routes() {}
+#[utoipa::path(post, path = "/api/v1/routes/preview", request_body = RouteCreateRequest,
+    responses((status=200, description="Check placement without reserving a port", body=ApiResponse<RoutePreviewResponse>),
+    (status=400, description="Invalid route", body=ApiErrorBody),(status=409, description="Placement conflict", body=ApiErrorBody)))]
+pub fn preview_create() {}
 
-#[utoipa::path(get, path = "/api/v1/routes/by-ref/{external_ref}", responses((status = 200, description = "Get route by external ref", body = ApiResponse<RouteResponse>), (status = 404, description = "Not found", body = ApiErrorBody)), params(("external_ref" = String, description = "External reference"), ("workspace_id" = Uuid, Query)))]
-pub fn get_route_by_ref(Path(_external_ref): Path<String>) {}
+#[utoipa::path(post, path = "/api/v1/routes/{id}/preview", request_body = RouteUpdateRequest,
+    params(("id" = Uuid, Path, description="Existing route")),
+    responses((status=200, description="Preview a route edit and the affected nodes", body=ApiResponse<RoutePreviewResponse>),
+    (status=400, description="Invalid route", body=ApiErrorBody),(status=409, description="Revision or placement conflict", body=ApiErrorBody)))]
+pub fn preview_update(Path(_id): Path<Uuid>) {}
+
+#[utoipa::path(post, path = "/api/v1/routes/batch", request_body = BatchRoutesRequest, responses((status = 200, description = "Batch route operations (ApiResponse envelope)", body = ApiResponse<BatchRoutesResponse>)))]
+pub fn batch_routes() {}
 
 #[utoipa::path(get, path = "/api/v1/routes/{id}", responses((status = 200, description = "Get route", body = ApiResponse<RouteResponse>), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Route id")))]
 pub fn get_route(Path(_id): Path<Uuid>) {}
@@ -51,20 +73,30 @@ pub fn update_route(Path(_id): Path<Uuid>) {}
 #[utoipa::path(patch, path = "/api/v1/routes/{id}", request_body = RouteUpdateRequest, responses((status = 200, description = "Patch route", body = ApiResponse<RouteResponse>)), params(("id" = Uuid, description = "Route id")))]
 pub fn patch_route(Path(_id): Path<Uuid>) {}
 
-#[utoipa::path(delete, path = "/api/v1/routes/{id}", responses((status = 200, description = "Delete route (ApiResponse envelope)")), params(("id" = Uuid, description = "Route id")))]
+#[utoipa::path(delete, path = "/api/v1/routes/{id}", responses((status = 204, description = "Delete route")), params(("id" = Uuid, description = "Route id")))]
 pub fn delete_route(Path(_id): Path<Uuid>) {}
 
-#[utoipa::path(post, path = "/api/v1/routes/{id}/suspend", responses((status = 200, description = "Suspend route (ApiResponse envelope)")), params(("id" = Uuid, description = "Route id")))]
+#[utoipa::path(post, path = "/api/v1/routes/{id}/suspend", responses((status = 200, description = "Suspend route (ApiResponse envelope)", body = ApiResponse<RouteResponse>)), params(("id" = Uuid, description = "Route id")))]
 pub fn suspend_route(Path(_id): Path<Uuid>) {}
 
-#[utoipa::path(post, path = "/api/v1/routes/{id}/resume", responses((status = 200, description = "Resume route (ApiResponse envelope)")), params(("id" = Uuid, description = "Route id")))]
+#[utoipa::path(post, path = "/api/v1/routes/{id}/resume", responses((status = 200, description = "Resume route (ApiResponse envelope)", body = ApiResponse<RouteResponse>)), params(("id" = Uuid, description = "Route id")))]
 pub fn resume_route(Path(_id): Path<Uuid>) {}
 
-#[utoipa::path(post, path = "/api/v1/routes/{id}/traffic/adjust", responses((status = 200, description = "Adjust route traffic allowance (ApiResponse envelope)")), params(("id" = Uuid, description = "Route id")))]
+#[utoipa::path(post, path = "/api/v1/routes/{id}/traffic/adjust", request_body = TrafficAdjustRequest, responses((status = 200, description = "Adjust route traffic allowance (ApiResponse envelope)", body = ApiResponse<RouteResponse>)), params(("id" = Uuid, description = "Route id")))]
 pub fn adjust_route_traffic(Path(_id): Path<Uuid>) {}
 
-#[utoipa::path(post, path = "/api/v1/routes/{id}/extend", responses((status = 200, description = "Extend route (ApiResponse envelope)")), params(("id" = Uuid, description = "Route id")))]
+#[utoipa::path(post, path = "/api/v1/routes/{id}/extend", request_body = RouteExtendRequest, responses((status = 200, description = "Extend route (ApiResponse envelope)", body = ApiResponse<RouteResponse>)), params(("id" = Uuid, description = "Route id")))]
 pub fn extend_route(Path(_id): Path<Uuid>) {}
 
-#[utoipa::path(get, path = "/api/v1/routes/{id}/status", responses((status = 200, description = "Per-node route sync status (ApiResponse envelope)")), params(("id" = Uuid, description = "Route id")))]
+#[utoipa::path(get, path = "/api/v1/routes/{id}/status", responses((status = 200, description = "Per-node route sync status (ApiResponse envelope)", body = ApiResponse<Vec<RouteNodeStatusResponse>>)), params(("id" = Uuid, description = "Route id")))]
 pub fn route_status(Path(_id): Path<Uuid>) {}
+
+#[utoipa::path(post, path = "/api/v1/routes/batch-ops/preview",
+    request_body = relvo_panel_core::dto::ops::BatchOpsRequest,
+    responses(
+        (status = 200, description = "Read-only target, ingress or egress changes with per-rule checks", body = ApiResponse<relvo_panel_core::dto::ops::BatchOpsPreview>),
+        (status = 400, description = "Invalid batch operation", body = ApiErrorBody),
+        (status = 401, description = "Unauthenticated", body = ApiErrorBody)
+    )
+)]
+pub fn preview_batch_ops() {}

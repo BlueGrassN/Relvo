@@ -23,7 +23,6 @@ use relvo_proto::{
 use thiserror::Error;
 
 use super::canonical::{delta_snapshot_hash, full_snapshot_hash};
-use crate::config::tunnel::ASSIGNED_TRANSPORTS;
 
 /// Default freshness window for `issued_at_unix` (§4.1.1: ±300 s).
 pub const DEFAULT_MAX_SKEW_SECS: i64 = 300;
@@ -70,6 +69,100 @@ impl Default for VerifyOptions {
     }
 }
 
+fn check_transport_markers(
+    rule: &RuleSpec,
+    required: &[String],
+) -> Result<(), SnapshotVerifyError> {
+    use relvo_proto::stage::CAPABILITY;
+    if let Some(guard) = &rule.guard
+        && !guard.pro_extensions.is_empty()
+        && (guard.pro_extensions.len() > 2
+            || guard
+                .pro_extensions
+                .keys()
+                .any(|key| !required.contains(key))
+            || rule
+                .tunnel_assignment
+                .as_ref()
+                .is_some_and(|role| role.role != i32::from(relvo_proto::v1::TunnelRole::Ingress)))
+    {
+        return Err(SnapshotVerifyError::MissingTransportCapability);
+    }
+    let staged = rule.pro_extensions.contains_key(CAPABILITY);
+    if rule
+        .pro_extensions
+        .keys()
+        .any(|k| relvo_proto::stage::is_policy(k))
+        || rule
+            .hops
+            .iter()
+            .flat_map(|h| h.pro_extensions.keys())
+            .any(|key| relvo_proto::stage::is_policy(key) && (!staged || !required.contains(key)))
+    {
+        return Err(SnapshotVerifyError::MissingTransportCapability);
+    }
+    if staged && (rule.tunnel_assignment.is_none() || !required.iter().any(|s| s == CAPABILITY))
+        || rule.tunnel_assignment.is_some() && staged != relvo_proto::requires_route_stage(rule)
+    {
+        return Err(SnapshotVerifyError::MissingTransportCapability);
+    }
+    if let Some(assignment) = &rule.tunnel_assignment {
+        for (key, marker) in rule
+            .pro_extensions
+            .iter()
+            .filter(|(key, _)| relvo_proto::is_ingress_policy(key))
+        {
+            if assignment.role != i32::from(relvo_proto::v1::TunnelRole::Egress)
+                || rule.pro_extensions.len() != 1
+                || rule.hops.len() != 1
+                || marker != b"1"
+                || !required.contains(key)
+            {
+                return Err(SnapshotVerifyError::MissingTransportCapability);
+            }
+        }
+    }
+    for hop in &rule.hops {
+        // Only the runtime can attach the verified rule stage to its first dial.
+        if hop
+            .pro_extensions
+            .contains_key(relvo_proto::stage::CAPABILITY)
+        {
+            return Err(SnapshotVerifyError::MissingTransportCapability);
+        }
+        for key in hop
+            .pro_extensions
+            .keys()
+            .filter(|key| relvo_proto::is_ingress_policy(key))
+        {
+            if !(rule
+                .tunnel_assignment
+                .as_ref()
+                .is_some_and(|role| role.role == i32::from(relvo_proto::v1::TunnelRole::Ingress))
+                && rule.hops.len() == 1
+                && hop.pro_extensions.len() == 1
+                && matches!(hop.scheme.as_str(), "tls" | "wss")
+                && required.contains(key))
+            {
+                return Err(SnapshotVerifyError::MissingTransportCapability);
+            }
+        }
+        let scheme = hop.scheme.trim();
+        if relvo_proto::is_extension_scheme(scheme)
+            && !(rule.tunnel_assignment.is_some()
+                && hop.scheme == scheme
+                && hop
+                    .pro_extensions
+                    .get(scheme)
+                    .is_some_and(|version| version == b"1")
+                && required.contains(&hop.scheme))
+        {
+            return Err(SnapshotVerifyError::MissingTransportCapability);
+        }
+    }
+    Ok(())
+}
+
 fn check_required_extensions<'a>(
     required: &[String],
     known: &HashSet<String>,
@@ -104,33 +197,7 @@ fn check_required_extensions<'a>(
         {
             return Err(SnapshotVerifyError::MissingTransportCapability);
         }
-        for hop in &rule.hops {
-            if hop
-                .pro_extensions
-                .contains_key(relvo_proto::weighted::WEIGHTED_TLS)
-                && !(rule.tunnel_assignment.as_ref().is_some_and(|role| {
-                    role.role == i32::from(relvo_proto::v1::TunnelRole::Ingress)
-                }) && rule.hops.len() == 1
-                    && hop.scheme == "tls"
-                    && required
-                        .iter()
-                        .any(|key| key == relvo_proto::weighted::WEIGHTED_TLS))
-            {
-                return Err(SnapshotVerifyError::MissingTransportCapability);
-            }
-            for scheme in ASSIGNED_TRANSPORTS {
-                let declared = hop.scheme.trim() == scheme;
-                let marker = hop.pro_extensions.get(scheme);
-                if (declared || marker.is_some())
-                    && !(rule.tunnel_assignment.is_some()
-                        && hop.scheme == scheme
-                        && marker.is_some_and(|version| version == b"1")
-                        && required.iter().any(|key| key == scheme))
-                {
-                    return Err(SnapshotVerifyError::MissingTransportCapability);
-                }
-            }
-        }
+        check_transport_markers(rule, required)?;
         let extension = rule.pro_extensions.contains_key(SIGNED_GRANT_CAPABILITY);
         let presentation = rule.tunnel_assignment.is_some()
             && rule
@@ -144,7 +211,11 @@ fn check_required_extensions<'a>(
     let mut sorted: Vec<&String> = required.iter().collect();
     sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     for extension in sorted {
-        if extension != SIGNED_TUNNEL_ROLE_CAPABILITY && !known.contains(extension) {
+        if !matches!(
+            extension.as_str(),
+            SIGNED_TUNNEL_ROLE_CAPABILITY | relvo_proto::stage::CAPABILITY
+        ) && !known.contains(extension)
+        {
             return Err(SnapshotVerifyError::UnknownRequiredExtension(
                 extension.clone(),
             ));

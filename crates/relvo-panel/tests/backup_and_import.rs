@@ -423,6 +423,20 @@ fn e2e25_structured_direct_import_fixtures() {
             1,
         ),
         (
+            ImportFormat::NyanpassLegacy,
+            include_bytes!("../../relvo-panel-core/tests/import_structured/nyanpass_legacy.json")
+                .as_slice(),
+            Protocol::Tcp,
+            2,
+        ),
+        (
+            ImportFormat::Nyanpass,
+            include_bytes!("../../relvo-panel-core/tests/import_structured/nyanpass.json")
+                .as_slice(),
+            Protocol::Tcp,
+            2,
+        ),
+        (
             ImportFormat::Nyanpass,
             include_bytes!("../../relvo-panel-core/tests/import_structured/nyanpass.jsonl")
                 .as_slice(),

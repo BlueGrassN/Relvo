@@ -114,16 +114,21 @@ pub struct BatchOpParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_group_id: Option<Uuid>,
     /// `switch_ingress`: new pinned ingress node (must be a member of
-    /// the ingress group after the switch; absent = keep current).
+    /// the ingress group after the switch; absent = clear pin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_ingress_node_id: Option<Uuid>,
+    /// `switch_egress`: restrict the new fixed node to this group. A registered
+    /// path provider may also accept just a group for a provider-owned exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_group_id: Option<Uuid>,
     /// `switch_egress`: new last-hop node (must sit in an
     /// egress/hybrid group; direct routes are rejected).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_node_id: Option<Uuid>,
-    /// Optional `host:port` for a forward egress switch. When omitted, each
-    /// rule uses the new node's registered listener for its hop scheme.
-    /// A missing listener rejects the switch. Edit pinned hops individually.
+    /// Optional `host:port` or WebSocket `host:port/path` for every selected
+    /// forward egress. Otherwise use a registered listener of the same scheme.
+    /// CDN endpoints require an explicit address. Edit policy-managed, pinned
+    /// and dedicated exits on the individual rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_endpoint: Option<String>,
     /// `set_rate_limit`: absent = unchanged, `null` = clear,
@@ -161,6 +166,37 @@ pub struct BatchOpsRequest {
     pub route_ids: Vec<Uuid>,
     #[serde(default)]
     pub params: BatchOpParams,
+    /// If provided, every selected route must still match the preview.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub expected_revisions: std::collections::BTreeMap<Uuid, String>,
+}
+
+/// Preview values contain only the relevant public placement or destinations.
+/// Credentials, private hop metadata and unrelated settings are never returned.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchOpChange {
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub config_revision: String,
+    pub affected_node_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchOpPreviewItem {
+    pub index: usize,
+    pub route_id: Uuid,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change: Option<BatchOpChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ApiErrorBody>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct BatchOpsPreview {
+    pub mode: BatchMode,
+    pub op: BatchOpKind,
+    pub results: Vec<BatchOpPreviewItem>,
 }
 
 /// Per-item outcome of a batch-ops request.
@@ -299,7 +335,7 @@ pub struct RouteStatusCounts {
     pub suspended: u64,
     pub expired_suspended: u64,
     pub quota_exceeded: u64,
-    pub suspended_pro: u64,
+    pub suspended_extension: u64,
 }
 
 /// Route-node sync-state counts for the public status page.
@@ -308,6 +344,8 @@ pub struct RouteStatusCounts {
 pub struct SyncStatusCounts {
     pub total: u64,
     pub synced: u64,
+    pub received: u64,
+    pub bound: u64,
     pub pending: u64,
     pub failed: u64,
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use relvo_core::engine::{Rule, RuleManager, Runtime};
-use relvo_core::guard::GuardModule;
+use relvo_core::guard::{GuardModule, SourceIpPolicy};
 use relvo_core::metrics::RuleMetrics;
 use relvo_core::tcp::{TcpConfig, pacing::RateBuckets};
 use relvo_core::tunnel_server::{EgressPolicy, TunnelListener, TunnelPolicy, TunnelServerModule};
@@ -13,11 +13,14 @@ use relvo_core::{CoreError, ListenerConfig, ResolvedHop, TargetEndpoint, TunnelE
 use relvo_crypto::ca::{MtlsPeerPolicy, RootCa};
 use relvo_crypto::crl::{CrlSnapshot, CrlVerifier};
 use relvo_crypto::ed25519::generate_keypair;
+use relvo_proto::stage::{CAPABILITY, Stage};
+use relvo_proto::v1::OutboundProxyProto;
 use relvo_proto::v1::{
     CutoffMode, DnsPolicy, EgressRulePolicy, PortMapMode, Protocol, RouteLifecycleState,
 };
 use relvo_sys_io::PipePool;
 use relvo_transport::frame::{DEFAULT_HOP_TTL, FrameCmd, RvFrameHeader};
+use relvo_transport::proxy_proto::ProxyProtoMode;
 use relvo_transport::registry::TransportRegistry;
 use relvo_transport::tls::TlsTransportModule;
 use relvo_transport::wss::WssTransportModule;
@@ -28,7 +31,8 @@ use uuid::Uuid;
 
 use super::{BIND, HOST, dns::Dns};
 
-const RULE: Uuid = Uuid::from_u128(8);
+pub(super) const RULE: Uuid = Uuid::from_u128(8);
+const PLAN: [u8; 16] = [9; 16];
 
 pub(super) fn node(index: u8) -> Uuid {
     Uuid::from_bytes([index + 1; 16])
@@ -69,6 +73,7 @@ struct Policy {
     cmd: FrameCmd,
     port: u16,
     action: Action,
+    proxy: bool,
 }
 
 impl Policy {
@@ -84,9 +89,22 @@ impl Policy {
         assert_eq!(identity, Some(node(self.index - 1)));
         assert_eq!(frame.rule_id, RULE);
         assert_eq!(frame.cmd, self.cmd);
+        assert_eq!(
+            frame.flags,
+            if self.proxy {
+                relvo_transport::frame::FLAG_PROXY_PROTO
+            } else {
+                0
+            }
+        );
         assert_eq!(frame.target, format!("{HOST}:{}", self.port));
-        assert_eq!(frame.hop_ttl, DEFAULT_HOP_TTL - self.index);
-        assert_eq!(frame.remaining_hops.len(), usize::from(self.remaining));
+        if self.cmd == FrameCmd::UdpStream {
+            assert!(frame.plan.is_none());
+            assert_eq!(frame.hop_ttl, DEFAULT_HOP_TTL - self.index);
+        } else {
+            assert_eq!(frame.plan, Some(PLAN));
+            assert_eq!(frame.hop_ttl, self.remaining);
+        }
     }
 }
 
@@ -99,6 +117,13 @@ fn transport(cmd: FrameCmd, index: u8) -> &'static str {
 }
 
 impl TunnelPolicy for Policy {
+    fn route_stage(&self, rule: Uuid) -> Option<Stage> {
+        (rule == RULE && self.cmd != FrameCmd::UdpStream).then_some(Stage {
+            plan: PLAN,
+            remaining: self.remaining,
+        })
+    }
+
     fn allow_udp_mux(
         &self,
         scheme: &str,
@@ -158,31 +183,45 @@ async fn via(destination: SocketAddr, tasks: &mut JoinSet<()>) -> String {
     addr.to_string()
 }
 
-fn hop(index: u8, endpoint: &TunnelEndpoint) -> ResolvedHop {
+fn ingress_hop(action: Action, cmd: FrameCmd, segments: u8) -> ResolvedHop {
+    let Action::Relay(endpoint) = action else {
+        panic!("a tunnel must have a first hop");
+    };
+    let mut pro_extensions = HashMap::new();
+    if cmd == FrameCmd::UdpStream {
+        assert_eq!(segments, 1);
+    } else {
+        let stage = Stage {
+            plan: PLAN,
+            remaining: segments,
+        };
+        pro_extensions.insert(CAPABILITY.into(), stage.encode().into());
+    }
     ResolvedHop {
-        hop_index: u32::from(index - 1),
-        node_id: node(index),
-        scheme: endpoint.scheme.clone(),
-        endpoint: endpoint.endpoint.clone(),
-        via_endpoint: endpoint.via_endpoint.clone(),
-        server_name: endpoint.server_name.clone(),
+        hop_index: 0,
+        node_id: node(1),
+        scheme: endpoint.scheme,
+        endpoint: endpoint.endpoint,
+        via_endpoint: endpoint.via_endpoint,
+        server_name: endpoint.server_name,
         pinned_spki_sha256: None,
         tunnel_credential: None,
         grant: None,
-        pro_extensions: HashMap::new(),
+        pro_extensions,
     }
 }
 
-fn egress(target: TargetEndpoint) -> Action {
+fn egress(target: TargetEndpoint, mode: OutboundProxyProto) -> Action {
     Action::Egress(Box::new(EgressPolicy {
         rule: EgressRulePolicy {
             rule_id: RULE.to_string(),
+            outbound_proxy_proto: mode.into(),
             lifecycle_state: RouteLifecycleState::Active.into(),
             ..Default::default()
         },
         target,
         egress_bind_ip: None,
-        proxy: None,
+        proxy: (mode != OutboundProxyProto::Off).then_some(relvo_core::tunnel_server::ShouldSendPp),
     }))
 }
 
@@ -213,6 +252,17 @@ pub struct Chain {
 
 impl Chain {
     pub async fn start(dns: &Dns, segments: u8, cmd: FrameCmd, port: u16, blocked: bool) -> Self {
+        Self::with_proxy(dns, segments, cmd, port, blocked, OutboundProxyProto::Off).await
+    }
+
+    pub async fn with_proxy(
+        dns: &Dns,
+        segments: u8,
+        cmd: FrameCmd,
+        port: u16,
+        blocked: bool,
+        mode: OutboundProxyProto,
+    ) -> Self {
         let registry = certificates();
         let meters: Vec<_> = (0..=segments)
             .map(|_| Arc::new(RuleMetrics::default()))
@@ -225,9 +275,8 @@ impl Chain {
             // The namespace fixture uses a LAN-gated benchmark address.
             allow_private_lan: true,
         };
-        let mut action = egress(target.clone());
+        let mut action = egress(target.clone(), mode);
         let mut tasks = JoinSet::new();
-        let mut hops = Vec::new();
         // Bind from the destination back to ingress, so every relay authorizes
         // the next listener's actual ephemeral address and optional via socket.
         for index in (1..=segments).rev() {
@@ -238,6 +287,7 @@ impl Chain {
                 cmd,
                 port,
                 action,
+                proxy: mode != OutboundProxyProto::Off,
             };
             let server = TunnelServerModule::new(
                 registry(index),
@@ -285,14 +335,13 @@ impl Chain {
                     result.unwrap_or_else(|error| panic!("hop {index} failed: {error}"));
                 }
             });
-            hops.push(hop(index, &endpoint));
             action = Action::Relay(endpoint);
         }
-        hops.reverse();
-        let ids = hops.iter().map(|h| h.node_id).collect();
+        let first = ingress_hop(action, cmd, segments);
+        let ids = vec![first.node_id];
         let mut manager = RuleManager::new(Runtime {
             local_node: node(0),
-            routes: HashMap::from([(RULE, hops)]),
+            routes: HashMap::from([(RULE, vec![first])]),
             transports: Arc::new(registry(0)),
             dns: Arc::new(dns.resolver(false)),
             pipes: Arc::new(PipePool::new(1, 4096)),
@@ -303,7 +352,7 @@ impl Chain {
         if cmd == FrameCmd::UdpMux {
             manager = manager.with_udp_mux_rules([RULE]);
         }
-        let ingress = bind_ingress(&mut manager, cmd, ids, target, &meters[0]).await;
+        let ingress = bind_ingress(&mut manager, cmd, ids, target, &meters[0], mode).await;
         Self {
             ingress,
             manager,
@@ -313,12 +362,13 @@ impl Chain {
     }
 }
 
-async fn bind_ingress(
+pub(super) async fn bind_ingress(
     manager: &mut RuleManager,
     cmd: FrameCmd,
     hops: Vec<Uuid>,
     target: TargetEndpoint,
     meter: &Arc<RuleMetrics>,
+    mode: OutboundProxyProto,
 ) -> SocketAddr {
     // RuleManager requires a non-zero listen port. Retry only if the ephemeral
     // port was taken between dropping the reservation and applying the rule.
@@ -330,7 +380,10 @@ async fn bind_ingress(
             }
             _ => panic!("expected a forwarding command"),
         };
-        let rule = publication(addr, cmd, hops.clone(), target.clone(), meter);
+        let mut rule = publication(addr, cmd, hops.clone(), target.clone(), meter);
+        if mode != OutboundProxyProto::Off {
+            enable_proxy(&mut rule, mode);
+        }
         match manager.apply(&[Arc::new(rule)]).await {
             Ok(()) => return addr,
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {}
@@ -338,6 +391,27 @@ async fn bind_ingress(
         }
     }
     panic!("failed to reserve an ingress port")
+}
+
+fn enable_proxy(rule: &mut Rule, mode: OutboundProxyProto) {
+    let trusted = vec!["127.0.0.1/32".parse().unwrap()];
+    rule.guard = Arc::new(GuardModule::new(
+        SourceIpPolicy::parse(&["192.0.2.0/24", "2001:db8::/32"], &[]).unwrap(),
+        None,
+    ));
+    if rule.protocol == Protocol::Tcp {
+        rule.tcp.proxy_mode = ProxyProtoMode::AutoAccept;
+        rule.tcp.trusted_proxies = trusted;
+        rule.tcp.outbound_proxy_mode = match mode {
+            OutboundProxyProto::V1 => ProxyProtoMode::V1Only,
+            OutboundProxyProto::V2 => ProxyProtoMode::V2Only,
+            _ => panic!("explicit output version required"),
+        };
+    } else {
+        assert_eq!(mode, OutboundProxyProto::V2);
+        rule.udp_proxy.trusted_proxies = Some(trusted);
+        rule.udp_proxy.send_v2 = true;
+    }
 }
 
 fn publication(
@@ -375,7 +449,6 @@ pub(super) async fn replace_target(
     manager: &mut RuleManager,
     addr: SocketAddr,
     meter: &Arc<RuleMetrics>,
-    segments: u8,
 ) {
     let target = TargetEndpoint {
         host: "different.invalid".into(),
@@ -384,13 +457,7 @@ pub(super) async fn replace_target(
         dns_policy: DnsPolicy::Ipv4Only,
         allow_private_lan: false,
     };
-    let mut replacement = publication(
-        addr,
-        FrameCmd::UdpMux,
-        (1..=segments).map(node).collect(),
-        target,
-        meter,
-    );
+    let mut replacement = publication(addr, FrameCmd::UdpMux, vec![node(1)], target, meter);
     replacement.version = 2;
     manager.apply(&[Arc::new(replacement)]).await.unwrap();
     assert_eq!(manager.version(RULE), Some(2));

@@ -183,12 +183,22 @@ impl TrafficSink for FakeTraffic {
 }
 
 struct FakeCrl {
+    reads: AtomicU64,
+    unavailable: AtomicBool,
     version: AtomicU64,
     serials: BTreeSet<String>,
     key: SigningKey,
 }
 impl CrlSource for FakeCrl {
+    fn version_hint(&self) -> Option<u64> {
+        Some(self.version.load(Ordering::SeqCst))
+    }
+
     fn current(&self) -> Result<(u64, relvo_proto::v1::CrlUpdate), ApiError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(ApiError::internal("CRL temporarily unavailable"));
+        }
         let version = self.version.load(Ordering::SeqCst);
         let update = relvo_panel_core::services::ca::crl::sign_crl_update(
             &self.key,
@@ -244,6 +254,15 @@ struct World {
     keys: Arc<FakeKeys>,
 }
 
+async fn presence(world: &mut World, node_id: Uuid, status: &str) {
+    let event = tokio::time::timeout(Duration::from_secs(3), world.bus_rx.recv())
+        .await
+        .expect("presence deadline")
+        .expect("bus open");
+    assert_eq!(event.event_type, format!("node_{status}"));
+    assert_eq!(event.payload, json!({"node_id":node_id, "status":status}));
+}
+
 fn make_world(limits: HubLimits) -> World {
     make_world_bus_cap(limits, 256)
 }
@@ -256,6 +275,8 @@ fn make_world_bus_cap(limits: HubLimits, bus_cap: usize) -> World {
     let accepted = Arc::new(FakeStatuses::default());
     let traffic_calls = Arc::new(Mutex::new(Vec::new()));
     let crl = Arc::new(FakeCrl {
+        reads: AtomicU64::new(0),
+        unavailable: AtomicBool::new(false),
         version: AtomicU64::new(1),
         serials: BTreeSet::from(["deadbeef".to_owned()]),
         key: panel_key.clone(),
@@ -440,6 +461,7 @@ async fn resume(agent: &mut Agent, epoch: &str, version: u64, hash: Vec<u8>, crl
             snapshot_hash: hash,
             crl_version: crl,
             protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+            refresh_crl: false,
         }),
     )
     .await;
@@ -519,6 +541,7 @@ fn hub_canonical_delta_golden_bytes() {
         ..Default::default()
     };
     let batch = SignedDeltaBatch {
+        advance_row_versions: false,
         cluster_epoch: "e1".to_owned(),
         base_version: 0,
         target_version: 1,
@@ -749,6 +772,8 @@ async fn hub_resume_up_to_date_and_full_paths() {
         Payload::FullSnapshot(full) => verify_full_signed(&world, &full),
         other => panic!("epoch mismatch must yield Full, got {other:?}"),
     }
+    // The restored epoch must accompany a fresh signature on CRL v1.
+    crl_seed::signed(&mut agent, &world, 1).await;
     // That full set the baseline; hash mismatch at same version -> Full.
     match resume(&mut agent, EPOCH, 3, vec![9; 32], 1).await {
         Payload::FullSnapshot(full) => verify_full_signed(&world, &full),
@@ -923,31 +948,50 @@ async fn hub_traffic_ack_binding_and_no_ack_on_forge() {
 async fn hub_status_report_persists_and_publishes() {
     let mut world = make_world(HubLimits::default());
     let mut agent = connect(&world).await;
-    let _ = &mut agent;
+    presence(&mut world, agent.node_id, "online").await;
     let route_id = Uuid::new_v4();
     world
         .snapshots
         .routes
         .lock()
-        .expect("routes")
+        .unwrap()
         .insert(route_id, vec![agent.node_id]);
-    send(
-        &agent,
-        Payload::RouteStatusReport(RouteNodeStatusReport {
-            node_id: agent.node_id.to_string(),
-            rule_id: route_id.to_string(),
-            version: 4,
-            sync_state: i32::from(relvo_proto::v1::SyncState::Applied),
-            actual_listen_port: 18080,
-            error: Some(ErrorDetail {
-                code: "ok".to_owned(),
-                message: String::new(),
-                params: HashMap::new(),
-            }),
-            reported_at_unix: now_unix(),
-        }),
-    )
-    .await;
+    let mut rule = sample_rule(&route_id.to_string(), 4);
+    rule.lifecycle_state = relvo_proto::v1::RouteLifecycleState::Active.into();
+    world.snapshots.set(
+        agent.node_id,
+        NodeSnapshot::new(EPOCH, 4, vec![rule], vec![]),
+    );
+    let mut report = RouteNodeStatusReport {
+        node_id: agent.node_id.to_string(),
+        rule_id: route_id.to_string(),
+        version: 4,
+        sync_state: i32::from(relvo_proto::v1::SyncState::Applied),
+        actual_listen_port: 8080,
+        error: None,
+        reported_at_unix: now_unix(),
+    };
+    // Topology alone is insufficient before sending this rule.
+    send(&agent, Payload::RouteStatusReport(report.clone())).await;
+    assert!(matches!(
+        next_payload(&mut agent.out_rx).await,
+        Payload::ErrorDetail(_)
+    ));
+    assert!(matches!(
+        resume(&mut agent, EPOCH, 0, vec![], 1).await,
+        Payload::FullSnapshot(_)
+    ));
+    for port in [0, 8081] {
+        report.actual_listen_port = port;
+        send(&agent, Payload::RouteStatusReport(report.clone())).await;
+        assert!(matches!(
+            next_payload(&mut agent.out_rx).await,
+            Payload::ErrorDetail(_)
+        ));
+    }
+    assert!(world.accepted.recorded.lock().unwrap().is_empty());
+    report.actual_listen_port = 8080;
+    send(&agent, Payload::RouteStatusReport(report)).await;
     wait_until(
         || !world.accepted.recorded.lock().expect("rec").is_empty(),
         "status upsert recorded",
@@ -1103,6 +1147,7 @@ async fn hub_diag_progress_web_projection_carries_segments_and_error() {
                 message: "boom".to_owned(),
                 params: HashMap::from([("hop".to_owned(), "1".to_owned())]),
             }),
+            ..Default::default()
         }),
     )
     .await;
@@ -1629,6 +1674,8 @@ fn make_world_with_hints(route_id: Uuid, user: &str) -> World {
     let accepted = Arc::new(FakeStatuses::default());
     let traffic_calls = Arc::new(Mutex::new(Vec::new()));
     let crl = Arc::new(FakeCrl {
+        reads: AtomicU64::new(0),
+        unavailable: AtomicBool::new(false),
         version: AtomicU64::new(1),
         serials: BTreeSet::from(["deadbeef".to_owned()]),
         key: panel_key.clone(),
@@ -1668,6 +1715,9 @@ fn make_world_with_hints(route_id: Uuid, user: &str) -> World {
         keys,
     }
 }
+
+#[path = "hub/crl_seed.rs"]
+mod crl_seed;
 
 #[tokio::test]
 async fn hub_crl_broadcast_on_notify() {
@@ -1764,21 +1814,25 @@ async fn hub_heartbeat_eviction() {
         heartbeat_misses: 2,
         ..Default::default()
     };
-    let world = make_world(limits);
+    let mut world = make_world(limits);
     let agent = connect(&world).await;
+    presence(&mut world, agent.node_id, "online").await;
     wait_until(
         || !world.hub.is_connected(agent.node_id),
         "heartbeat timeout eviction",
     )
     .await;
+    presence(&mut world, agent.node_id, "offline").await;
+    assert!(world.bus_rx.try_recv().is_err());
 }
 
 #[tokio::test]
 async fn hub_registry_replace_semantics_fake() {
     // Hub-level slot semantics (the AppState mirror uses the same
     // code path): reconnect replaces, stale session closes.
-    let world = make_world(HubLimits::default());
+    let mut world = make_world(HubLimits::default());
     let mut first = connect(&world).await;
+    presence(&mut world, first.node_id, "online").await;
     let node_id = first.node_id;
     // Second session for the same node: re-register the same key
     // under a fresh channel pair by hand.
@@ -1810,6 +1864,20 @@ async fn hub_registry_replace_semantics_fake() {
     .await;
     assert!(first_closed.is_ok(), "stale session closed on replace");
     assert!(world.hub.is_connected(node_id));
+    let replacement = tokio::time::timeout(Duration::from_secs(3), world.bus_rx.recv())
+        .await
+        .expect("replacement deadline")
+        .expect("bus open");
+    assert_eq!(replacement.event_type, "node_control_replaced");
+    assert_eq!(replacement.actor_id, Some(node_id));
+    assert_eq!(
+        replacement.payload,
+        json!({"node_id":node_id, "status":"online"})
+    );
+    assert!(
+        world.bus_rx.try_recv().is_err(),
+        "stale session must not announce an outage"
+    );
     // Dropping the live session's inbound unregisters the node.
     drop(alpha_tx);
     wait_until(
@@ -1817,6 +1885,8 @@ async fn hub_registry_replace_semantics_fake() {
         "disconnect removes registry entry",
     )
     .await;
+    presence(&mut world, node_id, "offline").await;
+    assert!(world.bus_rx.try_recv().is_err());
     let _ = &mut first;
 }
 
@@ -1826,6 +1896,7 @@ async fn hub_registry_replace_semantics_fake() {
 async fn hub_metrics_published_and_cached() {
     let mut world = make_world(HubLimits::default());
     let agent = connect(&world).await;
+    presence(&mut world, agent.node_id, "online").await;
     send(
         &agent,
         Payload::NodeMetrics(NodeMetrics {
@@ -1884,6 +1955,7 @@ async fn hub_db_route_mutation_pushes_delta_and_persists_status() {
         multiplier_bps: Set(10_000),
         overhead_factor_bps: Set(10_000),
         allow_private_targets: Set(false),
+        source_policy: Set(None),
     }
     .insert(&db)
     .await
@@ -1937,6 +2009,7 @@ async fn hub_db_route_mutation_pushes_delta_and_persists_status() {
     EPOCH.clone_into(&mut state.cluster_epoch);
 
     let panel_key = generate_keypair().expect("panel key");
+    let verifier = panel_key.verifying_key();
     let limits = HubLimits {
         debounce: Duration::from_millis(30),
         ..Default::default()
@@ -1976,6 +2049,7 @@ async fn hub_db_route_mutation_pushes_delta_and_persists_status() {
                 snapshot_hash: vec![],
                 crl_version: 0,
                 protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+                refresh_crl: false,
             }),
             "",
             "",
@@ -2045,7 +2119,7 @@ async fn hub_db_route_mutation_pushes_delta_and_persists_status() {
                 rule_id: route_id.to_string(),
                 version: 1,
                 sync_state: i32::from(relvo_proto::v1::SyncState::Applied),
-                actual_listen_port: 18080,
+                actual_listen_port: 18081,
                 ..Default::default()
             }),
             "",
@@ -2073,6 +2147,7 @@ async fn hub_db_route_mutation_pushes_delta_and_persists_status() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(row_found, "route_node_status row persisted");
+    user_rates::check(&state, node_id, ws_id, &mut out_rx, &verifier).await;
 
     hub.stop_pump().await;
     db.close().await.expect("close db");
@@ -2229,6 +2304,7 @@ async fn seed_ws_group_node(
         multiplier_bps: Set(10_000),
         overhead_factor_bps: Set(10_000),
         allow_private_targets: Set(false),
+        source_policy: Set(None),
     }
     .insert(db)
     .await
@@ -2310,6 +2386,27 @@ async fn hub_db_cert_renew_mints_when_due() {
     let ca2 = CaService::load_or_create(db.clone(), &secret_dir, EPOCH)
         .await
         .expect("ca reload");
+    let expired = DbCertRenewer::new(Some(ca2), db.clone())
+        .renew(node_id, &request)
+        .await
+        .expect_err("expired identities must re-enroll");
+    assert!(expired.message.contains("expired"));
+    // Simulate a still-valid 30-day certificate last signed 25 hours ago.
+    ledger.insert(
+        issued.serial_hex.clone(),
+        format!("{node_id}|{}", now_unix() + 30 * 86_400 - 25 * 3600),
+    );
+    let mut active: ca_store::ActiveModel = ca_store::Entity::find_by_id(1)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into();
+    active.issued_serials_json = Set(serde_json::to_string(&ledger).unwrap());
+    active.update(&db).await.unwrap();
+    let ca2 = CaService::load_or_create(db.clone(), &secret_dir, EPOCH)
+        .await
+        .unwrap();
     let renewer2 = DbCertRenewer::new(Some(ca2.clone()), db.clone());
     let resp = renewer2
         .renew(node_id, &request)
@@ -2413,6 +2510,7 @@ async fn connect_db_agent(
                 snapshot_hash: vec![],
                 crl_version: 0,
                 protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+                refresh_crl: false,
             }),
             "",
             "",
@@ -2580,6 +2678,99 @@ async fn hub_db_traffic_binding_ack_and_forge() {
 }
 
 #[tokio::test]
+async fn hub_db_traffic_page_cannot_precede_revision_confirmation() {
+    use relvo_proto::v1::TrafficPageFrame;
+    let f = Box::pin(setup_db_traffic_hub()).await;
+    let (tx, mut rx, nonce, now) = raw_session(&f.hub).await;
+    let auth = auth_response(&f.key1, f.node1, &nonce, now, now, EPOCH);
+    tx.send(envelope(Payload::AuthResponse(auth), "", ""))
+        .await
+        .unwrap();
+    assert!(matches!(next_payload(&mut rx).await,Payload::AuthResult(r) if r.accepted));
+    let frame =
+        TrafficPageFrame::pack(&[traffic_report(f.route_id, f.hour_start, f.node1, 1)]).unwrap();
+    tx.send(envelope(
+        Payload::TrafficPageFrame(frame),
+        "before-resume",
+        "",
+    ))
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(delta_rows(&f.db, f.route_id).await, 0);
+    f.db.close().await.expect("close db");
+    let _ = std::fs::remove_file(&f.path);
+}
+
+#[tokio::test]
+async fn hub_db_traffic_page_requires_every_reporter_and_one_durable_ack() {
+    use relvo_proto::v1::TrafficPageFrame;
+    let f = Box::pin(setup_db_traffic_hub()).await;
+    let make = |node, seq| traffic_report(f.route_id, f.hour_start, node, seq);
+    let page = |reports: &[TrafficBatchReport]| {
+        envelope(
+            Payload::TrafficPageFrame(TrafficPageFrame::pack(reports).unwrap()),
+            "replay",
+            "",
+        )
+    };
+    let (tx, mut rx) = connect_db_agent(&f.hub, f.node1, &f.key1).await;
+    assert!(TrafficPageFrame::pack(&[make(f.node1, 1), make(f.node2, 2)]).is_err());
+    let bad = page(&[make(f.node2, 1), make(f.node2, 2)]);
+    tx.send(bad)
+        .await
+        .expect("mismatched authenticated identity");
+    assert!(matches!(
+        next_payload(&mut rx).await,
+        Payload::ErrorDetail(_)
+    ));
+    assert_eq!(delta_rows(&f.db, f.route_id).await, 0);
+    let valid = page(&[make(f.node1, 1), make(f.node1, 2), make(f.node1, 4)]);
+    let mut corrupt = valid.clone();
+    let Some(Payload::TrafficPageFrame(wire)) = &mut corrupt.payload else {
+        panic!()
+    };
+    wire.zlib_columns.push(0);
+    tx.send(corrupt).await.expect("trailing data");
+    assert!(matches!(
+        next_payload(&mut rx).await,
+        Payload::ErrorDetail(_)
+    ));
+    assert_eq!(delta_rows(&f.db, f.route_id).await, 0);
+    for _ in 0..2 {
+        tx.send(valid.clone()).await.expect("replay");
+        let response = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("receipt within deadline")
+            .expect("session channel open");
+        assert_eq!(response.reply_to, valid.msg_id);
+        assert_eq!(response.correlation_id, "replay");
+        match response.payload.expect("payload present") {
+            Payload::TrafficBatchAck(ack) => assert_eq!((ack.seq_id, ack.accepted_items), (1, 3)),
+            _ => panic!("expected one durable page receipt"),
+        }
+        assert_eq!(delta_rows(&f.db, f.route_id).await, 3);
+    }
+    let (foreign, mut foreign_rx) = connect_db_agent(&f.hub, f.node2, &f.key2).await;
+    foreign
+        .send(page(&[make(f.node2, 5), make(f.node2, 7)]))
+        .await
+        .expect("unassigned reporter");
+    assert!(matches!(
+        next_payload(&mut foreign_rx).await,
+        Payload::ErrorDetail(_)
+    ));
+    assert_eq!(delta_rows(&f.db, f.route_id).await, 3);
+    f.db.close().await.expect("close db");
+    let _ = std::fs::remove_file(&f.path);
+}
+
+#[tokio::test]
 async fn hub_db_guard_overrides_applied() {
     let (db, path) = migrated_temp_db().await;
     let key = generate_keypair().expect("node key");
@@ -2710,6 +2901,7 @@ async fn hub_ws_loopback_real_socket() {
             snapshot_hash: vec![],
             crl_version: 0,
             protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+            refresh_crl: false,
         }),
         "",
         "",
@@ -3212,8 +3404,14 @@ async fn no_new_restore_sweep_pushes_withheld_rule_through_pump() {
 
 #[path = "hub/debounce.rs"]
 mod debounce;
+#[path = "hub/projection.rs"]
+mod projection;
 #[path = "hub/signed_tunnel.rs"]
 mod signed_tunnel;
 
 #[path = "hub/burst.rs"]
 mod burst;
+#[path = "hub/interfaces.rs"]
+mod interfaces;
+#[path = "hub/user_rates.rs"]
+mod user_rates;

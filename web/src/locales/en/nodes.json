@@ -1,5 +1,15 @@
 {
   "title": "Nodes",
+  "userRate": {
+    "title": "Shared user limits",
+    "user": "User ID",
+    "load": "Load limits",
+    "invalidId": "Enter a complete user UUID.",
+    "upload": "Upload (bit/s)",
+    "download": "Download (bit/s)",
+    "hint": "All ingress rules for this user on this node share these limits. Set each direction to a positive multiple of 8 or enter 0 to remove its limit.",
+    "invalidRate": "Enter 0 or a positive multiple of 8."
+  },
   "columns": {
     "name": "Node",
     "region": "Region / Group",
@@ -13,6 +23,50 @@
     "usage": "Monthly usage",
     "configVersion": "Config",
     "actions": "Actions"
+  },
+  "ports": {
+    "title": "Available ports",
+    "protocol": "Protocol",
+    "listenIp": "Listen IP",
+    "apply": "Check",
+    "changed": "Check the new listen IP to see available ports.",
+    "loading": "Checking ports across group members…",
+    "denied": "You need read access to both nodes and node groups to view ports.",
+    "invalid": "Check that the group supports ingress and enter an IPv4 or IPv6 address without a port.",
+    "error": "Could not confirm port availability. Refresh to try again.",
+    "emptyGroup": "Add a member to this group to check shared ports.",
+    "emptyPool": "The members have no ports in common.",
+    "members": "Members {{members}} · In maintenance {{maintenance}} · Offline {{offline}}",
+    "noService": "No member is currently available to serve traffic.",
+    "snapshot": "Allocations for {{ip}} at {{time}} include all members and backups. Saving a rule checks availability again.",
+    "check": "Find a port",
+    "full": "No port is available for this protocol and listen IP.",
+    "available": "Available by number",
+    "automatic": "Eligible for automatic assignment",
+    "pool": "Shared port pool",
+    "reserved": "Reserved",
+    "occupied": "In use",
+    "explanation": "Automatic assignment skips ports 1–1023 and 32768–60999. The bars show each share of the shared pool. A reserved port can also be in use.",
+    "lookup": {
+      "invalid": "Enter a port from 1 to 65535.",
+      "outside": "Outside the shared pool",
+      "both": "Reserved and in use",
+      "reserved": "Reserved",
+      "occupied": "In use",
+      "unavailable": "Unavailable",
+      "manual": "Available by number only",
+      "automatic": "Available by number or automatically"
+    }
+  },
+  "sources": {
+    "title": "Source networks",
+    "hint": "Enter up to 128 addresses or CIDRs per list, one per line. A source must match both the group and route allow lists if both are set. Either deny list blocks access. Blank lists add no restriction.",
+    "allow": "Allowed sources",
+    "deny": "Denied sources",
+    "loading": "Loading current networks…",
+    "error": "Cannot confirm the policy. Check the addresses and your permissions.",
+    "conflict": "The policy changed. Reload before editing.",
+    "reload": "Reload saved policy"
   },
   "actions": {
     "install": "Install",
@@ -70,11 +124,11 @@
   },
   "billing": {
     "direction": {
-      "nic_tx_only": "NIC TX only",
-      "nic_max_rx_tx": "NIC max(RX, TX)",
-      "nic_bidir_rx_plus_tx": "NIC RX + TX"
+      "nic_tx_only": "Sent only",
+      "nic_max_rx_tx": "Larger of received or sent",
+      "nic_bidir_rx_plus_tx": "Received plus sent"
     },
-    "directionLabel": "Billing direction (NIC)",
+    "directionLabel": "Forwarding quota basis",
     "limit": "Monthly traffic limit (bytes)",
     "resetDay": "Billing reset day (1–28)",
     "timezone": "Billing timezone (IANA)",
@@ -83,7 +137,7 @@
     "ofLimit": "of limit",
     "exhausted": "Quota exhausted",
     "unlimited": "Unlimited",
-    "wire": "Raw NIC traffic",
+    "wire": "Forwarded traffic",
     "counted": "Counted quota traffic",
     "limitHint": "Leave blank for unlimited traffic. Zero means exhausted. 1 GiB = 1073741824 bytes."
   },
@@ -150,6 +204,7 @@
     "natJsonInvalid": "NAT port map is not valid JSON",
     "natShapeInvalid": "NAT port map must be a JSON object or array",
     "expiresInvalid": "Expires-at format is invalid",
+    "bpsNonnegative": "Enter a non-negative integer. 10000 means 1× and 0 means free.",
     "bpsPositive": "Enter a positive integer. 10000 means 1×.",
     "weightPositive": "Member weight must be a positive integer",
     "priorityInvalid": "Priority must be an integer",
@@ -176,8 +231,8 @@
     "percent": "{{percent}}%"
   },
   "setup": {
-    "extra": "Additional single-hop listeners (optional)",
-    "extraHint": "Both agents need to support the transport. Enter ports configured on the exit node at the address above. Check the local service and firewall. The panel only records the address. Clearing a port disables affected paths.",
+    "extra": "Additional tunnel listeners (optional)",
+    "extraHint": "Both agents need to support the transport. Enter ports configured on this node at the address above. Check the local service and firewall. The panel only records the address. Clearing a port disables affected paths.",
     "optionalPort": "Leave blank to omit",
     "invalidPort": "Choose a free port from 1 to 65535 for this protocol. Port 25 is unavailable.",
     "usePublic": "Use this address for clients too",
@@ -254,6 +309,8 @@
     "registered": "Enrollment completed. Waiting for the Agent to connect directly to {{address}}."
   },
   "groups": {
+    "free": "FREE 0x",
+    "confirmFree": "FREE 0x can make traffic free for rules using this group. Save the zero multiplier?",
     "title": "Node groups",
     "createTitle": "New group",
     "editTitle": "Edit group",

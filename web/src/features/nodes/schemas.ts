@@ -225,14 +225,14 @@ export interface NodeFormValues {
 }
 
 export function groupFormSchema(t: Translate) {
-  const bps = (message: string) =>
+  const bps = (message: string, min = 1) =>
     z
       .string()
       .trim()
       .refine((v) => {
         if (!/^\d+$/.test(v)) return false;
         const n = Number(v);
-        return Number.isSafeInteger(n) && n > 0;
+        return Number.isSafeInteger(n) && n >= min;
       }, message);
   return z.object({
     name: z
@@ -244,7 +244,7 @@ export function groupFormSchema(t: Translate) {
     publicAddrs: z.string(),
     billingDirection: z.enum(GROUP_BILLING_DIRECTIONS),
     multiplierMode: z.enum(GROUP_MULTIPLIER_MODES),
-    multiplierBps: bps(t('validation.bpsPositive')),
+    multiplierBps: bps(t('validation.bpsNonnegative'), 0),
     overheadBps: bps(t('validation.bpsPositive')),
     allowPrivateTargets: z.boolean(),
   });

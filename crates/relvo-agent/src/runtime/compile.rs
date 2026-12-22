@@ -5,7 +5,7 @@
 //! Documented limitations surfaced here (never silently dropped):
 //! - hop grant/proof is forwarded on `ResolvedHop` (validated
 //!   `1..=256` B, paired `grant_id`+`proof`); the receiving tunnel node
-//!   verifies it fail-closed (no Com verifier ships yet);
+//!   rejects it unless a verifier approves it;
 //! - multiple targets require an installed selector.
 //!   Outbound Proxy Protocol
 //!   on tunnel rules compiles: the egress node applies it from its
@@ -29,7 +29,7 @@ mod proxy;
 pub use cache::RuleCache;
 pub(super) use cache::copy_revision;
 pub use fingerprint::routes_fingerprint;
-use proxy::{inbound_proxy_mode, outbound_proxy_mode_for};
+pub use proxy::ProxyModes;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,8 +45,6 @@ use relvo_core::sockopt::SocketOptions;
 use relvo_core::tcp::TcpConfig;
 use relvo_core::udp::UdpProxyConfig;
 use relvo_proto::v1::{CutoffMode, Protocol, RouteLifecycleState, RuleSpec, TunnelDirection};
-use relvo_transport::proxy_proto::ProxyProtoMode as TransportProxyMode;
-use tracing::warn;
 use uuid::Uuid;
 
 use super::route::{build_hops, target_endpoint};
@@ -87,6 +85,7 @@ fn compile_rule(
     engine_revision: u64,
     params: &CompileParams<'_>,
     occupancy: Arc<GuardOccupancy>,
+    cache: &mut RuleCache,
 ) -> Result<(Arc<Rule>, Vec<ResolvedHop>, u32), String> {
     let rule_id = Uuid::parse_str(&spec.rule_id).map_err(|_| "invalid rule_id".to_owned())?;
     let protocol = Protocol::try_from(spec.protocol).map_err(|_| "unknown protocol".to_owned())?;
@@ -127,11 +126,26 @@ fn compile_rule(
     let guard = spec.guard.as_ref();
     let block_ssrf = guard.is_some_and(|g| g.block_ssrf_private);
     let allow_lan = first.allow_private_lan && !block_ssrf;
-    let expanded = expand_rule_ports(spec, first.port, 256)
-        .map_err(|error| format!("invalid listen/target ports: {error}"))?;
-    if guard.is_some_and(|g| g.block_port_25) && expanded.iter().any(|(_, t)| *t == 25) {
-        return Err("outbound port 25 is blocked by guard policy".to_owned());
-    }
+    let adapter = if spec.listen_port_end.saturating_sub(spec.listen_port_start) >= 256 {
+        let provider = cache
+            .flow
+            .as_ref()
+            .filter(|provider| {
+                guard.is_some_and(|g| g.pro_extensions.contains_key(provider.capability()))
+            })
+            .ok_or("unsupported listener range")?;
+        if !spec.hops.is_empty() || spec.targets.len() != 1 {
+            return Err("listener adapter needs a single direct target".into());
+        }
+        Some(provider.listener(spec)?)
+    } else {
+        let expanded = expand_rule_ports(spec, first.port, 256)
+            .map_err(|error| format!("invalid listen/target ports: {error}"))?;
+        if guard.is_some_and(|g| g.block_port_25) && expanded.iter().any(|(_, t)| *t == 25) {
+            return Err("outbound port 25 is blocked by guard policy".to_owned());
+        }
+        None
+    };
     let Ok(
         mapping @ (relvo_proto::v1::PortMapMode::PortToPort
         | relvo_proto::v1::PortMapMode::Range1To1),
@@ -144,28 +158,35 @@ fn compile_rule(
         let [hop] = hops.as_mut_slice() else {
             return Err("one return hop required".to_owned());
         };
-        if hop.scheme != "tls" || hop.grant.is_some() || hop.tunnel_credential.is_some() {
+        if (hop.scheme != "tls" && !relvo_proto::is_extension_scheme(&hop.scheme))
+            || hop.grant.is_some()
+            || hop.tunnel_credential.is_some()
+        {
             return Err("return hop must use local certificate TLS".to_owned());
         }
-        relvo_core::tunnel_server::RETURN_TLS.clone_into(&mut hop.scheme);
+        hop.scheme = relvo_core::tunnel_server::return_scheme(&hop.scheme);
     }
     let cutoff = match CutoffMode::try_from(spec.cutoff_mode) {
         Ok(CutoffMode::Unspecified) => CutoffMode::KeepExisting,
         Ok(mode) => mode,
         Err(_) => return Err("unknown cutoff_mode".to_owned()),
     };
-    if cutoff == CutoffMode::ForceTerminate && protocol == Protocol::Udp {
-        return Err("force termination of UDP sessions is unsupported".to_owned());
-    }
-    let (guard_module, tcp, udp_proxy) =
-        build_guard_tcp_udp(spec, rule_id, protocol, params, occupancy)?;
+    let (mut guard_module, tcp, udp_proxy) =
+        build_guard_tcp_udp(spec, rule_id, protocol, params, occupancy, cache)?;
+    let end = if let Some(adapter) = adapter {
+        Arc::get_mut(&mut guard_module)
+            .ok_or("shared guard during compilation")?
+            .set_listener(adapter);
+        spec.listen_port_start
+    } else {
+        spec.listen_port_end
+    };
     let rule = Rule {
         version: engine_revision,
         listen_ip,
         ports: u16::try_from(spec.listen_port_start)
             .map_err(|_| "listen port start out of range".to_owned())?
-            ..=u16::try_from(spec.listen_port_end)
-                .map_err(|_| "listen port end out of range".to_owned())?,
+            ..=u16::try_from(end).map_err(|_| "listen port end out of range".to_owned())?,
         mapping,
         protocol,
         cutoff,
@@ -209,13 +230,18 @@ fn compile_sni(
     Ok(policy)
 }
 
-fn build_guard_tcp_udp(
+struct CompiledGuard {
+    module: GuardModule,
+    extension: Option<Arc<dyn relvo_core::guard::FlowPolicy>>,
+}
+
+fn compile_guard(
     spec: &RuleSpec,
     rule_id: Uuid,
     protocol: Protocol,
-    params: &CompileParams<'_>,
     occupancy: Arc<GuardOccupancy>,
-) -> Result<(Arc<GuardModule>, TcpConfig, UdpProxyConfig), String> {
+    cache: &RuleCache,
+) -> Result<CompiledGuard, String> {
     let guard = spec.guard.as_ref();
     let (src_allow, src_deny): (&[String], &[String]) = guard.map_or((&[], &[]), |g| {
         (g.src_allow_cidrs.as_slice(), g.src_deny_cidrs.as_slice())
@@ -226,11 +252,7 @@ fn build_guard_tcp_udp(
     let nonzero_u32 = |value: u32| std::num::NonZeroU32::new(value);
     let max_concurrent = nonzero_u32(guard.map_or(0, |g| g.max_concurrent_conns))
         .or_else(|| nonzero_u32(rate.map_or(0, |r| r.max_conns)));
-    let sni_policy = compile_sni(spec, protocol)?;
-    // Plumbed into `TcpConfig::peek_first_chunk_timeout` below (`0` +
-    // the zero `Duration` selects the core 3s default there).
-    let peek_timeout_ms = guard.map_or(0, |g| g.peek_timeout_ms);
-    let guard_module = GuardModule::with_occupancy(
+    let mut guard_module = GuardModule::with_occupancy(
         sources,
         GuardConfig {
             max_concurrent,
@@ -238,62 +260,86 @@ fn build_guard_tcp_udp(
         },
         occupancy,
     );
+    if let Some(log) = cache
+        .source_audit
+        .as_ref()
+        .filter(|log| log.includes(rule_id))
+    {
+        guard_module.set_source_observer(rule_id, log.clone());
+    }
+    let mut extension = None;
+    if let Some(guard) = guard {
+        for (key, data) in &guard.pro_extensions {
+            if let Some(provider) = cache.flow.as_deref().filter(|p| p.capability() == key) {
+                extension = Some(provider.policy(rule_id, data)?);
+            } else if let Some(provider) = cache
+                .inspection
+                .as_deref()
+                .filter(|p| p.capability() == key)
+            {
+                guard_module =
+                    guard_module.with_inspector(provider.policy(rule_id, protocol, data)?);
+            } else {
+                return Err("unsupported guard policy".into());
+            }
+        }
+    }
+    Ok(CompiledGuard {
+        module: guard_module,
+        extension,
+    })
+}
+
+fn build_guard_tcp_udp(
+    spec: &RuleSpec,
+    rule_id: Uuid,
+    protocol: Protocol,
+    params: &CompileParams<'_>,
+    occupancy: Arc<GuardOccupancy>,
+    cache: &mut RuleCache,
+) -> Result<(Arc<GuardModule>, TcpConfig, UdpProxyConfig), String> {
+    let guard = spec.guard.as_ref();
+    let rate = spec.rate_limit.as_ref();
+    let CompiledGuard {
+        module: mut guard_module,
+        extension,
+    } = compile_guard(spec, rule_id, protocol, occupancy, cache)?;
+    let sni_policy = compile_sni(spec, protocol)?;
+    // Plumbed into `TcpConfig::peek_first_chunk_timeout` below (`0` +
+    // the zero `Duration` selects the core 3s default there).
+    let peek_timeout_ms = guard.map_or(0, |g| g.peek_timeout_ms);
     let peek = PeekPolicy {
         block_bt: guard.is_some_and(|g| g.block_http_bittorrent),
         block_plain_http: guard.is_some_and(|g| g.block_plain_http),
-        allow_http_websocket: false,
-        require_tls: guard.is_some_and(|g| g.require_tls),
-        reject_empty_sni: false,
+        allow_http_websocket: guard.is_some_and(|g| g.allow_http_websocket),
+        require_tls: guard.is_some_and(|g| g.require_tls || g.reject_empty_sni),
+        reject_empty_sni: guard.is_some_and(|g| g.reject_empty_sni),
     };
-    // Trusted-proxy nets: the element type is inferred from the TcpConfig
-    // field (this crate has no direct ipnet dependency). IPv4-mapped IPv6
-    // entries are not canonicalized to v4 (documented limitation; they
-    // fail closed at connection time rather than matching loosely).
-    SourceIpPolicy::parse(&spec.trusted_proxies, &[])
-        .map_err(|error| format!("invalid trusted_proxies entry: {error}"))?;
-    if spec
-        .trusted_proxies
-        .iter()
-        .any(|entry| entry.to_ascii_lowercase().contains("::ffff:"))
-    {
-        warn!(rule_id = %rule_id, "IPv4-mapped trusted proxy entry kept uncanonicalized (limitation)");
-    }
+    // Signed entries must be explicit CIDRs. Match IPv4-mapped proxies
+    // using the same canonical networks as the source admission guard.
     let trusted_proxies = spec
         .trusted_proxies
         .iter()
         .map(|entry| {
-            entry
-                .parse()
+            if !entry.contains('/') {
+                return Err("trusted_proxies requires explicit CIDR notation".to_owned());
+            }
+            relvo_core::guard::parse_source_network(entry)
                 .map_err(|_| "invalid trusted_proxies entry".to_owned())
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let proxy_mode = inbound_proxy_mode(spec)?;
-    if proxy_mode != TransportProxyMode::Off && trusted_proxies.is_empty() {
-        return Err("inbound proxy proto requires trusted_proxies".to_owned());
-    }
-    let outbound = spec.outbound_proxy_proto;
-    let outbound_proxy_mode = outbound_proxy_mode_for(outbound, protocol)?;
-    let carries_udp = matches!(protocol, Protocol::Udp | Protocol::TcpUdp);
-    let udp_proxy = if carries_udp {
-        if proxy_mode == TransportProxyMode::V1Only {
-            return Err("UDP requires PROXY protocol v2".to_owned());
-        }
-        UdpProxyConfig {
-            trusted_proxies: (proxy_mode != TransportProxyMode::Off)
-                .then(|| trusted_proxies.clone()),
-            send_v2: outbound == i32::from(relvo_proto::v1::OutboundProxyProto::UdpDgram)
-                || outbound == i32::from(relvo_proto::v1::OutboundProxyProto::Auto),
-        }
-    } else {
-        UdpProxyConfig::default()
+    let modes = ProxyModes::from_spec(spec)?;
+    let udp_proxy = UdpProxyConfig {
+        trusted_proxies: modes.udp_in.then(|| trusted_proxies.clone()),
+        send_v2: modes.udp_out,
     };
     let (rate_up_bytes_per_sec, rate_down_bytes_per_sec) =
         rate.map_or((0, 0), relvo_proto::v1::RateLimitSpec::byte_rates);
     let burst = usize::try_from(rate.map_or(0, |r| r.burst_bytes)).unwrap_or(0);
     let tcp = TcpConfig {
         rule_id,
-        proxy_mode,
-        outbound_proxy_mode,
+        proxy_mode: modes.tcp_in,
+        outbound_proxy_mode: modes.tcp_out,
         trusted_proxies,
         peek,
         peek_for_sni: sni_policy.is_some(),
@@ -311,6 +357,19 @@ fn build_guard_tcp_udp(
         rate_buckets: None,
         metrics: Some((params.metrics_for)(rule_id)),
     };
+    // Publish the signed owner rate only after validating the entire rule.
+    let rates = rate.map_or([0, 0], |r| {
+        [r.user_upload_bytes_per_sec, r.user_download_bytes_per_sec]
+    });
+    // Attach even an unlimited owner to let the first signed cap reach live TCP.
+    let policy = match Uuid::parse_str(&spec.user_id) {
+        Ok(user) if !user.is_nil() => Some(cache.users.policy(user, rule_id, rates, extension)),
+        _ if rates != [0, 0] => return Err("user rate lacks a signed owner".into()),
+        _ => extension,
+    };
+    if let Some(policy) = policy {
+        guard_module = guard_module.with_flow_policy(policy);
+    }
     Ok((Arc::new(guard_module), tcp, udp_proxy))
 }
 
@@ -403,7 +462,7 @@ pub(super) fn compile_snapshot_checked(
             direct_options,
             metrics_for: params.metrics_for,
         };
-        match compile_rule(spec, snapshot.config_version, &params, occupancy) {
+        match compile_rule(spec, snapshot.config_version, &params, occupancy, cache) {
             Ok((rule, hops, actual_port)) => {
                 desired.insert(*rule_id);
                 cache.insert(*rule_id, spec, (rule.clone(), hops.clone()));

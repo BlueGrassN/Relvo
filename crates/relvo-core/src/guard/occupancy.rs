@@ -108,6 +108,7 @@ impl GuardOccupancy {
         Ok(GuardPermit {
             occupancy: self.clone(),
             client_ip: ip,
+            extra: None,
             shard,
         })
     }
@@ -133,15 +134,35 @@ impl GuardOccupancy {
 }
 
 /// Releases one global and one per-IP connection slot when dropped.
-#[derive(Debug)]
 #[must_use = "hold the permit for the life of the connection or UDP session"]
 pub struct GuardPermit {
+    pub(super) extra: Option<Box<dyn ConnPermit>>,
     occupancy: Arc<GuardOccupancy>,
     client_ip: IpAddr,
     shard: usize,
 }
 
-impl ConnPermit for GuardPermit {}
+impl std::fmt::Debug for GuardPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardPermit").finish_non_exhaustive()
+    }
+}
+
+impl ConnPermit for GuardPermit {
+    fn termination(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.extra.as_ref()?.termination()
+    }
+
+    fn reply_observer(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
+        self.extra.as_ref()?.reply_observer()
+    }
+
+    fn on_datagram(&self) {
+        if let Some(extra) = &self.extra {
+            extra.on_datagram();
+        }
+    }
+}
 
 impl Drop for GuardPermit {
     fn drop(&mut self) {

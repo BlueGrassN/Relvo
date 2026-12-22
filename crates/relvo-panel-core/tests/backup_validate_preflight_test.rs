@@ -88,8 +88,8 @@ async fn single_root_export(dir: &Path) -> (Vec<u8>, BackupManifest) {
     let archive = svc
         .export_bytes(PASSPHRASE.as_bytes())
         .await
-        .expect("production v1 export");
-    assert_eq!(archive.1.format, 1);
+        .expect("production v2 export");
+    assert_eq!(archive.1.format, 2);
     drop(svc);
     db.close().await.expect("close source");
     archive
@@ -268,7 +268,12 @@ async fn check_target(
     let (status, result) = post(&app, Some(&admin), archive, PASSPHRASE).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        result["data"] == json!({"manifest": manifest, "ca_verified": true}),
+        result["data"]
+            == json!({
+                "manifest": manifest,
+                "ca_verified": true,
+                "requires_offline_import": false
+            }),
         "archive result differs"
     );
     unchanged();

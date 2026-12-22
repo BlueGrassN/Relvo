@@ -1,8 +1,10 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let proto_root = manifest_dir.join("../../proto").canonicalize()?;
+    // Cargo runs this program in the package directory. A shared target
+    // directory may reuse the build script from a different checkout.
+    // Track relative inputs so it always reads the current checkout's schema.
+    let proto_root = Path::new("../../proto");
     let relvo_v1_dir = proto_root.join("relvo/v1");
 
     let proto_files = [
@@ -19,7 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("cargo:rerun-if-changed={}", relvo_v1_dir.display());
 
-    let fds = protox::compile(&proto_files, [&proto_root])?;
+    let fds = protox::compile(&proto_files, [proto_root])?;
     prost_build::compile_fds(fds)?;
     Ok(())
 }

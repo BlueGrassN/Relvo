@@ -7,6 +7,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { FileUp, Layers, WalletCards, X } from 'lucide-react';
 import { RuleList } from './RuleList';
+import { ruleManagement } from './routeAccess';
 import { CopyNotice } from './RuleDisplay';
 import { PathManagerButton, type PathInventory, type PathSelection } from './paths';
 import { useConsoleGroups } from './console/useConsoleGroups';
@@ -15,8 +16,9 @@ import { clientAddress, reuseDraft, type ReuseDraft } from './console/routing';
 import { useOperatorDraft, useOperatorScope } from './console/useOperatorScope';
 import { canOpenPage } from '../../app/pageAccess';
 import { usePanelEvents } from '@/app/PanelEvents';
+import { ringLogActor } from '../nodes/diag/ringLog';
 import { useShellContext } from '@/app/shellContext';
-import { useRouteTargetEditor, useRouteTransports, useRouteWizardSlots } from '@/app/plugins';
+import { useRoutePathOptions, useRouteTransports, useRouteWizardSlots } from '@/app/plugins';
 import { useSession } from '@/features/auth/useSession';
 import { BatchBar } from './BatchBar';
 import { BatchCreate } from './BatchCreate';
@@ -30,6 +32,7 @@ import { useRouteIngressMembers } from './routeIngressPin';
 import {
   listRouteNodes,
   listRoutes,
+  type RouteFilters,
   type RouteResponse,
 } from './routesApi';
 
@@ -41,6 +44,8 @@ export interface RoutesPageProps {
   onSelectionChange?: (ids: readonly string[]) => void;
 }
 
+const maxBatchRoutes = 500; // MAX_BATCH_OP_ROUTES in dto/ops.rs
+
 interface NewRule {
   group?: string;
   node?: string;
@@ -48,22 +53,37 @@ interface NewRule {
   reuseRoute?: RouteResponse;
 }
 
-function RuleShortcut({ ready, show }: { ready: boolean; show: (id: string) => void }) {
+function RuleShortcut({ ready, show, search }: { ready: boolean; show: (id: string) => void; search: (q: string) => void }) {
   const location = useLocation();
   const navigate = useNavigate();
   const id = location.state?.detailId;
+  const q = location.state?.ruleSearch;
   useEffect(() => {
     if (ready && typeof id === 'string' && /^[a-f0-9-]{36}$/i.test(id)) {
       show(id);
-      void navigate(location.pathname + location.search, { replace: true, state: null });
+    } else if (ready && typeof q === 'string' && q.trim()) {
+      search(q);
+    } else {
+      return;
     }
-  }, [location, navigate, id, show, ready]);
+    void navigate(location.pathname + location.search, { replace: true, state: null });
+  }, [location, navigate, id, q, show, search, ready]);
   return null;
+}
+
+function QuotaTools(props: Parameters<typeof AdminQuotaSection>[0]) {
+  const { t } = useTranslation('billing');
+  const [expanded, setExpanded] = useState(props.openGrant === true);
+  return (
+    <details className="rv-card rt-quota-tools" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
+      <summary><WalletCards size={17} aria-hidden />{t('title')}</summary>
+      {expanded && <AdminQuotaSection {...props} />}
+    </details>
+  );
 }
 
 export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setup }: RoutesPageProps) {
   const { t } = useTranslation('routes');
-  const { t: tb } = useTranslation('billing');
   const session = useSession();
   const { me } = session;
   const workspaceId = workspaceProp ?? me?.tenant_id ?? undefined;
@@ -78,11 +98,13 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
   const { subscribe } = usePanelEvents();
 
   const [page, setPage] = useState(1);
+  const [filters, setFilters] = useState<RouteFilters>({});
   const [perPage, setPerPage] = useState(25);
   const [qInput, setQInput] = useState('');
   const [q, setQ] = useState('');
-  const [picked, setSelected] = useOperatorDraft<ReadonlySet<string>>(scope);
-  const selected = picked ?? new Set<string>();
+  const searchRules = useCallback((term: string) => { setQInput(term); setQ(term); setPage(1); setFilters({}); }, []);
+  const [picked, setSelected] = useOperatorDraft<{ ids: ReadonlySet<string>; labels: Record<string, string> }>(scope);
+  const [limitReached, setLimitReached] = useOperatorDraft<boolean>(scope);
   const routed = useInRouterContext();
   const [saved, setSaved] = useOperatorDraft<RouteResponse>(scope);
   const [wizard, setWizard] = useOperatorDraft<NewRule & {
@@ -106,6 +128,7 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
   }, [qInput]);
 
   useEffect(() => subscribe((event) => {
+    if (event.type === 'route.rate') return;
     if (event.type === 'quota.policy_changed') invalidateQuota(queryClient, 'policy');
     if (event.type === 'quota.grant_changed') invalidateQuota(queryClient, 'grant');
     if (event.type.startsWith('route.') || event.type.startsWith('quota')) {
@@ -114,10 +137,10 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
   }), [subscribe, queryClient]);
 
   const routesQuery = useQuery({
-    queryKey: ['routes', workspaceId, page, perPage, q, scope.key],
+    queryKey: ['routes', workspaceId, page, perPage, q, scope.key, filters],
     enabled: scope.authorized,
     // N4: server list ignores PageQuery.sort (fixed sort_order,id) — no sort affordance.
-    queryFn: () => listRoutes({ workspace_id: workspaceId, page, per_page: perPage, q: q || undefined }),
+    queryFn: ({ signal }) => listRoutes({ workspace_id: workspaceId, page, per_page: perPage, q: q || undefined, ...filters }, signal),
   });
   const { groups, verifiedGroups, groupsQueryFn, previewAllowed, loadingGroups, retryGroups } =
     useConsoleGroups(scope, session, workspaceId);
@@ -139,14 +162,25 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
   }, [nodeError, refetchNodes, retryGroups, previewAllowed, failed, queryClient]);
   const retry = failed || retryGroups || nodeError || (!waiting && !previewAllowed) ? refresh : undefined;
   const transports = useRouteTransports();
-  const weightedExits = useRouteTargetEditor('admin')?.weightedExits;
+  const { pathEditor, maxHops } = useRoutePathOptions();
   const inventory = useMemo<PathInventory>(() => ({
-    transports, weightedExits,
+    transports, pathEditor, maxHops,
     groups: verifiedGroups, nodes, members: groupMembers, userId, pending: waiting, retry,
-  }), [verifiedGroups, nodes, groupMembers, userId, waiting, retry, transports, weightedExits]);
+  }), [verifiedGroups, nodes, groupMembers, userId, waiting, retry, transports, pathEditor, maxHops]);
   const rows = useMemo(() => scope.authorized && routesQuery.isSuccess && !routesQuery.isPlaceholderData
     ? routesQuery.data.items.filter(row => !workspaceId || row.workspace_id === workspaceId) : [],
     [routesQuery.isSuccess, routesQuery.isPlaceholderData, routesQuery.data, scope, workspaceId]);
+  const selected = useMemo(() => {
+    const ids = new Set(picked?.ids);
+    if (ids.size) for (const row of rows) if (ruleManagement(row)) ids.delete(row.id);
+    return ids;
+  }, [picked, rows]);
+  useEffect(() => {
+    if (!picked || selected.size === picked.ids.size) return;
+    const labels = Object.fromEntries([...selected].map(id => [id, picked.labels[id] ?? id]));
+    setSelected({ ids: selected, labels });
+    onSelectionChange?.([...selected]);
+  }, [picked, selected, setSelected, onSelectionChange]);
   const reuse = useMemo(() => {
     const drafts = new Map<string, ReuseDraft>();
     if (!routesQuery.isFetching && !nodesQuery.isFetching) {
@@ -185,15 +219,20 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
       <AdminQuotaSection session={session} workspaceId={workspaceId} />
     </div>;
   }
+  const labelFor = (row: RouteResponse) => row.remark || row.external_ref || t('list.portName', { port: row.listen_port_start });
+  const selectionLabels = { ...picked?.labels };
+  for (const row of rows) if (selected.has(row.id)) selectionLabels[row.id] = labelFor(row);
   const handleSelection = (next: ReadonlySet<string>) => {
-    setSelected(next);
+    setLimitReached(next.size > maxBatchRoutes);
+    if (next.size > maxBatchRoutes) return;
+    const labels = Object.fromEntries([...next].map(id => [id, selectionLabels[id] ?? id]));
+    for (const row of rows) if (next.has(row.id)) labels[row.id] = labelFor(row);
+    setSelected({ ids: next, labels });
     onSelectionChange?.([...next]);
   };
 
   const clearSelection = () => handleSelection(new Set());
 
-  const selectionLabels: Record<string, string> = {};
-  for (const row of rows) selectionLabels[row.id] = row.remark || row.external_ref || row.id;
 
   return (
     <div className="rv-page rt-page">
@@ -222,7 +261,7 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
       </div>}
       {copyMessage ? <CopyNotice key={copyMessage} message={copyMessage} /> : null}
 
-      {routed && !setup && <RuleShortcut ready={scope.authorized} show={setDetailId} />}
+      {routed && !setup && <RuleShortcut ready={scope.authorized} show={setDetailId} search={searchRules} />}
       {routed && !wizard && !setup && <GroupStart inventory={inventory} ready={previewAllowed || !!retryGroups}
         start={(group, node) => openWizard(null, { group, node })} />}
       {saved && <div className="rv-card rt-saved flex flex-wrap items-center gap-3 p-4 rv-enter">
@@ -234,7 +273,8 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
         <button type="button" className="rv-icon-btn" aria-label={t('common:actions.close')} onClick={() => setSaved(null)}><X aria-hidden /></button>
         {!waiting && !clientAddress(saved, verifiedGroups, nodes) && <div className="basis-full"><AddressSetup rule={saved} /></div>}
       </div>}
-      <BatchBar
+      {limitReached && <p role="alert" className="rt-error">{t('status:batch.selectionLimit', { max: maxBatchRoutes })}</p>}
+      <BatchBar key={scope.key} inventory={inventory}
         workspaceId={workspaceId}
         selectedIds={[...selected]}
         labels={selectionLabels}
@@ -246,6 +286,7 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
         reuse={reuse} onReuse={draft => openWizard(null, draft)}
         onCreate={() => openWizard(null)}
         onEdit={openWizard} onOpen={setDetailId} selection={selected} select={handleSelection}
+        filters={filters} onFilter={(next) => { setFilters(next); setPage(1); }}
         search={qInput} onSearch={setQInput} pagination={{
           page: routesQuery.data?.page ?? page,
           perPage: routesQuery.data?.per_page ?? perPage,
@@ -256,15 +297,14 @@ export function RoutesPage({ workspaceId: workspaceProp, onSelectionChange, setu
         loading={routesQuery.isPending} retry={() => void routesQuery.refetch()}
         error={routesQuery.isError ? localizedError(routesQuery.error, t) : undefined} />
 
-      <details className="rv-card rt-quota-tools" open={setup?.task === 'grant' || undefined}>
-        <summary><WalletCards size={17} aria-hidden />{tb('title')}</summary>
-        <AdminQuotaSection session={session} workspaceId={workspaceId} openGrant={setup?.task === 'grant'} />
-      </details>
+      <QuotaTools key={JSON.stringify([scope.key, setup?.task])}
+        session={session} workspaceId={workspaceId} openGrant={setup?.task === 'grant'} />
 
       {detailId ? (
         <RouteDetailDrawer
           key={detailId}
           routeId={detailId}
+          actor={me?.role === 'super_admin' ? ringLogActor(me) : null}
           canDiagnose={canOpenPage('/diag', me, [])}
           nodes={nodesQuery.isSuccess ? nodes : []}
           groups={previewAllowed ? groups : []}

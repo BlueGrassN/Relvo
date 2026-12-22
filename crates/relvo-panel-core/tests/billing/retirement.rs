@@ -15,6 +15,8 @@ use super::*;
 mod groups;
 #[path = "retirement/replacements.rs"]
 mod replacements;
+#[path = "retirement/snapshots.rs"]
+mod snapshots;
 
 fn sample(node: Uuid, seq: i64, pairs: &[(Uuid, &str)]) -> IngestBatch {
     let sampled = Utc::now().timestamp();
@@ -54,7 +56,7 @@ pub(super) async fn extra_node(f: &Fixture, id: Uuid) {
     exec(
         &f.db,
         "INSERT INTO node_group_member (group_id, node_id, weight, priority, is_backup)
-                  VALUES (?, ?, 1, 0, FALSE)",
+                  VALUES ($1, $2, 1, 0, FALSE)",
         vec![u(f.group), u(id)],
     )
     .await;
@@ -161,7 +163,7 @@ async fn mixed_pending_batch_bills_original_rates_once_and_replays_after_restart
     );
     assert_eq!(
         (audit.applied_multiplier_bps, audit.applied_overhead_bps),
-        (20000, 12500)
+        (Some(20000), Some(12500))
     );
     assert_eq!(
         traffic_delta::Entity::find()
@@ -188,19 +190,24 @@ async fn mixed_pending_batch_bills_original_rates_once_and_replays_after_restart
             .is_empty()
     );
     let events = f.bus.events.lock().unwrap().clone();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 3);
     assert_eq!(events[0].payload["route_id"], json!(live));
     assert_eq!(events[0].event_type, "quota_exceeded");
+    for (event, percent) in events[1..].iter().zip([80, 100]) {
+        assert_eq!(event.event_type, "workspace_quota_alert");
+        assert_eq!(
+            event.payload,
+            json!({"workspace_id":f.workspace, "percent":percent})
+        );
+    }
 
     // Reopen the file with a new connection pool, no queue or rule cache.
     let reporter = f.node;
-    let path = f.path;
+    let files = f.sqlite.unwrap();
     drop(rollups);
     drop(f.svc);
     f.db.close().await.unwrap();
-    let db = connect_sqlite(&format!("sqlite://{}", path.display()))
-        .await
-        .unwrap();
+    let db = connect_sqlite(&files.url()).await.unwrap();
     Migrator::up(&db, None).await.unwrap();
     let fresh = BillingService::new(db.clone());
     let ack = fresh
@@ -231,7 +238,6 @@ async fn mixed_pending_batch_bills_original_rates_once_and_replays_after_restart
     );
     drop(fresh);
     db.close().await.unwrap();
-    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]
@@ -241,7 +247,7 @@ async fn retired_roles_are_exact_and_disjoint_from_later_membership() {
     extra_node(&f, relay).await;
     extra_node(&f, exit).await;
     exec(&f.db, "UPDATE node_group SET role='hybrid'", vec![]).await;
-    let hops = json!([
+    let mut hops = json!([
         {"hop_index":0,"scheme":"tls","node_id":relay,"endpoint":"relay.invalid:443","tunnel_credential":"private"},
         {"hop_index":1,"scheme":"tls","node_id":exit,"endpoint":"egress.invalid:443","proof":"private"}
     ]);
@@ -249,10 +255,33 @@ async fn retired_roles_are_exact_and_disjoint_from_later_membership() {
         &f.db,
         "UPDATE route SET hops_json=?, pinned_ingress_node_id=?, target_pool_json=?",
         vec![
-            hops.into(),
+            hops.clone().into(),
             u(f.node),
             json!([{"host":"private.invalid","port":8443}]).into(),
         ],
+    )
+    .await;
+    // A proof belongs to a managed route. Ordinary deletion must leave
+    // it entirely intact, including the absence of a retirement record.
+    let error = RouteService::new(f.db.clone())
+        .delete(f.route, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        retired_route::Entity::find_by_id(f.route)
+            .one(&f.db)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Restore the ordinary TLS fixture, keeping private endpoints, the
+    // credential and the target. None may appear in the reporter list.
+    hops[1].as_object_mut().unwrap().remove("proof");
+    exec(
+        &f.db,
+        "UPDATE route SET hops_json=? WHERE id=?",
+        vec![hops.into(), u(f.route)],
     )
     .await;
     seed_grant(&f.db, id(7), f.workspace, f.policy, 1000, None, None).await;
@@ -409,7 +438,7 @@ async fn wal_delivery_and_sample_have_independent_deadlines_and_expire_safely() 
     let f = fixture().await;
     remove(&f).await;
     let now = Utc::now().timestamp();
-    let deleted = now - 86_400;
+    let deleted = now - 30 * 86_400;
     exec(
         &f.db,
         "UPDATE retired_route SET retired_at=?",
@@ -419,6 +448,7 @@ async fn wal_delivery_and_sample_have_independent_deadlines_and_expire_safely() 
     // Batch compaction stamps a new envelope. Only the item's actual
     // period proves the sample belongs to the final accounting window.
     let mut compacted = sample(f.node, 3, &[(f.route, "ingress")]);
+    compacted.reported_at_unix = now;
     compacted.items[0].period_hour_unix = deleted + 60;
     let mut outside = compacted.clone();
     outside.items[0].period_hour_unix += 1;
@@ -446,7 +476,7 @@ async fn wal_delivery_and_sample_have_independent_deadlines_and_expire_safely() 
     }
     let mut expired_sample = compacted.clone();
     expired_sample.seq_id = 1;
-    expired_sample.items[0].period_hour_unix = deleted - 7 * 86_400;
+    expired_sample.items[0].period_hour_unix = now - 32 * 86_400;
     f.svc
         .ingest_and_flush(f.node, expired_sample)
         .await
@@ -470,7 +500,7 @@ async fn wal_delivery_and_sample_have_independent_deadlines_and_expire_safely() 
     exec(
         &f.db,
         "UPDATE retired_route SET retired_at=?",
-        vec![tv(now - 8 * 86_400)],
+        vec![tv(now - 32 * 86_400)],
     )
     .await;
     let new_report = IngestBatch {
@@ -642,17 +672,21 @@ async fn duplicate_route_uuid_cannot_reassign_retired_ingress_to_another_workspa
 }
 
 #[tokio::test]
-async fn withdrawn_peer_only_preserves_its_local_leg() {
+async fn released_external_reservation_only_preserves_its_local_leg() {
     let f = fixture().await;
     let remote = id(10);
     extra_node(&f, remote).await;
     let hops = json!([{"hop_index":0,"scheme":"tls","node_id":f.node,"origin":"peer","endpoint":"peer.invalid:443"}]);
+    // User metadata with the same field name cannot change the reporter
+    // or block release of the socket reserved by the assignment owner.
     exec(
         &f.db,
-        "UPDATE route SET hops_json=?, metadata=?",
+        "UPDATE route SET hops_json=?, metadata=?,
+         guard_policy_json=json_set(guard_policy_json, '$.external_reservation', json(?))",
         vec![
             hops.into(),
-            json!({"ingress":remote,"withdrawn":true}).into(),
+            json!({"external_reservation":{"reporter":remote,"released":false}}).into(),
+            json!({"reporter":f.node,"released":true}).into(),
         ],
     )
     .await;

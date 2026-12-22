@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
-import { type RouteTransport, useRouteTransports } from '../../app/plugins';
+import type { RouteTransport } from '../../app/plugins';
+import { useListenerTransports } from './transportFields';
 import { editablePorts } from './transport';
 import { TransportFields } from './transportFields';
 import { Cable, Globe, ShieldCheck, SlidersHorizontal } from 'lucide-react';
@@ -39,7 +40,7 @@ export function NodeConnection({ node, form, pending, children }: {
   const { register, control, formState: { errors } } = form;
   const mode = useWatch({ control, name: 'connectionMode' });
   const [address, clients] = useWatch({ control, name: ['tunnelAddr', 'publicAddrs'] });
-  const transports = useRouteTransports();
+  const transports = useListenerTransports();
   const modes = nodeModes(node, transports);
   const managed = managedEndpoint(node?.tunnel_endpoint);
   const manual = mode === 'manual';

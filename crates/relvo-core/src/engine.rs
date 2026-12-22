@@ -1,5 +1,6 @@
 //! Locally compiled community rules. Callers resolve direct targets under local policy.
 mod plan;
+mod prepare;
 mod rates;
 mod reconcile;
 mod route;
@@ -100,35 +101,55 @@ impl Rule {
     fn route<'a>(&self, rt: &Runtime, hops: &'a [ResolvedHop]) -> io::Result<&'a [ResolvedHop]> {
         // Nil-Uuid convention, both directions: tls/wss hops MUST carry a
         // non-nil node (the authenticated identity `connect_hop` binds),
-        // while raw/cdn_wss hops MUST carry nil — those transports can
-        // never report an authenticated `peer_node_id`, so a non-nil
+        // while raw and standalone CDN hops MUST carry nil. Only the
+        // enrolled CDN transport authenticates the next agent, so a non-nil
         // binding could never be verified and the dial paths would fail
         // closed at runtime. Custom/other schemes are unchanged: either
         // value is allowed here and the runtime peer check in the dial
         // paths governs. Every non-nil hop node must additionally be
         // distinct and different from the local node.
-        let mut seen = HashSet::from([rt.local_node]);
-        let unknown_scheme =
-            |h: &ResolvedHop| !matches!(h.scheme.as_str(), "tls" | "wss" | "raw" | "cdn_wss");
-        if hops.len() > 3
+        // The sender can dial only its local edge. All further decisions
+        // are made by a receiver against that receiver's own signed view.
+        if hops.len() > 1
             || hops.iter().map(|h| &h.node_id).ne(&self.hops)
             || hops.first().is_some_and(|h| {
-                if h.scheme == crate::tunnel_server::RETURN_TLS {
+                if let Some(raw) = h.pro_extensions.get(relvo_proto::stage::CAPABILITY)
+                    && (!rt.transports.supports_native_route(&h.scheme)
+                        || !h.valid_stage_metadata()
+                        || h.tunnel_credential.is_some()
+                        || !relvo_proto::stage::Stage::parse(raw).is_ok_and(|stage| {
+                            if h.grant.is_some() {
+                                self.protocol == Protocol::Tcp
+                                    && h.scheme == "tls"
+                                    && stage.remaining == 2
+                            } else {
+                                stage.remaining > 0
+                            }
+                        }))
+                {
+                    return true;
+                }
+                if let Some(scheme) = crate::tunnel_server::return_transport(&h.scheme) {
                     hops.len() != 1
                         || h.node_id.is_nil()
                         || h.grant.is_some()
-                        || rt.transports.get("tls").is_none()
+                        || rt.transports.return_capacity(scheme) == 0
                 } else {
                     rt.transports.get(&h.scheme).is_none()
                 }
             })
-            || hops.iter().skip(1).any(unknown_scheme)
             || hops.iter().any(|h| {
+                if h.scheme == "cdn_wss" && rt.transports.has_enrolled_cdn() {
+                    return h.node_id.is_nil()
+                        || !h
+                            .pro_extensions
+                            .contains_key(relvo_proto::stage::CAPABILITY);
+                }
                 (matches!(h.scheme.as_str(), "tls" | "wss") && h.node_id == Uuid::nil())
                     || (matches!(h.scheme.as_str(), "raw" | "cdn_wss") && h.node_id != Uuid::nil())
             })
             || hops.iter().any(|h| {
-                (h.node_id != Uuid::nil() && !seen.insert(h.node_id))
+                (h.node_id != Uuid::nil() && h.node_id == rt.local_node)
                     || h.endpoint.trim().is_empty()
             })
         {
@@ -165,6 +186,7 @@ impl Active {
             None => Arc::new(route),
         };
         Handler {
+            udp_proxy: self.rule.udp_proxy.clone(),
             udp_idle_override: self.rule.udp_idle_override,
             tcp: TcpModule {
                 config: TcpConfig {
@@ -193,6 +215,7 @@ impl Active {
 struct Active {
     rule: Arc<Rule>,
     path: Arc<[ResolvedHop]>,
+    preparation: Option<Arc<prepare::Preparation>>,
     sessions: Arc<CancellationToken>,
     log: Log,
     metrics: Arc<RuleMetrics>,
@@ -205,7 +228,7 @@ struct Active {
 
 /// Builds the [`TargetSelector`] for one handler minted from a static
 /// [`RouteDecision`]. Installed via [`RuleManager::with_selector_factory`]
-/// so an embedding build (e.g. a Pro balancer) can substitute its own
+/// so an application can supply its own
 /// selector instead of the decision serving as its own selector.
 pub type SelectorFactory = dyn Fn(&RouteDecision) -> Arc<dyn TargetSelector> + Send + Sync;
 
@@ -218,13 +241,19 @@ pub struct RuleManager {
     view_sessions: HashMap<Uuid, Weak<CancellationToken>>,
     pub(crate) listeners: BTreeMap<ListenerKey, PortDispatcher>,
     owners: HashMap<ListenerKey, Uuid>,
-    retiring: BTreeMap<ListenerKey, (Uuid, JoinHandle<()>)>,
+    retiring: BTreeMap<ListenerKey, Retiring>,
     pub(crate) root: CancellationToken,
     pub(crate) tasks: TaskTracker,
     route_matcher: Option<Arc<dyn RouteMatcher>>,
     selector_factory: Option<Arc<SelectorFactory>>,
     udp_mux_rules: HashSet<Uuid>,
     signed_udp_mux: HashSet<Uuid>,
+}
+
+struct Retiring {
+    owner: Uuid,
+    task: JoinHandle<()>,
+    stop: Option<CancellationToken>,
 }
 
 impl RuleManager {
@@ -287,8 +316,7 @@ impl RuleManager {
     }
 
     /// Installs the route matcher consulted by every TCP handler this
-    /// manager mints (the injection point for e.g. a Pro TLS-SNI
-    /// matcher). Default `None` = static routing only. The matcher
+    /// manager creates. With `None`, routing stays static. The matcher
     /// can confirm or decline the bound rule; selecting a different
     /// rule drops the connection (see `TcpModule::matcher`).
     #[must_use]
@@ -300,9 +328,8 @@ impl RuleManager {
     /// Installs the factory consulted for every handler this manager
     /// mints: it receives the handler's static [`RouteDecision`] and
     /// returns the [`TargetSelector`] TCP/UDP-tunnel handling actually
-    /// consults per connection (the injection point for e.g. a Pro
-    /// balancer selector). Default `None` = the decision itself is its
-    /// selector, so static routing is unchanged.
+    /// consults per connection. With `None`, the decision itself is
+    /// the selector and routing stays static.
     #[must_use]
     pub fn with_selector_factory(mut self, factory: Option<Arc<SelectorFactory>>) -> Self {
         self.selector_factory = factory;

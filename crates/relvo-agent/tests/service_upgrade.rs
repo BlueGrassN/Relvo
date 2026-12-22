@@ -86,6 +86,6 @@ fn openwrt_service_uses_the_persistent_directory() {
     let spec = ServiceSpec::agent();
     let state = paths.spec_state_dir(&spec);
     assert_eq!(state, Path::new("/etc/relvo/relvo-agent"));
-    let cwd = format!("procd_set_param cwd \"{}\"", state.display());
+    let cwd = format!("\"$NAME\" \"{}\" \"$PROG\"", state.display());
     assert!(render_procd(&spec).contains(&cwd));
 }

@@ -12,16 +12,20 @@ use super::super::{
     RouteService, helpers,
     model::{RouteInput, route_ports},
     ports::{
-        ExistingRoute, candidate_nodes, check_conflicts, load_existing, reservation::Reservation,
-        resolve_ports,
+        ExistingRoute, IngressScope, candidate_nodes, check_conflicts, listener, load_existing,
+        lookup::Lookup, reservation::Reservation, resolve_ports,
     },
-    prepare_with_capabilities,
+    validate::{Source, prepare_listener},
     view::input_from_model,
 };
+use super::PendingOperation;
 use crate::{
     entity::route,
     error::ApiError,
-    hub::{Hub, pending::PortWait},
+    hub::{
+        Hub,
+        pending::{PortOutcome, PortWait},
+    },
     services::quota::{begin_immediate, conflict, map_db, not_found, validation},
 };
 
@@ -89,7 +93,32 @@ impl RouteService {
         id: Uuid,
     ) -> Result<PortChange, ApiError> {
         let tx = begin_immediate(&self.db).await?;
-        let model = locked(&tx, id).await?;
+        let change = self.capture_port(&tx, workspace, id, None).await?;
+        tx.commit().await.map_err(map_db)?;
+        Ok(change)
+    }
+
+    /// Capture the exact version and placement of a newly staged listener.
+    /// Call only after `create_in` validated every listener in this same
+    /// transaction. No route is changed by arming the watch.
+    pub async fn begin_port_change_in(
+        &self,
+        tx: &DatabaseTransaction,
+        workspace: Uuid,
+        staged: &PendingOperation,
+    ) -> Result<PortChange, ApiError> {
+        self.capture_port(tx, workspace, staged.model().id, Some(staged))
+            .await
+    }
+
+    async fn capture_port(
+        &self,
+        tx: &DatabaseTransaction,
+        workspace: Uuid,
+        id: Uuid,
+        staged: Option<&PendingOperation>,
+    ) -> Result<PortChange, ApiError> {
+        let model = locked(tx, id).await?;
         super::super::peer::ordinary(&model)?;
         if model.workspace_id != workspace {
             return Err(ApiError::forbidden("workspace changed"));
@@ -105,14 +134,32 @@ impl RouteService {
         {
             return Err(validation("rule_id", "expected an active single-port rule"));
         }
-        let socket = load_existing(&tx)
-            .await?
-            .into_iter()
-            .find(|r| r.id == id)
-            .ok_or_else(|| not_found("route", id))?;
+        let versions = versions(tx, &model).await?;
+        let socket = if let Some(op) = staged {
+            if !op.matches_created(&model) {
+                return Err(conflict("staged listener changed"));
+            }
+            // The confirmation and the compensating lease must refer to
+            // exactly the same locked membership, including all group nodes.
+            let scope = match model.pinned_ingress_node_id {
+                Some(node) => IngressScope::Pinned(node),
+                None => IngressScope::Group {
+                    id: model.ingress_group_id,
+                    nodes: std::sync::Arc::new(versions.keys().copied().collect()),
+                },
+            };
+            listener(&model, scope)?
+        } else {
+            let input = input_from_model(&model)?;
+            self.capabilities.require_available(&model, &input)?;
+            Lookup::current(tx, &input, Some(id))
+                .await?
+                .rows
+                .into_iter()
+                .find(|row| row.id == id)
+                .ok_or_else(|| not_found("route", id))?
+        };
         let lease = Reservation::acquire(&socket)?;
-        let versions = versions(&tx, &model).await?;
-        tx.commit().await.map_err(map_db)?;
         Ok(PortChange {
             service: self.clone(),
             original: model.clone(),
@@ -127,6 +174,26 @@ impl RouteService {
 }
 
 impl PortChange {
+    /// A failed registration is never evidence of a successful bind.
+    pub fn watch_current(&self, hub: &Hub) -> Result<PortAttempt, ApiError> {
+        let port = u16::try_from(route_ports(&self.current).0)
+            .map_err(|_| validation("port", "invalid port"))?;
+        Ok(PortAttempt {
+            port,
+            ingress: self.versions.keys().copied().collect(),
+            wait: Some(hub.watch_port(self.current.id, port, &self.versions)?),
+        })
+    }
+
+    /// Wait for one terminal result per ingress. A projection delayed until
+    /// its receiver is ready may be signed after the transaction generation.
+    pub async fn observe(&mut self, wait: PortWait) -> PortOutcome {
+        let Ok(port) = u16::try_from(route_ports(&self.current).0) else {
+            return PortOutcome::Rejected;
+        };
+        wait.result(self.current.id, port, &mut self.versions).await
+    }
+
     async fn checked(&self) -> Result<DatabaseTransaction, ApiError> {
         let tx = begin_immediate(&self.service.db).await?;
         let current = locked(&tx, self.current.id).await?;
@@ -150,14 +217,16 @@ impl PortChange {
         rejected: &[u16],
     ) -> Result<RouteInput, ApiError> {
         let mut input = input_from_model(&self.current)?;
-        let mut existing = load_existing(tx).await?;
         let id = self.current.id;
-        if let Some(port) = manual {
+        let mut existing;
+        let source = if let Some(port) = manual {
             if port == 0 {
                 return Err(validation("port", "expected a nonzero port"));
             }
             input.listen_port_start = u32::from(port);
+            Source::Current
         } else {
+            existing = load_existing(tx).await?;
             input.listen_port_start = 0;
             input.listen_port_end = 0;
             input.matcher_value.clear();
@@ -176,17 +245,11 @@ impl PortChange {
             }
             input.listen_port_start = resolve_ports(tx, &input, &existing, Some(id)).await?.0;
             existing.truncate(count);
-        }
+            Source::Snapshot(&existing)
+        };
         input.listen_port_end = input.listen_port_start;
         input.matcher_value = input.listen_port_start.to_string();
-        prepare_with_capabilities(
-            tx,
-            &mut input,
-            &existing,
-            Some(id),
-            &self.service.capabilities,
-        )
-        .await?;
+        prepare_listener(tx, &mut input, source, Some(id), &self.service.capabilities).await?;
         Ok(input)
     }
 
@@ -229,6 +292,11 @@ impl PortChange {
         let wait = hub
             .map(|h| h.watch_port(updated.id, port, &next))
             .transpose()?;
+        if wait.is_none() {
+            self.service
+                .stage_change(&tx, Some(&self.current), &updated, "updated")
+                .await?;
+        }
         self.previous = Some(std::mem::replace(&mut self.current, updated));
         self.versions = next;
         self.attempts += 1;
@@ -266,7 +334,11 @@ impl PortChange {
     /// Recheck the exact candidate under the lock held until the
     /// confirmation receipt has been archived.
     pub async fn confirmation(&self) -> Result<DatabaseTransaction, ApiError> {
-        self.checked().await
+        let tx = self.checked().await?;
+        self.service
+            .stage_change(&tx, Some(&self.original), &self.current, "port_confirmed")
+            .await?;
+        Ok(tx)
     }
 
     /// Restore the durable placement under a deadline. The explicit push
@@ -325,11 +397,14 @@ impl PortChange {
             self.socket.end,
         )?;
         let affected = helpers::affected_nodes(&tx, &input_from_model(&row)?).await?;
-        let mut active = row.into_active_model();
+        let mut active = row.clone().into_active_model();
         active.matcher_value = Set(self.original.matcher_value.clone());
         active.guard_policy_json = Set(self.original.guard_policy_json.clone());
         let updated = active.update(&tx).await.map_err(map_db)?;
         helpers::bump_nodes(&tx, &affected).await?;
+        self.service
+            .stage_change(&tx, Some(&row), &updated, "port_restored")
+            .await?;
         Ok((tx, Some(updated)))
     }
 

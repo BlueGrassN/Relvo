@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use super::pacing::{Activity, RELAY_BUFFER_BYTES, RateBuckets, copy_with_progress, with_idle};
+use super::pacing::{Activity, RateBuckets, copy_with_progress, with_idle};
 use super::{TcpModule, inspect};
 use crate::CoreError;
 
@@ -43,10 +43,9 @@ impl TcpModule {
         if let Some(metrics) = &self.config.metrics {
             let n = bytes as u64;
             match direction {
-                RelayDirection::AtoB => metrics.raw_in.add(n),
-                RelayDirection::BtoA => metrics.raw_out.add(n),
+                RelayDirection::AtoB => metrics.record_payload(n, 0, n),
+                RelayDirection::BtoA => metrics.record_payload(0, n, n),
             }
-            metrics.add_forwarded(n);
         }
     }
 
@@ -90,7 +89,10 @@ impl TcpModule {
                 .await?
                 .0;
             }
-            let mut rx = BufReader::with_capacity(RELAY_BUFFER_BYTES, prefix.as_ref().chain(rx));
+            let mut rx = BufReader::with_capacity(
+                relvo_sys_io::memory::copy_buffer_bytes(),
+                prefix.as_ref().chain(rx),
+            );
             copy_with_progress(
                 &mut rx,
                 &mut up_tx,
@@ -100,7 +102,7 @@ impl TcpModule {
             )
             .await
         };
-        let mut up_rx = BufReader::with_capacity(RELAY_BUFFER_BYTES, up_rx);
+        let mut up_rx = BufReader::with_capacity(relvo_sys_io::memory::copy_buffer_bytes(), up_rx);
         let download = copy_with_progress(
             &mut up_rx,
             &mut tx,
@@ -245,8 +247,10 @@ impl TcpModule {
             }?
         };
         if downstream_done {
-            let mut rx =
-                BufReader::with_capacity(RELAY_BUFFER_BYTES, prefix.as_ref().chain(client));
+            let mut rx = BufReader::with_capacity(
+                relvo_sys_io::memory::copy_buffer_bytes(),
+                prefix.as_ref().chain(client),
+            );
             let upload_bucket = buckets.as_ref().map(|buckets| buckets.upload.clone());
             let upload = copy_with_progress(
                 &mut rx,

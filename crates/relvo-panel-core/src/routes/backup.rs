@@ -16,6 +16,7 @@ pub mod config;
 pub mod secrets;
 pub mod store;
 
+use crate::backup::{events::BackupResult, scheduler::status::Destination};
 use std::sync::Arc;
 
 use axum::Json;
@@ -120,16 +121,29 @@ async fn put_config(
     )))
 }
 
+/// Export under the same security-admin check and outcome journal as the UI.
+pub async fn download(
+    state: &AppState,
+    subject: &AuthSubject,
+    passphrase: &[u8],
+) -> Result<(Vec<u8>, BackupManifest), ApiError> {
+    require_admin(state, subject).await?;
+    let result = backup_service(state)?.export_bytes(passphrase).await;
+    BackupResult::Download {
+        completed: result.is_ok(),
+    }
+    .record(&state.db, state.event_bus.as_ref())
+    .await;
+    result
+}
+
 async fn export_backup(
     State(state): State<AppState>,
     AuthSubjectExtractor(subject): AuthSubjectExtractor,
     Json(body): Json<ExportRequest>,
 ) -> Result<Response, ApiError> {
-    require_admin(&state, &subject).await?;
     let passphrase: Zeroizing<String> = body.passphrase.into_zeroizing();
-    let (bytes, manifest) = backup_service(&state)?
-        .export_bytes(passphrase.as_bytes())
-        .await?;
+    let (bytes, manifest) = download(&state, &subject, passphrase.as_bytes()).await?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -158,6 +172,7 @@ async fn validate_restore(
     Ok(Json(ApiResponse::new(serde_json::json!({
         "manifest": manifest_json(&report.manifest),
         "ca_verified": report.ca_verified,
+        "requires_offline_import": report.requires_offline_import,
     }))))
 }
 
@@ -176,6 +191,7 @@ async fn stage_restore(
         "validation": {
             "manifest": manifest_json(&report.validation.manifest),
             "ca_verified": report.validation.ca_verified,
+            "requires_offline_import": report.validation.requires_offline_import,
         },
         "restart_required": true,
     }))))
@@ -186,12 +202,38 @@ async fn push_now(
     AuthSubjectExtractor(subject): AuthSubjectExtractor,
     Json(body): Json<PushRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
-    require_admin(&state, &subject).await?;
-    if !matches!(body.sink.as_str(), "telegram" | "s3" | "webdav") {
-        return Err(ApiError::bad_request("unknown backup sink"));
+    push(&state, &subject, &body.sink).await?;
+    Ok(Json(ApiResponse::new(
+        serde_json::json!({"sink": body.sink, "pushed": true}),
+    )))
+}
+
+/// Push only to an already configured destination using its stored credentials.
+pub async fn push(
+    state: &AppState,
+    subject: &AuthSubject,
+    destination: &str,
+) -> Result<(), ApiError> {
+    require_admin(state, subject).await?;
+    let sink = match destination {
+        "telegram" => Destination::Telegram,
+        "s3" => Destination::S3,
+        "webdav" => Destination::Webdav,
+        _ => return Err(ApiError::bad_request("unknown backup sink")),
+    };
+    let result = deliver(state, destination).await;
+    BackupResult::Push {
+        sink,
+        completed: result.is_ok(),
     }
-    let (passphrase, sink) = store::resolve_push(&state, &body.sink).await?;
-    let (bytes, manifest) = backup_service(&state)?.export_bytes(&passphrase).await?;
+    .record(&state.db, state.event_bus.as_ref())
+    .await;
+    result
+}
+
+async fn deliver(state: &AppState, destination: &str) -> Result<(), ApiError> {
+    let (passphrase, sink) = store::resolve_push(state, destination).await?;
+    let (bytes, manifest) = backup_service(state)?.export_bytes(&passphrase).await?;
     let file_name = download_filename(&manifest);
     match sink {
         store::ResolvedSink::Telegram(cfg) => {
@@ -204,10 +246,7 @@ async fn push_now(
             crate::backup::webdav::push_bytes(&cfg, &file_name, &bytes).await?;
         }
     }
-    Ok(Json(ApiResponse::new(serde_json::json!({
-        "sink": body.sink,
-        "pushed": true,
-    }))))
+    Ok(())
 }
 
 /// Backup router (full `/api/v1/backup/...` paths, like

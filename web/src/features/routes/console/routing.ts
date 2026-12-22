@@ -1,6 +1,7 @@
 import { reuseSelection, type PathSelection } from '../paths/selection';
 import { validAddress, type PathInventory } from '../paths/inventory';
 import { routeDisplayAddress } from '../billing';
+import { ruleManagement } from '../routeAccess';
 import type { NodeGroupResponse, NodeResponse, RouteResponse } from '../routesApi';
 
 export interface ReuseDraft {
@@ -10,7 +11,7 @@ export interface ReuseDraft {
 
 export function reuseDraft(rule: RouteResponse, workspace: string | undefined, inventory: PathInventory): ReuseDraft | null {
   if (!inventory.userId || !workspace || rule.workspace_id !== workspace || rule.lifecycle_state !== 'active'
-      || !Array.isArray(rule.hops) || rule.direction !== 'forward' || rule.matcher_type !== 'port'
+      || !Array.isArray(rule.hops) || ruleManagement(rule) || rule.direction !== 'forward' || rule.matcher_type !== 'port'
       || !['tcp', 'udp', 'tcp_udp'].includes(rule.protocol)) return null;
   const rates = [rule.rate_limit?.default_rate_bps, rule.bandwidth_up_bps, rule.bandwidth_down_bps];
   if (rates.some(rate => rate != null && (!Number.isSafeInteger(rate) || rate < 0))) return null;

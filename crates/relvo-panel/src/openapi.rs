@@ -1,31 +1,9 @@
-//! `export-openapi` support (`M2-W2-02`, fix round 1).
-//!
-//! panel-core DTOs carry `ToSchema`, but no handler carries a
-//! `#[utoipa::path]` attribute and there is no landed `OpenApi`
-//! derive (verified by grep on the base). The binary therefore
-//! declares documentation-only stub path fns for **every mounted
-//! route** (routing lives in `router.rs` against the landed
-//! panel-core routers); the export test pins the exported
-//! path-key set against a hand-enumerated inventory (it does
-//! not introspect `router.rs` — sync is by review).
-//! Path convention: keys are relative to the secret root
-//! (`{secret_base_path}`), i.e. API operations are
-//! `/api/v1/...`. The agent WebSocket lives on a separate mTLS listener.
-//! The ACME challenge is mounted at the site root (`/.well-known/...`),
-//! outside the secret base path.
-//! Successful API bodies use the
-//! frozen `ApiResponse<T>` envelope (noted per-operation);
-//! `/api/v1/health` is the bare-shape exception. Full
-//! request/response schemas are a follow-up CCR once panel-core
-//! annotates its handlers (see card report). CI regenerates
-//! `web/src/api/generated.ts` from this export and fails on
-//! drift (`web-ci` job in `ci.yml`); keep the stub inventory in
-//! sync when adding mounted routes.
-//!
-//! Community builds expose this only via the CLI subcommand —
-//! never as an HTTP endpoint (blueprint: `OpenAPI` HTTP exposure
-//! is Pro-only).
+//! Console type-generation schema, relative to the configured mount point.
+//! The private control socket is a separate mTLS listener. The ACME
+//! challenge is mounted at the site root. Keep the route inventory test and
+//! the generated browser bindings in sync whenever a handler changes.
 
+use crate::router::agent_settings::{AgentAddress, AgentSettings};
 use axum::extract::Path;
 use utoipa::OpenApi;
 use uuid::Uuid;
@@ -37,16 +15,18 @@ use relvo_panel_core::dto::tunnel_template::{
 use relvo_panel_core::dto::{
     ApiResponse, CapabilitiesResponse, ChangePasswordRequest, ChangePasswordResponse,
     ExportPortTableResponse, HealthResponse, NodeCreateRequest, NodeResponse, NodeUpdateRequest,
-    QuotaPolicyCreateRequest, QuotaPolicyResponse, QuotaPolicyUpdateRequest, RouteCreateRequest,
-    RouteResponse, RouteUpdateRequest,
+    QuotaPolicyCreateRequest, QuotaPolicyResponse, QuotaPolicyUpdateRequest, RingLogSnapshotDto,
+    RouteCreateRequest, RoutePreviewResponse, RouteResponse, RouteUpdateRequest,
 };
+use relvo_panel_core::services::ca::rotation::{RotationRequest, RotationStatus};
+use relvo_panel_core::services::node_group::sources::GroupSources;
 
-/// Panel API document assembled for CLI export.
+/// Panel API document assembled for web development.
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "Relvo Panel API",
-        version = "0.1.0",
+        version = env!("CARGO_PKG_VERSION"),
         description = "Paths are relative to the secret base path. API successes use the ApiResponse envelope except /api/v1/health (bare). Exception: /.well-known/acme-challenge/{token} is mounted at the site root, outside the secret base path."
     ),
     paths(
@@ -57,13 +37,15 @@ use relvo_panel_core::dto::{
         stubs::logout,
         stubs::me,
         stubs::stream_events,
-        stubs::traffic_batches,
         stubs::traffic_route_rollups,
         stubs::traffic_node_rollups,
+        stubs::traffic_node_interfaces,
         stubs::list_nodes,
         routes::patch_route,
         stubs::create_node,
         stubs::get_node,
+        relvo_panel_core::routes::nodes::user_rates::get,
+        relvo_panel_core::routes::nodes::user_rates::set,
         stubs::update_node,
         stubs::delete_node,
         stubs::drain_node,
@@ -72,9 +54,14 @@ use relvo_panel_core::dto::{
         stubs::list_groups,
         stubs::create_group,
         stubs::get_group,
+        stubs::group_ports,
         stubs::cert_revoke_node,
+        stubs::ca_status,
+        stubs::advance_ca,
         stubs::update_group,
         stubs::delete_group,
+        stubs::get_sources,
+        stubs::set_sources,
         stubs::list_members,
         stubs::add_member,
         stubs::replace_members,
@@ -83,8 +70,9 @@ use relvo_panel_core::dto::{
         routes::replace_templates,
         routes::list_routes,
         routes::create_route,
+        routes::preview_create,
+        routes::preview_update,
         routes::batch_routes,
-        routes::get_route_by_ref,
         routes::get_route,
         routes::update_route,
         routes::delete_route,
@@ -115,6 +103,7 @@ use relvo_panel_core::dto::{
         stubs::revoke_invite,
         stubs::get_security_settings,
         stubs::update_security_settings,
+        stubs::test_alert_channel,
         stubs::unlock_login_lockout,
         stubs::list_security_events,
         stubs::list_announcements,
@@ -124,10 +113,14 @@ use relvo_panel_core::dto::{
         stubs::patch_announcement,
         stubs::delete_announcement,
         stubs::batch_ops,
+        routes::preview_batch_ops,
         stubs::export_port_table,
+        relvo_panel_core::routes::diag::links::read,
         stubs::diag_reachability,
         stubs::diag_segment,
         stubs::diag_throughput,
+        relvo_panel_core::routes::diag::run_path,
+        relvo_panel_core::routes::diag::listener::check,
         stubs::ring_log,
         stubs::status_page,
         stubs::get_backup_config,
@@ -145,33 +138,56 @@ use relvo_panel_core::dto::{
         stubs::install_binary,
         stubs::acme_challenge
     ),
-    components(schemas(HealthResponse, CapabilitiesResponse, ApiErrorBody,
+    components(schemas(AgentAddress, ApiResponse<AgentSettings>, HealthResponse, CapabilitiesResponse, ApiErrorBody,
         ChangePasswordRequest, ChangePasswordResponse, ApiResponse<ChangePasswordResponse>,
         TunnelTemplateLeg, TunnelTemplate, TunnelTemplateCatalog, TunnelTemplateUpdate,
         ApiResponse<TunnelTemplateCatalog>, RouteCreateRequest, RouteUpdateRequest,
-        ApiResponse<RouteResponse>, ApiResponse<ExportPortTableResponse>,
+        ApiResponse<RouteResponse>, ApiResponse<RoutePreviewResponse>, ApiResponse<ExportPortTableResponse>,
         NodeCreateRequest, NodeUpdateRequest, ApiResponse<NodeResponse>,
+        relvo_panel_core::routes::nodes::user_rates::NodeUserRate,
+        ApiResponse<relvo_panel_core::routes::nodes::user_rates::NodeUserRate>,
+        RotationRequest, ApiResponse<RotationStatus>,
+        GroupSources, ApiResponse<GroupSources>,
         QuotaPolicyCreateRequest, QuotaPolicyUpdateRequest, ApiResponse<QuotaPolicyResponse>))
 )]
-pub struct ApiDoc;
+struct ApiDoc;
 
 /// Render the full document as pretty JSON.
 pub fn export_json() -> anyhow::Result<String> {
-    ApiDoc::openapi()
-        .to_pretty_json()
-        .map_err(|err| anyhow::anyhow!("openapi serialization failed: {err}"))
+    let mut doc = serde_json::to_value(ApiDoc::openapi())?;
+    schema::collections(&mut doc)?;
+    security::register(&mut doc)?;
+    operations::register(&mut doc)?;
+    schema::complete(&mut doc)?;
+    Ok(serde_json::to_string_pretty(&doc)?)
 }
 
+mod operations;
 #[allow(dead_code)]
 mod routes;
+mod schema;
+mod security;
 
 #[allow(dead_code)]
 mod stubs {
+    use super::{AgentAddress, AgentSettings};
     use super::{
         ApiErrorBody, ApiResponse, CapabilitiesResponse, ChangePasswordRequest,
-        ChangePasswordResponse, ExportPortTableResponse, HealthResponse, NodeCreateRequest,
-        NodeResponse, NodeUpdateRequest, Path, QuotaPolicyCreateRequest, QuotaPolicyResponse,
-        QuotaPolicyUpdateRequest, Uuid,
+        ChangePasswordResponse, ExportPortTableResponse, GroupSources, HealthResponse,
+        NodeCreateRequest, NodeResponse, NodeUpdateRequest, Path, QuotaPolicyCreateRequest,
+        QuotaPolicyResponse, QuotaPolicyUpdateRequest, RingLogSnapshotDto, RotationRequest,
+        RotationStatus, Uuid,
+    };
+    use relvo_panel_core::{
+        dto::{
+            EnrollTokenCreateRequest, EnrollTokenResponse, NodeDrainRequest,
+            NodeGroupCreateRequest, NodeGroupMemberDto, NodeGroupMembersRequest,
+            NodeGroupPortsResponse, NodeGroupResponse, NodeGroupUpdateRequest,
+            NodeTrafficRollupResponse, PageResponse, QuotaGrantAdjustRequest,
+            QuotaGrantCreateRequest, QuotaGrantExtendRequest, QuotaGrantResetRequest,
+            QuotaGrantResponse, TrafficRollupResponse, billing::InterfaceTrafficResponse,
+        },
+        routes::nodes::handlers::{CertRevokeRequest, CertRevokeResponse},
     };
 
     #[utoipa::path(get, path = "/api/v1/health", responses((status = 200, description = "Panel liveness (bare shape, no envelope)", body = HealthResponse)))]
@@ -204,70 +220,102 @@ mod stubs {
     #[utoipa::path(get, path = "/api/v1/stream/events", responses((status = 200, description = "Server-sent panel events, text/event-stream (session cookie required)"), (status = 401, description = "Unauthenticated", body = ApiErrorBody)))]
     pub fn stream_events() {}
 
-    #[utoipa::path(post, path = "/api/v1/traffic/batches", responses((status = 200, description = "Ingest one traffic batch (ApiResponse envelope; agent-authenticated node required)"), (status = 401, description = "Missing agent identity", body = ApiErrorBody)))]
-    pub fn traffic_batches() {}
-
-    #[utoipa::path(get, path = "/api/v1/traffic/routes/{route_id}/rollups", responses((status = 200, description = "Per-route traffic rollups (ApiResponse envelope)")), params(("route_id" = Uuid, description = "Route id")))]
+    #[utoipa::path(get, path = "/api/v1/traffic/routes/{route_id}/rollups", responses((status = 200, description = "Per-route traffic rollups (ApiResponse envelope)", body = ApiResponse<PageResponse<TrafficRollupResponse>>)), params(("route_id" = Uuid, description = "Route id")))]
     pub fn traffic_route_rollups(Path(_route_id): Path<Uuid>) {}
 
-    #[utoipa::path(get, path = "/api/v1/traffic/nodes/{node_id}/rollups", responses((status = 200, description = "Per-node NIC rollups (ApiResponse envelope)")), params(("node_id" = Uuid, description = "Node id")))]
+    #[utoipa::path(get, path = "/api/v1/traffic/nodes/{node_id}/rollups", responses((status = 200, description = "Per-node forwarded traffic and counted quota", body = ApiResponse<PageResponse<NodeTrafficRollupResponse>>)), params(("node_id" = Uuid, description = "Node id")))]
     pub fn traffic_node_rollups(Path(_node_id): Path<Uuid>) {}
 
-    #[utoipa::path(get, path = "/api/v1/nodes", responses((status = 200, description = "List nodes (ApiResponse envelope)")))]
+    /// Operator view of observed network interface traffic, grouped by UTC time bucket.
+    #[utoipa::path(
+        get, path = "/api/v1/traffic/nodes/{node_id}/interfaces",
+        params(("node_id" = Uuid, description = "Node id")),
+        responses((status = 200, description = "Received and transmitted bytes and observed seconds",
+            body = ApiResponse<PageResponse<InterfaceTrafficResponse>>))
+    )]
+    pub fn traffic_node_interfaces(Path(_node_id): Path<Uuid>) {}
+
+    #[utoipa::path(get, path = "/api/v1/nodes", responses((status = 200, description = "List nodes (ApiResponse envelope)", body = ApiResponse<PageResponse<NodeResponse>>)))]
     pub fn list_nodes() {}
 
     #[utoipa::path(post, path = "/api/v1/nodes", request_body = NodeCreateRequest, responses((status = 201, description = "Create node", body = ApiResponse<NodeResponse>)))]
     pub fn create_node() {}
 
-    #[utoipa::path(get, path = "/api/v1/nodes/{id}", responses((status = 200, description = "Get node (ApiResponse envelope)"), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Node id")))]
+    #[utoipa::path(get, path = "/api/v1/nodes/{id}", responses((status = 200, description = "Get node (ApiResponse envelope)", body = ApiResponse<NodeResponse>), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Node id")))]
     pub fn get_node(Path(_id): Path<Uuid>) {}
 
     #[utoipa::path(patch, path = "/api/v1/nodes/{id}", request_body = NodeUpdateRequest, responses((status = 200, description = "Update node", body = ApiResponse<NodeResponse>)), params(("id" = Uuid, description = "Node id")))]
     pub fn update_node(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(delete, path = "/api/v1/nodes/{id}", responses((status = 200, description = "Delete node (ApiResponse envelope)")), params(("id" = Uuid, description = "Node id")))]
+    #[utoipa::path(delete, path = "/api/v1/nodes/{id}", responses((status = 204, description = "Delete node")), params(("id" = Uuid, description = "Node id")))]
     pub fn delete_node(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/nodes/{id}/drain", responses((status = 200, description = "Drain node (ApiResponse envelope)")), params(("id" = Uuid, description = "Node id")))]
+    #[utoipa::path(post, path = "/api/v1/nodes/{id}/drain", request_body = Option<NodeDrainRequest>, responses((status = 200, description = "Drain node (ApiResponse envelope)", body = ApiResponse<NodeResponse>)), params(("id" = Uuid, description = "Node id")))]
     pub fn drain_node(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/nodes/{id}/resume", responses((status = 200, description = "Resume node (ApiResponse envelope)")), params(("id" = Uuid, description = "Node id")))]
+    #[utoipa::path(post, path = "/api/v1/nodes/{id}/resume", responses((status = 200, description = "Resume node (ApiResponse envelope)", body = ApiResponse<NodeResponse>)), params(("id" = Uuid, description = "Node id")))]
     pub fn resume_node(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/nodes/{id}/enroll-token", responses((status = 201, description = "Issue a one-time token separately from the interactive enrollment command. Never cache either.")), params(("id" = Uuid, description = "Node id")))]
+    #[utoipa::path(post, path = "/api/v1/nodes/{id}/enroll-token", request_body = EnrollTokenCreateRequest, responses((status = 201, description = "Issue a one-time token separately from the interactive enrollment command. Never cache either.", body = ApiResponse<EnrollTokenResponse>)), params(("id" = Uuid, description = "Node id")))]
     pub fn issue_enroll_token(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/nodes/{id}/cert-revoke", responses((status = 200, description = "Revoke node certificate: CRL version bump + hub push (ApiResponse envelope)"), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Node id")))]
+    #[utoipa::path(post, path = "/api/v1/nodes/{id}/cert-revoke", request_body = CertRevokeRequest, responses((status = 200, description = "Revoke node certificate: CRL version bump + hub push (ApiResponse envelope)", body = ApiResponse<CertRevokeResponse>), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Node id")))]
     pub fn cert_revoke_node(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(get, path = "/api/v1/node-groups", responses((status = 200, description = "List node groups (ApiResponse envelope)")))]
+    #[utoipa::path(get, path = "/api/v1/security/ca", responses((status = 200, description = "Private CA generation and outstanding node confirmations", body = ApiResponse<RotationStatus>), (status = 403, description = "Site administrator required", body = ApiErrorBody)))]
+    pub fn ca_status() {}
+
+    #[utoipa::path(post, path = "/api/v1/security/ca", request_body = RotationRequest, responses((status = 200, description = "Advance one CA rotation phase", body = ApiResponse<RotationStatus>), (status = 403, description = "Site administrator required", body = ApiErrorBody), (status = 409, description = "Stale generation or outstanding nodes", body = ApiErrorBody)))]
+    pub fn advance_ca() {}
+
+    #[utoipa::path(get, path = "/api/v1/node-groups", responses((status = 200, description = "List node groups (ApiResponse envelope)", body = ApiResponse<PageResponse<NodeGroupResponse>>)))]
     pub fn list_groups() {}
 
-    #[utoipa::path(post, path = "/api/v1/node-groups", responses((status = 201, description = "Create node group (ApiResponse envelope)")))]
+    #[utoipa::path(post, path = "/api/v1/node-groups", request_body = NodeGroupCreateRequest, responses((status = 201, description = "Create node group (ApiResponse envelope)", body = ApiResponse<NodeGroupResponse>)))]
     pub fn create_group() {}
 
-    #[utoipa::path(get, path = "/api/v1/node-groups/{id}", responses((status = 200, description = "Get node group (ApiResponse envelope)"), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Group id")))]
+    #[utoipa::path(get, path = "/api/v1/node-groups/{id}", responses((status = 200, description = "Get node group (ApiResponse envelope)", body = ApiResponse<NodeGroupResponse>), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Group id")))]
     pub fn get_group(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(patch, path = "/api/v1/node-groups/{id}", responses((status = 200, description = "Update node group (ApiResponse envelope)")), params(("id" = Uuid, description = "Group id")))]
+    /// Requires read access to the group and its nodes. Intervals include both endpoints.
+    #[utoipa::path(
+        get, path = "/api/v1/node-groups/{id}/ports",
+        params(("id" = Uuid, description = "Group id")),
+        responses(
+            (status = 200, description = "Shared pool and available ports. Automatic allocation also excludes system and ephemeral ports.",
+                body = ApiResponse<NodeGroupPortsResponse>),
+            (status = 400, description = "Invalid query"),
+            (status = 404, description = "Group not found"),
+            (status = 422, description = "Invalid ingress group or listen address")
+        )
+    )]
+    pub fn group_ports(Path(_id): Path<Uuid>) {}
+
+    #[utoipa::path(patch, path = "/api/v1/node-groups/{id}", request_body = NodeGroupUpdateRequest, responses((status = 200, description = "Update node group (ApiResponse envelope)", body = ApiResponse<NodeGroupResponse>)), params(("id" = Uuid, description = "Group id")))]
     pub fn update_group(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(delete, path = "/api/v1/node-groups/{id}", responses((status = 200, description = "Delete node group (ApiResponse envelope)")), params(("id" = Uuid, description = "Group id")))]
+    #[utoipa::path(delete, path = "/api/v1/node-groups/{id}", responses((status = 204, description = "Delete node group")), params(("id" = Uuid, description = "Group id")))]
     pub fn delete_group(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(get, path = "/api/v1/node-groups/{id}/members", responses((status = 200, description = "List members (ApiResponse envelope)")), params(("id" = Uuid, description = "Group id")))]
+    #[utoipa::path(get, path = "/api/v1/node-groups/{id}/sources", responses((status=200, description="Ingress source restrictions",body=ApiResponse<GroupSources>)), params(("id"=Uuid,description="Group id")))]
+    pub fn get_sources(Path(_id): Path<Uuid>) {}
+
+    #[utoipa::path(put,path="/api/v1/node-groups/{id}/sources",request_body=GroupSources,responses((status=200,description="Updated source restrictions",body=ApiResponse<GroupSources>),(status=409,description="Stale revision")), params(("id"=Uuid,description="Group id")))]
+    pub fn set_sources(Path(_id): Path<Uuid>) {}
+
+    #[utoipa::path(get, path = "/api/v1/node-groups/{id}/members", responses((status = 200, description = "List members (ApiResponse envelope)", body = ApiResponse<Vec<NodeGroupMemberDto>>)), params(("id" = Uuid, description = "Group id")))]
     pub fn list_members(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/node-groups/{id}/members", responses((status = 200, description = "Add member (ApiResponse envelope)")), params(("id" = Uuid, description = "Group id")))]
+    #[utoipa::path(post, path = "/api/v1/node-groups/{id}/members", request_body = NodeGroupMemberDto, responses((status = 201, description = "Add member (ApiResponse envelope)", body = ApiResponse<NodeGroupMemberDto>)), params(("id" = Uuid, description = "Group id")))]
     pub fn add_member(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(put, path = "/api/v1/node-groups/{id}/members", responses((status = 200, description = "Replace members (ApiResponse envelope)")), params(("id" = Uuid, description = "Group id")))]
+    #[utoipa::path(put, path = "/api/v1/node-groups/{id}/members", request_body = NodeGroupMembersRequest, responses((status = 200, description = "Replace members (ApiResponse envelope)", body = ApiResponse<Vec<NodeGroupMemberDto>>)), params(("id" = Uuid, description = "Group id")))]
     pub fn replace_members(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(delete, path = "/api/v1/node-groups/{id}/members/{node_id}", responses((status = 200, description = "Remove member (ApiResponse envelope)")), params(("id" = Uuid, description = "Group id"), ("node_id" = Uuid, description = "Node id")))]
+    #[utoipa::path(delete, path = "/api/v1/node-groups/{id}/members/{node_id}", responses((status = 204, description = "Remove member")), params(("id" = Uuid, description = "Group id"), ("node_id" = Uuid, description = "Node id")))]
     pub fn remove_member(Path((_id, _node_id)): Path<(Uuid, Uuid)>) {}
 
-    #[utoipa::path(get, path = "/api/v1/quota-policies", responses((status = 200, description = "List quota policies (ApiResponse envelope)")))]
+    #[utoipa::path(get, path = "/api/v1/quota-policies", responses((status = 200, description = "List quota policies (ApiResponse envelope)", body = ApiResponse<PageResponse<QuotaPolicyResponse>>)))]
     pub fn list_policies() {}
 
     #[utoipa::path(post, path = "/api/v1/quota-policies", request_body = QuotaPolicyCreateRequest, responses((status = 201, description = "Create quota policy", body = ApiResponse<QuotaPolicyResponse>)))]
@@ -282,28 +330,28 @@ mod stubs {
     #[utoipa::path(patch, path = "/api/v1/quota-policies/{id}", request_body = QuotaPolicyUpdateRequest, responses((status = 200, description = "Patch quota policy", body = ApiResponse<QuotaPolicyResponse>)), params(("id" = Uuid, description = "Policy id")))]
     pub fn patch_policy(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(delete, path = "/api/v1/quota-policies/{id}", responses((status = 200, description = "Delete quota policy (ApiResponse envelope)")), params(("id" = Uuid, description = "Policy id")))]
+    #[utoipa::path(delete, path = "/api/v1/quota-policies/{id}", responses((status = 204, description = "Delete quota policy")), params(("id" = Uuid, description = "Policy id")))]
     pub fn delete_policy(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(get, path = "/api/v1/quota-grants", responses((status = 200, description = "List quota grants (ApiResponse envelope)")))]
+    #[utoipa::path(get, path = "/api/v1/quota-grants", responses((status = 200, description = "List quota grants (ApiResponse envelope)", body = ApiResponse<PageResponse<QuotaGrantResponse>>)))]
     pub fn list_grants() {}
 
-    #[utoipa::path(post, path = "/api/v1/quota-grants", responses((status = 201, description = "Create quota grant (ApiResponse envelope)")))]
+    #[utoipa::path(post, path = "/api/v1/quota-grants", request_body = QuotaGrantCreateRequest, responses((status = 201, description = "Create quota grant (ApiResponse envelope)", body = ApiResponse<QuotaGrantResponse>)))]
     pub fn create_grant() {}
 
-    #[utoipa::path(get, path = "/api/v1/quota-grants/{id}", responses((status = 200, description = "Get quota grant (ApiResponse envelope)"), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Grant id")))]
+    #[utoipa::path(get, path = "/api/v1/quota-grants/{id}", responses((status = 200, description = "Get quota grant (ApiResponse envelope)", body = ApiResponse<QuotaGrantResponse>), (status = 404, description = "Not found", body = ApiErrorBody)), params(("id" = Uuid, description = "Grant id")))]
     pub fn get_grant(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(delete, path = "/api/v1/quota-grants/{id}", responses((status = 200, description = "Delete quota grant (ApiResponse envelope)")), params(("id" = Uuid, description = "Grant id")))]
+    #[utoipa::path(delete, path = "/api/v1/quota-grants/{id}", responses((status = 204, description = "Delete quota grant")), params(("id" = Uuid, description = "Grant id")))]
     pub fn delete_grant(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/quota-grants/{id}/adjust", responses((status = 200, description = "Adjust quota grant (ApiResponse envelope)")), params(("id" = Uuid, description = "Grant id")))]
+    #[utoipa::path(post, path = "/api/v1/quota-grants/{id}/adjust", request_body = QuotaGrantAdjustRequest, responses((status = 200, description = "Adjust quota grant (ApiResponse envelope)", body = ApiResponse<QuotaGrantResponse>)), params(("id" = Uuid, description = "Grant id")))]
     pub fn adjust_grant(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/quota-grants/{id}/extend", responses((status = 200, description = "Extend quota grant (ApiResponse envelope)")), params(("id" = Uuid, description = "Grant id")))]
+    #[utoipa::path(post, path = "/api/v1/quota-grants/{id}/extend", request_body = QuotaGrantExtendRequest, responses((status = 200, description = "Extend quota grant (ApiResponse envelope)", body = ApiResponse<QuotaGrantResponse>)), params(("id" = Uuid, description = "Grant id")))]
     pub fn extend_grant(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/quota-grants/{id}/reset", responses((status = 200, description = "Reset quota grant (ApiResponse envelope)")), params(("id" = Uuid, description = "Grant id")))]
+    #[utoipa::path(post, path = "/api/v1/quota-grants/{id}/reset", request_body = QuotaGrantResetRequest, responses((status = 200, description = "Reset quota grant (ApiResponse envelope)", body = ApiResponse<QuotaGrantResponse>)), params(("id" = Uuid, description = "Grant id")))]
     pub fn reset_grant(Path(_id): Path<Uuid>) {}
 
     #[utoipa::path(get, path = "/api/v1/auth/sessions", responses((status = 200, description = "List own sessions (ApiResponse envelope)"), (status = 401, description = "Unauthenticated", body = ApiErrorBody)))]
@@ -333,6 +381,9 @@ mod stubs {
     #[utoipa::path(put, path = "/api/v1/auth/security-settings", responses((status = 200, description = "Update security settings (security admin; ApiResponse envelope)"), (status = 403, description = "Forbidden", body = ApiErrorBody)))]
     pub fn update_security_settings() {}
 
+    #[utoipa::path(post, path = "/api/v1/auth/alerts/test", responses((status = 200, description = "Test one saved security alert channel. Accepted means relay acceptance only."), (status = 401, description = "Session required", body = ApiErrorBody), (status = 403, description = "Security admin and CSRF required", body = ApiErrorBody), (status = 429, description = "One request per channel per 30 seconds", body = ApiErrorBody)))]
+    pub fn test_alert_channel() {}
+
     #[utoipa::path(post, path = "/api/v1/auth/login-lockouts/unlock", responses((status = 200, description = "Unlock login lockout (security admin; ApiResponse envelope)"), (status = 403, description = "Forbidden", body = ApiErrorBody)))]
     pub fn unlock_login_lockout() {}
 
@@ -357,7 +408,7 @@ mod stubs {
     #[utoipa::path(delete, path = "/api/v1/announcements/{id}", responses((status = 204, description = "Delete announcement (admin)"), (status = 403, description = "Forbidden", body = ApiErrorBody)), params(("id" = Uuid, description = "Announcement id")))]
     pub fn delete_announcement(Path(_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/routes/batch-ops", responses((status = 200, description = "Batch route operations over selected routes (ApiResponse envelope)"), (status = 401, description = "Unauthenticated", body = ApiErrorBody)))]
+    #[utoipa::path(post, path = "/api/v1/routes/batch-ops", request_body = relvo_panel_core::dto::ops::BatchOpsRequest, responses((status = 200, description = "Apply changes to selected routes", body=ApiResponse<relvo_panel_core::dto::ops::BatchOpsResponse>), (status = 401, description = "Unauthenticated", body = ApiErrorBody)))]
     pub fn batch_ops() {}
 
     #[utoipa::path(get, path = "/api/v1/routes/export-port-table",
@@ -373,10 +424,19 @@ mod stubs {
     #[utoipa::path(post, path = "/api/v1/nodes/{node_id}/diag-segment", responses((status = 200, description = "Run segment (path) diagnostic on node (ApiResponse envelope)"), (status = 401, description = "Unauthenticated", body = ApiErrorBody)), params(("node_id" = Uuid, description = "Probed node id")))]
     pub fn diag_segment(Path(_node_id): Path<Uuid>) {}
 
-    #[utoipa::path(post, path = "/api/v1/nodes/{node_id}/diag-throughput", responses((status = 200, description = "Run throughput diagnostic on node (ApiResponse envelope)"), (status = 401, description = "Unauthenticated", body = ApiErrorBody)), params(("node_id" = Uuid, description = "Probed node id")))]
+    #[utoipa::path(post, path = "/api/v1/nodes/{node_id}/diag-throughput",
+        request_body=relvo_panel_core::dto::DiagThroughputRequestDto, responses((status = 200, description = "Measure an authenticated adjacent edge",body=ApiResponse<relvo_panel_core::dto::DiagProgressEventDto>), (status = 401, description = "Unauthenticated", body = ApiErrorBody)), params(("node_id" = Uuid, description = "Probed node id")))]
     pub fn diag_throughput(Path(_node_id): Path<Uuid>) {}
 
-    #[utoipa::path(get, path = "/api/v1/nodes/{node_id}/ring-log", responses((status = 200, description = "Fetch node ring-log snapshot (ApiResponse envelope)"), (status = 401, description = "Unauthenticated", body = ApiErrorBody)), params(("node_id" = Uuid, description = "Node id")))]
+    #[utoipa::path(get, path = "/api/v1/nodes/{node_id}/ring-log",
+        responses(
+            (status = 200, description = "In-memory node or rule log", body = ApiResponse<RingLogSnapshotDto>),
+            (status = 401, description = "Unauthenticated", body = ApiErrorBody),
+            (status = 403, description = "Operator session required", body = ApiErrorBody)
+        ),
+        params(("node_id" = Uuid, description = "Node id"), ("route_id" = Option<Uuid>, Query),
+            ("max_entries" = Option<u32>, Query), ("since_unix" = Option<i64>, Query), ("min_level" = Option<String>, Query))
+    )]
     pub fn ring_log(Path(_node_id): Path<Uuid>) {}
 
     #[utoipa::path(get, path = "/api/v1/status-page", responses((status = 200, description = "Public sanitized status aggregates (ApiResponse envelope; unauthenticated, rate limited)"), (status = 429, description = "Rate limited", body = ApiErrorBody)))]
@@ -405,13 +465,13 @@ mod stubs {
 
     #[utoipa::path(post, path = "/enroll", responses((status = 200, description = "Agent enrollment (CSR + one-time enroll token in body -> node certificate; mounted at {secret}/enroll, no session cookie)"), (status = 401, description = "Invalid or expired enroll token", body = ApiErrorBody)))]
     pub fn enroll() {}
-    #[utoipa::path(get, path = "/api/v1/settings/agent", responses((status = 200, description = "Agent control address and local IP suggestion (security admin; ApiResponse envelope)"), (status = 403, description = "Forbidden", body = ApiErrorBody)))]
+    #[utoipa::path(get, path = "/api/v1/settings/agent", responses((status = 200, description = "Current ordered private Agent endpoints and a local IP suggestion", body = ApiResponse<AgentSettings>), (status = 403, description = "Forbidden", body = ApiErrorBody)))]
     pub fn get_agent_settings() {}
 
-    #[utoipa::path(put, path = "/api/v1/settings/agent", responses((status = 200, description = "Apply and persist the private Agent listener (security admin; ApiResponse envelope)"), (status = 409, description = "Port in use", body = ApiErrorBody)))]
+    #[utoipa::path(put, path = "/api/v1/settings/agent", request_body = AgentAddress, responses((status = 200, description = "Apply, persist and publish the ordered private Agent endpoints", body = ApiResponse<AgentSettings>), (status = 400, description = "Invalid or duplicate addresses", body = ApiErrorBody), (status = 409, description = "Local port unavailable", body = ApiErrorBody), (status = 403, description = "Forbidden", body = ApiErrorBody)))]
     pub fn put_agent_settings() {}
 
-    #[utoipa::path(post, path = "/api/v1/settings/agent/check", responses((status = 200, description = "Check the private Agent name, port and certificate without saving (security admin; ApiResponse envelope)"), (status = 409, description = "Port in use", body = ApiErrorBody)))]
+    #[utoipa::path(post, path = "/api/v1/settings/agent/check", request_body = AgentAddress, responses((status = 200, description = "Validate addresses and certificate and check the local bind without saving", body = ApiResponse<AgentSettings>), (status = 400, description = "Invalid or duplicate addresses", body = ApiErrorBody), (status = 409, description = "Local port unavailable", body = ApiErrorBody), (status = 403, description = "Forbidden", body = ApiErrorBody)))]
     pub fn check_agent_settings() {}
 
     #[utoipa::path(get, path = "/install.sh", responses((status = 200, description = "Installer script (install token or agent signature required; unauthorized is a disguised 404)")))]
@@ -444,23 +504,28 @@ mod tests {
             "/api/v1/auth/logout",
             "/api/v1/auth/me",
             "/api/v1/stream/events",
-            "/api/v1/traffic/batches",
             "/api/v1/traffic/routes/{route_id}/rollups",
             "/api/v1/traffic/nodes/{node_id}/rollups",
+            "/api/v1/traffic/nodes/{node_id}/interfaces",
             "/api/v1/nodes",
             "/api/v1/nodes/{id}",
+            "/api/v1/nodes/{id}/user-rates/{user_id}",
             "/api/v1/nodes/{id}/drain",
             "/api/v1/nodes/{id}/resume",
             "/api/v1/nodes/{id}/enroll-token",
             "/api/v1/nodes/{id}/cert-revoke",
+            "/api/v1/security/ca",
             "/api/v1/node-groups",
             "/api/v1/node-groups/{id}",
+            "/api/v1/node-groups/{id}/ports",
+            "/api/v1/node-groups/{id}/sources",
             "/api/v1/node-groups/{id}/members",
             "/api/v1/node-groups/{id}/members/{node_id}",
             "/api/v1/workspaces/{workspace_id}/tunnel-templates",
             "/api/v1/routes",
+            "/api/v1/routes/preview",
+            "/api/v1/routes/{id}/preview",
             "/api/v1/routes/batch",
-            "/api/v1/routes/by-ref/{external_ref}",
             "/api/v1/routes/{id}",
             "/api/v1/routes/{id}/suspend",
             "/api/v1/routes/{id}/resume",
@@ -481,15 +546,20 @@ mod tests {
             "/api/v1/auth/invites",
             "/api/v1/auth/invites/{id}",
             "/api/v1/auth/security-settings",
+            "/api/v1/auth/alerts/test",
             "/api/v1/auth/login-lockouts/unlock",
             "/api/v1/auth/security-events",
             "/api/v1/announcements",
             "/api/v1/announcements/{id}",
             "/api/v1/routes/batch-ops",
+            "/api/v1/routes/batch-ops/preview",
             "/api/v1/routes/export-port-table",
+            "/api/v1/diag/links",
             "/api/v1/nodes/{node_id}/diag-reachability",
             "/api/v1/nodes/{node_id}/diag-segment",
             "/api/v1/nodes/{node_id}/diag-throughput",
+            "/api/v1/nodes/{node_id}/diag-throughput-path",
+            "/api/v1/nodes/{node_id}/diag-listener",
             "/api/v1/nodes/{node_id}/ring-log",
             "/api/v1/status-page",
             "/api/v1/backup/config",
@@ -510,9 +580,41 @@ mod tests {
     }
 
     #[test]
+    fn operator_traffic_and_group_availability_contracts() {
+        let doc: serde_json::Value =
+            serde_json::from_str(&export_json().expect("export")).expect("valid json");
+        let paths = &doc["paths"];
+        let history = &paths["/api/v1/traffic/nodes/{node_id}/interfaces"]["get"];
+        let rollups = &paths["/api/v1/traffic/nodes/{node_id}/rollups"]["get"];
+        assert_eq!(history["parameters"], rollups["parameters"]);
+        assert_eq!(
+            history["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/ApiResponse_PageResponse_InterfaceTrafficResponse"
+        );
+        let ports = &paths["/api/v1/node-groups/{id}/ports"]["get"];
+        let queries = ports["parameters"].as_array().expect("group queries");
+        for (name, default) in [("listen_ip", "0.0.0.0"), ("protocol", "tcp")] {
+            let query = queries
+                .iter()
+                .find(|q| q["in"] == "query" && q["name"] == name)
+                .expect("missing group filter");
+            assert_eq!(query["required"], false);
+            assert_eq!(query["schema"]["default"], default);
+        }
+        let properties = &doc["components"]["schemas"]["NodeGroupPortsResponse"]["properties"];
+        for name in ["pool", "reserved", "occupied", "available", "automatic"] {
+            assert_eq!(
+                properties[name]["items"]["$ref"],
+                "#/components/schemas/PortInterval"
+            );
+        }
+    }
+
+    #[test]
     fn export_contains_exactly_the_mounted_inventory() {
         let json = export_json().expect("export");
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(value["info"]["version"], env!("CARGO_PKG_VERSION"));
         let paths = value["paths"].as_object().expect("paths object");
         let actual: BTreeSet<&str> = paths.keys().map(String::as_str).collect();
         let expected = expected_paths();

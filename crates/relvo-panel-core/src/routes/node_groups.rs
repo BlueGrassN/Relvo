@@ -20,6 +20,11 @@ pub fn router() -> Router<AppState> {
                 .delete(handlers::delete_group),
         )
         .route(
+            "/api/v1/node-groups/{id}/sources",
+            get(handlers::get_sources).put(handlers::set_sources),
+        )
+        .route("/api/v1/node-groups/{id}/ports", get(handlers::group_ports))
+        .route(
             "/api/v1/node-groups/{id}/members",
             get(handlers::list_members)
                 .post(handlers::add_member)

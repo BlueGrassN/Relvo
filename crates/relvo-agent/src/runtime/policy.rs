@@ -46,6 +46,10 @@ impl SnapshotTunnelPolicy {
         Self { signed, diag }
     }
 
+    pub(super) fn installed(&self, routes: &Arc<super::signed::SignedRoutes>) -> bool {
+        Arc::ptr_eq(&self.signed, routes)
+    }
+
     #[must_use]
     pub fn relay_entry_count(&self) -> usize {
         self.signed.role_counts().0
@@ -62,6 +66,14 @@ fn denied(message: &str) -> CoreError {
 }
 
 impl TunnelPolicy for SnapshotTunnelPolicy {
+    fn route_stage(&self, rule: Uuid) -> Option<relvo_proto::stage::Stage> {
+        self.signed.stage(rule)
+    }
+
+    fn relay_selector(&self, rule: Uuid) -> Option<&dyn relvo_core::TargetSelector> {
+        self.signed.selector(rule)
+    }
+
     fn allow_udp_mux(
         &self,
         scheme: &str,
@@ -70,7 +82,11 @@ impl TunnelPolicy for SnapshotTunnelPolicy {
         frame: &RvFrameHeader,
     ) -> bool {
         frame.cmd == relvo_transport::frame::FrameCmd::UdpMux
-            && if frame.remaining_hops.is_empty() {
+            && if self
+                .signed
+                .stage(frame.rule_id)
+                .is_none_or(|s| s.remaining == 0)
+            {
                 self.signed.egress(scheme, Some(node), frame).is_some()
             } else {
                 self.signed.relay(scheme, Some(node), frame).is_some()

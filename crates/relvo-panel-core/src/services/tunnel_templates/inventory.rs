@@ -14,9 +14,7 @@ use crate::dto::route_parts::HopDto;
 use crate::dto::tunnel_template::{TunnelTemplate, TunnelTemplateLeg};
 use crate::entity::{node, node_group, node_group_member as member};
 use crate::error::ApiError;
-use crate::services::loop_check::{
-    DEFAULT_HOP_TTL, HopEdge, check_route_hops_with_ingress, normalize_endpoint,
-};
+use crate::services::loop_check::{HopEdge, check_bounded_path, normalize_endpoint};
 use crate::services::node::{managed, validate::validate_tunnel_addr};
 use crate::services::quota::validation;
 use crate::services::route::{endpoint::ingress_endpoint_of, streams};
@@ -43,24 +41,26 @@ impl Inventory {
             }
             ingress = ingress.add(placement);
         }
-        let roles = member::Entity::find()
-            .join(JoinType::InnerJoin, member::Relation::NodeGroup.def())
-            .filter(M::NodeId.is_in(node_ids.iter().copied()))
-            .filter(G::Role.is_in(["egress", "relay", "hybrid"]))
-            .select_only()
-            .column(M::NodeId)
-            .column(G::Role)
-            .distinct()
-            .into_tuple::<(Uuid, String)>()
-            .all(db)
-            .await?;
         let mut exits = HashSet::new();
         let mut relays = HashSet::new();
-        for (id, role) in roles {
-            if role != "relay" {
-                exits.insert(id);
+        for ids in node_ids.iter().copied().collect::<Vec<_>>().chunks(500) {
+            let roles = member::Entity::find()
+                .join(JoinType::InnerJoin, member::Relation::NodeGroup.def())
+                .filter(M::NodeId.is_in(ids.iter().copied()))
+                .filter(G::Role.is_in(["egress", "relay", "hybrid"]))
+                .select_only()
+                .column(M::NodeId)
+                .column(G::Role)
+                .distinct()
+                .into_tuple::<(Uuid, String)>()
+                .all(db)
+                .await?;
+            for (id, role) in roles {
+                if role != "relay" {
+                    exits.insert(id);
+                }
+                relays.insert(id);
             }
-            relays.insert(id);
         }
         let limit = MAX_PATHS * MAX_TUNNEL_PREDECESSORS;
         let members = member::Entity::find()
@@ -99,6 +99,7 @@ impl Inventory {
     }
 
     fn check_path(&self, path: &TunnelTemplate, assigned: AssignedStreams) -> Result<(), ApiError> {
+        let limit = assigned.path_limit();
         let mut edges = Vec::new();
         for (index, leg) in path.legs.iter().enumerate() {
             let eligible = if index + 1 == path.legs.len() {
@@ -137,8 +138,14 @@ impl Inventory {
             }
             let endpoint = ingress_endpoint_of(node).filter(|s| shape::address(s));
             resolved |= endpoint.is_some();
-            check_route_hops_with_ingress(Some(*id), endpoint.as_deref(), &edges, DEFAULT_HOP_TTL)
-                .map_err(|_| validation("legs", "invalid tunnel path or routing loop"))?;
+            check_bounded_path(
+                Some(*id),
+                endpoint.as_deref(),
+                &edges,
+                limit,
+                usize::from(limit),
+            )
+            .map_err(|_| validation("legs", "invalid tunnel path or routing loop"))?;
         }
         if !resolved {
             return Err(validation(
@@ -158,6 +165,12 @@ pub(super) async fn check<C: ConnectionTrait>(
     if paths.is_empty() {
         return Ok(());
     }
+    if paths
+        .iter()
+        .any(|p| p.legs.len() > usize::from(assigned.path_limit()))
+    {
+        return Err(validation("legs", "too many tunnel hops"));
+    }
     let inventory = Inventory::load(db, paths).await?;
     for path in paths {
         inventory.check_path(path, assigned)?;
@@ -171,7 +184,10 @@ fn listener(
     count: usize,
     assigned: AssignedStreams,
 ) -> bool {
-    let Some((host, _)) = leg.endpoint.rsplit_once(':') else {
+    let Some(authority) = shape::authority(&leg.transport, &leg.endpoint) else {
+        return false;
+    };
+    let Some((host, _)) = authority.rsplit_once(':') else {
         return false;
     };
     let bare = host
@@ -183,16 +199,26 @@ fn listener(
         return false;
     }
     let tunnel = &node.tunnel_endpoint;
-    if matches!(leg.transport.as_str(), "tls" | "wss") {
-        let current = ingress_endpoint_of(node).filter(|v| shape::address(v));
-        if leg.automatic && current.as_deref() != Some(leg.endpoint.as_str()) {
+    if relvo_proto::diag::native_scheme(&leg.transport).is_some() {
+        if leg.transport == "cdn_wss" && leg.automatic {
             return false;
+        }
+        let current = ingress_endpoint_of(node).filter(|v| shape::address(v));
+        if leg.automatic {
+            let registered = if leg.transport == "wss" {
+                crate::services::route::registered_wss_endpoint(node).ok()
+            } else {
+                current.clone()
+            };
+            if registered.as_deref() != Some(leg.endpoint.as_str()) {
+                return false;
+            }
         }
         if managed::requested(tunnel) {
             let Some(current) = current else {
                 return false;
             };
-            if normalize_endpoint(&current) == normalize_endpoint(&leg.endpoint)
+            if normalize_endpoint(&current) == normalize_endpoint(authority)
                 && leg.transport != "tls"
             {
                 return false;

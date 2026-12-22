@@ -91,7 +91,7 @@ def expire(panel, entry, exit_node):
             response = conn.getresponse()
             assert response.status == 402
             problem = json.load(response)
-            assert problem['code'] == 'QUOTA_EXCEEDED' and problem['params']['cap'] == 'max_ports'
+            assert problem['code'] == 'QUOTA_EXCEEDED' and problem['details']['cap'] == 'max_ports'
         finally:
             conn.close()
         assert a not in owned_listeners(entry['process'])

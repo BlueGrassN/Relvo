@@ -117,6 +117,19 @@ function receipt(html: string, number: number, language: keyof typeof resources 
 }
 
 describe('import preview freshness in the real page', () => {
+  it('never resubmits a non-direct route returned by an importer', async () => {
+    const { controller, preview, commit } = setup();
+    const projected = outcome('unsupported path');
+    projected.items = [{ ...acceptedItem, hops: [{ hop_index: 0, node_id: placement.pinnedNodeId, origin: 'local',
+      endpoint: 'example.org:443', scheme: 'tls', via_endpoint: '', server_name: '', pinned_spki_sha256: '' }] }];
+    preview.mockResolvedValue(projected);
+    await loadFile(controller);
+    await controller.runPreview();
+    expect(await renderPage(controller)).toContain(copy.validation.templateMismatch);
+    await controller.runCommit();
+    expect(commit).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['realm', 'a.toml'], ['gost_v3', 'a.yaml'], ['generic_csv', 'a.csv'], ['generic_json', 'a.json'],
   ] as const)('keeps %s previews readable, but requires an ingress on every submitted rule', async (format, file) => {
@@ -427,7 +440,7 @@ describe('submission receipts in the real import page', () => {
     reply.resolve({ mode: 'best_effort', results: [
       { index: 1, ok: false, error: {
         code: 'VALIDATION_FAILED', message: 'fixture-private-server-message',
-        params: { field: 'fixture-private-field', target: 'fixture-private-target' }, request_id: 'fixture-private-request',
+        details: { field: 'fixture-private-field', target: 'fixture-private-target' }, request_id: 'fixture-private-request',
       } },
       { index: 0, ok: true, route_id: 'fixture-private-route' },
     ] });
@@ -552,7 +565,7 @@ describe('submission receipts in the real import page', () => {
   const firstOk = { index: 0, ok: true };
   const secondOk = { index: 1, ok: true };
   const secondFailed = { index: 1, ok: false };
-  const privateError = { code: 'FORBIDDEN', message: 'fixture-private-error', params: { field: 'fixture-private-field' } };
+  const privateError = { code: 'FORBIDDEN', message: 'fixture-private-error', details: { field: 'fixture-private-field' } };
 
   it.each([
     { label: 'partial nonempty', mode: 'best_effort', response: { mode: 'best_effort', results: [firstOk] } },
@@ -657,4 +670,20 @@ describe('submission receipts in the real import page', () => {
     expect(controller.getSnapshot().pendingSubmission).toBeNull();
     expect(controller.getSnapshot().latestReceipt).toBeNull();
   });
+});
+
+it('rejects an earlier confirmation after a mode change or a fresh preview', async () => {
+  const { controller, commit } = setup();
+  await loadFile(controller);
+  await controller.runPreview();
+  const original = controller.getSnapshot().preview;
+  controller.setMode('atomic');
+  controller.setMode('best_effort');
+  await controller.runCommit(original);
+  const replacement = controller.getSnapshot().preview;
+  await controller.runPreview();
+  await controller.runCommit(replacement);
+  expect(commit).not.toHaveBeenCalled();
+  await controller.runCommit(controller.getSnapshot().preview);
+  expect(commit).toHaveBeenCalledOnce();
 });

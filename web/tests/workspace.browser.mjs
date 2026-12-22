@@ -19,7 +19,7 @@ function install({ created, own, grant, group }, member) {
     allowed_egress_group_ids: [], reset_cycle: 'none', cutoff_mode: 'hard_cut',
   };
   const rule = { workspace_id: own, id: 'd36e46c0-2088-41ee-a9ec-4bac9734d70b', remark: 'Active on page two',
-    listen_port_start: 21000, listen_port_end: 21000, targets: [], hops: [], protocol: 'tcp',
+    listen_port_start: 21000, listen_port_end: 21000, targets: [{ host: 'example.test', port: 443 }], hops: [], protocol: 'tcp',
     ingress_group_id: group, lifecycle_state: 'active', traffic_used_bytes: 0 };
   window.writes = [];
   window.reads = [];
@@ -159,6 +159,7 @@ test('members can reuse their own page-two entry after a search returns nothing'
   await click('.rt-plus');
   await wait('document.querySelector("dialog:modal nav button:last-of-type")');
   assert.doesNotMatch(await evaluate(ready + '.innerText'), /Foreign rule|Paused rule/);
+  await wait('[...document.querySelector("dialog:modal").getAnimations({subtree:true})].every(a => !Number.isFinite(a.effect.getTiming().iterations))');
   await click('dialog:modal nav button:last-of-type');
   await wait('document.querySelector("#wiz-ingress")?.options.length === 2');
   assert.match(await evaluate('document.querySelector("#wiz-ingress").options[1].textContent'), /Active on page two/);

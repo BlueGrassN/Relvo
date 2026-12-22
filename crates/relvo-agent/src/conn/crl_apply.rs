@@ -106,6 +106,20 @@ pub fn seed_verifier_from_wire_file(
     path: &Path,
     panel_key: &VerifyingKey,
 ) -> Result<Option<u64>, CrlSeedError> {
+    Ok(load_verified(verifier, path, panel_key)?.map(|(version, _)| version))
+}
+
+#[derive(Debug)]
+struct VerifiedList {
+    epoch: String,
+    issued_at: i64,
+}
+
+fn load_verified(
+    verifier: &CrlVerifier,
+    path: &Path,
+    panel_key: &VerifyingKey,
+) -> Result<Option<(u64, VerifiedList)>, CrlSeedError> {
     if !path.exists() {
         return Ok(None);
     }
@@ -161,7 +175,13 @@ pub fn seed_verifier_from_wire_file(
         &signature,
         panel_key,
     )?;
-    Ok(Some(version))
+    Ok(Some((
+        version,
+        VerifiedList {
+            epoch: epoch.to_owned(),
+            issued_at: issued_at_unix,
+        },
+    )))
 }
 
 fn wall_now_secs() -> i64 {
@@ -218,6 +238,8 @@ pub fn apply_wire_update(
 pub struct CrlApplyTarget {
     verifier: Arc<CrlVerifier>,
     persist_path: Mutex<Option<PathBuf>>,
+    // Only populated after the verifier accepts the epoch-bound signature.
+    verified: Mutex<Option<VerifiedList>>,
 }
 
 impl CrlApplyTarget {
@@ -226,7 +248,43 @@ impl CrlApplyTarget {
         Self {
             verifier,
             persist_path: Mutex::new(None),
+            verified: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn seed(
+        &self,
+        path: &Path,
+        panel_key: &VerifyingKey,
+    ) -> Result<Option<u64>, CrlSeedError> {
+        let Some((version, list)) = load_verified(&self.verifier, path, panel_key)? else {
+            return Ok(None);
+        };
+        self.record_verified(list);
+        Ok(Some(version))
+    }
+
+    fn record_verified(&self, list: VerifiedList) {
+        *self
+            .verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(list);
+    }
+
+    /// Refresh well before the seven-day limit. A lost response leaves the
+    /// verified time unchanged, so the next heartbeat will request it again.
+    pub(super) fn refresh_due(&self, epoch: &str, now: i64) -> bool {
+        self.verified
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|list| list.epoch != epoch || now.saturating_sub(list.issued_at) >= 86_400)
+    }
+
+    /// The last full snapshot and its CRL may have landed in different
+    /// sessions. Request the missing signature without changing either version.
+    pub(super) fn bind_resume(&self, check: &mut relvo_proto::v1::ResumeCheck) {
+        check.refresh_crl = self.refresh_due(&check.cluster_epoch, wall_now_secs());
     }
 
     /// Persist every successfully applied wire snapshot to `path`
@@ -262,6 +320,10 @@ impl CrlApplyTarget {
         upd: &CrlUpdate,
     ) -> Result<u64, CrlApplyError> {
         let version = apply_wire_update(&self.verifier, panel_key, epoch, upd)?;
+        self.record_verified(VerifiedList {
+            epoch: epoch.to_owned(),
+            issued_at: upd.issued_at_unix,
+        });
         if let Some(path) = self.wire_persist_path()
             && let Err(message) = persist_wire_snapshot(&path, epoch, upd)
         {
@@ -277,3 +339,6 @@ impl CrlApplyTarget {
         Ok(version)
     }
 }
+
+#[cfg(test)]
+mod epoch_tests;

@@ -302,6 +302,36 @@ pub fn needs_renewal(
     Ok(remaining < threshold.num_seconds())
 }
 
+/// Connection state for exactly one enrolled identity. Explicitly attached
+/// policies share the offline deadline, never the bootstrap exemption.
+#[derive(Debug)]
+pub struct MtlsConnectivity(Arc<GraceState>);
+
+impl Default for MtlsConnectivity {
+    fn default() -> Self {
+        Self(Arc::new(GraceState::new()))
+    }
+}
+
+impl MtlsConnectivity {
+    /// Every policy starts with strict revocation checks, including when no
+    /// signed CRL has been installed yet. Only the control dialer may opt out.
+    #[must_use]
+    pub fn policy(&self, crl: Arc<CrlVerifier>) -> MtlsPeerPolicy {
+        MtlsPeerPolicy {
+            crl,
+            grace: Arc::clone(&self.0),
+            allow_unseeded_crl: Arc::new(AtomicBool::new(false)),
+            unseeded_hook: std::sync::Mutex::new(Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>),
+        }
+    }
+
+    /// Applied immediately on link transitions, before queuing notifications.
+    pub fn set_connected(&self, online: bool, cap: Option<u64>, leaf_expiry: i64) {
+        self.0.observe(online, cap, leaf_expiry);
+    }
+}
+
 /// Shared policy for mTLS endpoints. Only provisioning-authenticated Relvo
 /// private CA roots belong in the PEM bundle passed to these builders.
 pub struct MtlsPeerPolicy {
@@ -348,12 +378,7 @@ impl Clone for MtlsPeerPolicy {
 
 impl MtlsPeerPolicy {
     pub fn new(crl: Arc<CrlVerifier>) -> Self {
-        Self {
-            crl,
-            grace: Arc::new(GraceState::new()),
-            allow_unseeded_crl: Arc::new(AtomicBool::new(false)),
-            unseeded_hook: std::sync::Mutex::new(Arc::new(|| {}) as Arc<dyn Fn() + Send + Sync>),
-        }
+        MtlsConnectivity::default().policy(crl)
     }
 
     /// Bounded control-plane unseeded-CRL exemption (opt-in, default

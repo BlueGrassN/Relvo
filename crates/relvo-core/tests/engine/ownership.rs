@@ -108,7 +108,7 @@ async fn only_the_live_owner_can_change_the_route_for_new_udp_peers() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires an isolated loopback-only namespace with 198.18.0.1 DNAT to 127.0.0.1"]
-async fn force_cutoff_waits_for_the_owners_last_udp_listener() {
+async fn force_cutoff_stops_the_owners_last_draining_udp_listener() {
     use super::isolated::{assert_namespace_fixture, receive, socket, udp_rule, wait_rebind};
 
     assert_namespace_fixture();
@@ -141,19 +141,10 @@ async fn force_cutoff_waits_for_the_owners_last_udp_listener() {
                 desired.push(update(OTHER, tcp_port, Protocol::Tcp, 2));
             }
             manager.apply(&desired).await.unwrap();
-            let keys: Vec<_> = manager.listeners().copied().collect();
             let mut witness_force = tunneled(witness_port, 2);
             Arc::get_mut(&mut witness_force).unwrap().cutoff = CutoffMode::ForceTerminate;
             let mut owner_force = update(OTHER, tcp_port, Protocol::Tcp, 3);
             Arc::get_mut(&mut owner_force).unwrap().cutoff = CutoffMode::ForceTerminate;
-            let error = manager
-                .apply(&[witness_force.clone(), owner_force.clone()])
-                .await
-                .unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(manager.version(ID), Some(1));
-            assert_eq!(manager.version(OTHER), keep_tcp.then_some(2));
-            assert_eq!(manager.listeners().copied().collect::<Vec<_>>(), keys);
             exchange(&mut stream, 9).await;
             exchange(&mut connect(witness_port, &server, 1).await, 10).await;
             target.send_to(b"draining", upstream).await.unwrap();
@@ -164,13 +155,55 @@ async fn force_cutoff_waits_for_the_owners_last_udp_listener() {
             manager.apply(&desired).await.unwrap();
             assert_eq!(stream.0.read(&mut [0]).await.unwrap(), 0);
             assert_eq!(manager.version(OTHER), keep_tcp.then_some(2));
-            drop(wait_rebind(addr).await);
-            assert_eq!(guard.active_connections(), 0);
             manager.apply(&[witness_force, owner_force]).await.unwrap();
+            drop(
+                tokio::time::timeout(Duration::from_secs(1), wait_rebind(addr))
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(guard.active_connections(), 0);
             assert_eq!(manager.version(OTHER), Some(3));
             manager.shutdown().await;
         })
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn hard_udp_withdrawal_allows_immediate_reinstall_before_the_next_tick() {
+    use std::collections::HashSet;
+
+    let reservation = UdpSocket::bind(local(0)).await.unwrap();
+    let port = reservation.local_addr().unwrap().port();
+    let mut manager = RuleManager::new(runtime());
+    let routes = HashMap::new();
+    let force = HashSet::from([ID]);
+    let keep = HashSet::new();
+    drop(reservation);
+    // Two consecutive verified publications can arrive in the same poll.
+    // A forced withdrawal must finish releasing the listener before it returns.
+    for version in 1..=3 {
+        let desired = update(ID, port, Protocol::Udp, version);
+        let failures = manager
+            .apply_verified_view(&[desired], &routes, &force)
+            .await;
+        assert!(failures.is_empty(), "version {version}: {failures:?}");
+        assert_eq!(manager.version(ID), Some(version));
+        assert!(
+            manager
+                .apply_verified_view(&[], &routes, &force)
+                .await
+                .is_empty()
+        );
+    }
+    let external = UdpSocket::bind(local(port)).await.unwrap();
+    let desired = update(ID, port, Protocol::Udp, 4);
+    let failures = manager
+        .apply_verified_view(&[desired], &routes, &keep)
+        .await;
+    assert_eq!(failures[&ID].kind(), io::ErrorKind::AddrInUse);
+    assert_eq!(external.local_addr().unwrap().port(), port);
+    assert!(manager.listeners().next().is_none());
+    manager.shutdown().await;
 }

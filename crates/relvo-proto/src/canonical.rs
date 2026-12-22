@@ -198,6 +198,8 @@ fn canonical_guard(guard: &GuardPolicy) -> Vec<u8> {
     repeated_str(&mut out, 10, &guard.sni_whitelist);
     repeated_str(&mut out, 11, &guard.sni_blacklist);
     field_bool(&mut out, 12, guard.block_http_bittorrent);
+    field_bool(&mut out, 13, guard.reject_empty_sni);
+    field_bool(&mut out, 14, guard.allow_http_websocket);
     map_bytes_field(&mut out, 200, &guard.pro_extensions);
     out
 }
@@ -208,6 +210,8 @@ fn canonical_rate(rate: &RateLimitSpec) -> Vec<u8> {
     field_u32(&mut out, 3, rate.max_conns);
     field_u64(&mut out, 4, rate.upload_bytes_per_sec);
     field_u64(&mut out, 5, rate.download_bytes_per_sec);
+    field_u64(&mut out, 6, rate.user_upload_bytes_per_sec);
+    field_u64(&mut out, 7, rate.user_download_bytes_per_sec);
     map_bytes_field(&mut out, 200, &rate.pro_extensions);
     out
 }
@@ -286,7 +290,7 @@ fn canonical_op(op: &RuleDeltaOp) -> Vec<u8> {
     out
 }
 
-/// Canonical encoding of a [`SignedDeltaBatch`] (fields 1,2,3,4,8).
+/// Canonical encoding of a [`SignedDeltaBatch`] (fields 1,2,3,4,8,9).
 #[must_use]
 pub fn canonical_delta(batch: &SignedDeltaBatch) -> Vec<u8> {
     let mut out = Vec::new();
@@ -295,6 +299,7 @@ pub fn canonical_delta(batch: &SignedDeltaBatch) -> Vec<u8> {
     field_u64(&mut out, 3, batch.target_version);
     repeated_msg(&mut out, 4, &batch.ops, canonical_op);
     field_required_extensions(&mut out, &batch.required_extensions);
+    field_bool(&mut out, 9, batch.advance_row_versions);
     out
 }
 

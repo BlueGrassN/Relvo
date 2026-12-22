@@ -1,3 +1,4 @@
+import { useSiteName } from './siteIdentity';
 import {
   ChevronDown, Circle, GalleryHorizontalEnd, Languages, LayoutGrid,
   LogOut, Moon, Route, Search, Settings, Sun, UserRound,
@@ -24,12 +25,13 @@ type Items = { items: RelvoNavItem[] };
 function StudioBrand({ mobile = false }: { mobile?: boolean }) {
   const { viewMode } = useShellContext();
   const { me } = useSession();
+  const siteName = useSiteName();
   const { t } = useTranslation('common');
   return (
     <Link className={mobile ? 'st-wordmark' : 'st-brand'} to={homePath(me, viewMode === 'portal')}
-      state={{ viewMode }} aria-label={'Relvo · ' + t('nav.home')}>
+      state={{ viewMode }} aria-label={siteName + ' · ' + t('nav.home')}>
       <Brand className="studio-mark" compact />
-      Relvo
+      <span className="rv-sitename">{siteName}</span>
     </Link>
   );
 }

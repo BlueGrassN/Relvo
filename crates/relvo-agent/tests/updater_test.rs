@@ -1081,7 +1081,9 @@ fn service_golden_renders() {
     assert!(openrc.contains("command=\"/usr/local/bin/relvo-agent\""));
     let procd = render_procd(&spec);
     assert!(procd.contains("USE_PROCD=1"));
-    assert!(procd.contains("procd_set_param command \"$PROG\""));
+    assert!(
+        procd.contains("procd_set_param command /bin/sh -c 'cd \"$1\" && shift && exec \"$@\"' ")
+    );
     assert_eq!(detect_from("systemd", |_| false), Some(InitSystem::Systemd));
     assert_eq!(
         detect_from("openrc-init", |_| false),

@@ -74,25 +74,32 @@ describe('validators', () => {
     expect(validateRouteForm(f, 'admin')).toMatchObject({ matcher_value: 'sniName', guard_sni_blacklist_text: 'sniName' });
     expect(isValidHostname('-bad.com')).toBe(false);
   });
-  it('limits SNI matching to one direct TCP target and rejects blocked names', () => {
+  it('confines exact SNI routing to direct forward TCP and checks both lists', () => {
     const f = validForm();
     f.matcher_type = 'tls_sni';
     f.matcher_value = 'Site.EXAMPLE';
+    const incompatible: Partial<RouteFormState>[] = [{ direction: 'reverse' }, { targets: [...f.targets, ...f.targets] },
+      { hops: [emptyHop()] }, { protocol: 'udp' }];
+    for (const change of incompatible) {
+      expect(validateRouteForm({ ...f, ...change }, 'admin').matcher_type).toBe('sniMode');
+    }
     f.guard_sni_whitelist_text = 'other.example';
-    expect(validateRouteForm(f, 'admin').guard_sni_whitelist_text).toBe('sniNotAllowed');
+    expect(validateRouteForm(f, 'admin').matcher_value).toBe('sniNotAllowed');
     f.guard_sni_whitelist_text += '\nsite.example';
     expect(validateRouteForm(f, 'admin')).toEqual({});
     expect(buildCreatePayload(f).matcher_value).toBe('site.example');
     f.guard_sni_blacklist_text = 'SITE.example';
-    expect(validateRouteForm(f, 'admin').guard_sni_blacklist_text).toBe('sniDenied');
-    f.guard_sni_blacklist_text = '';
+    expect(validateRouteForm(f, 'admin').matcher_value).toBe('sniBlocked');
+  });
+  it('limits SNI lists to one TCP target and rejects fully blocked allow lists', () => {
+    const f = validForm();
+    f.guard_sni_whitelist_text = 'other.example\nsite.example';
     expect(validateRouteForm({ ...f, protocol: 'udp' }, 'admin')).toMatchObject({
-      matcher_type: 'sniMode', guard_sni_whitelist_text: 'sniGuardMode',
+      guard_sni_whitelist_text: 'sniGuardMode',
     });
     expect(validateRouteForm({ ...f, targets: [...f.targets, ...f.targets] }, 'admin')).toMatchObject({
-      matcher_type: 'sniMode', guard_sni_whitelist_text: 'sniGuardMode',
+      guard_sni_whitelist_text: 'sniGuardMode',
     });
-    f.matcher_type = 'port';
     f.guard_sni_blacklist_text = 'SITE.example\nOTHER.example';
     expect(validateRouteForm(f, 'admin').guard_sni_blacklist_text).toBe('sniDenied');
     f.guard_sni_blacklist_text = 'SITE.example';
@@ -107,21 +114,30 @@ describe('validators', () => {
     expect(parsed.values).toEqual(['10.0.0.0/8', '192.168.0.1']);
     expect(parsed.invalidIndexes).toEqual([2]);
   });
-  it('checks PROXY transport compatibility and trusted addresses', () => {
+  it('defaults both PROXY directions to off and validates each version independently', () => {
     const f = validForm();
-    f.inbound_proxy_protocol = 'auto_accept';
+    expect(buildCreatePayload(f)).toMatchObject({ inbound_proxy_protocol: 'off', outbound_proxy_protocol: 'off', trusted_proxies: [] });
+    f.inbound_proxy_protocol = 'auto';
     expect(validateRouteForm(f, 'admin').trusted_proxies_text).toBe('proxySource');
     f.trusted_proxies_text = '192.0.2.1';
-    f.outbound_proxy_protocol = 'tcp_stream';
-    expect(validateRouteForm(f, 'admin')).toEqual({});
-    f.protocol = 'udp';
-    expect(validateRouteForm(f, 'admin').outbound_proxy_protocol).toBe('proxyTransport');
-    f.outbound_proxy_protocol = 'udp_dgram';
-    expect(validateRouteForm(f, 'admin')).toEqual({});
-    f.inbound_proxy_protocol = 'v1_only';
-    expect(validateRouteForm(f, 'admin').inbound_proxy_protocol).toBe('udpProxyV2');
-    f.protocol = 'tcp_udp';
-    expect(validateRouteForm(f, 'admin').outbound_proxy_protocol).toBe('proxyTransport');
+    for (const protocol of ['tcp', 'udp', 'tcp_udp'] as const) {
+      for (const inbound_proxy_protocol of ['off', 'v1', 'v2', 'auto'] as const) {
+        for (const outbound_proxy_protocol of ['off', 'v1', 'v2'] as const) {
+          const draft = { ...f, protocol, inbound_proxy_protocol, outbound_proxy_protocol };
+          const expected: Record<string, string> = {};
+          if (protocol !== 'tcp' && inbound_proxy_protocol === 'v1') expected.inbound_proxy_protocol = 'udpProxyV2';
+          if (protocol !== 'tcp' && outbound_proxy_protocol === 'v1') expected.outbound_proxy_protocol = 'udpOutboundV2';
+          expect(validateRouteForm(draft, 'admin')).toEqual(expected);
+        }
+      }
+    }
+  });
+  it('rejects unknown PROXY values, including automatic output', () => {
+    const draft = { ...validForm(), inbound_proxy_protocol: 'other', outbound_proxy_protocol: 'auto',
+      trusted_proxies_text: '192.0.2.1' } as unknown as RouteFormState;
+    expect(validateRouteForm(draft, 'admin')).toEqual({
+      inbound_proxy_protocol: 'checkValue', outbound_proxy_protocol: 'checkValue',
+    });
   });
   it('checks every mapped destination port', () => {
     const f = validForm();
@@ -149,12 +165,38 @@ describe('validators', () => {
       endpoint: 'exit.example:443', via_endpoint: 'relay.example:443' });
   });
 
-  it.each(['raw', 'cdn_wss', 'TLS', 'unknown'])('rejects unregistered hop scheme %s', scheme => {
+  it.each(['cdn_wss', 'wss'])('checks the path and authority of %s endpoints', scheme => {
+    const form = validForm();
+    const hop = { ...emptyHop(), scheme, node_id: NODE, endpoint: 'edge.example:443/secure/path?ok=1',
+      via_endpoint: 'relay.example:8443', server_name: 'alt.example', pinned_spki_sha256: 'b'.repeat(64) };
+    form.hops = [hop];
+    expect(validateRouteForm(form, 'admin')).toEqual({});
+    expect(buildCreatePayload(form).hops[0]).toMatchObject(hop);
+    for (const value of ['edge:443?q', 'edge:443/#', 'a@edge:443/path', 'edge:0/ok', 'host:443/a|b',
+      'host:443/unsafe path', 'host:443/' + 'x'.repeat(504), 'wss://host:443/path']) {
+      hop.endpoint = value;
+      expect(validateRouteForm(form, 'admin')['hops.0.endpoint'], value).toBe('endpoint');
+    }
+  });
+
+  it.each(['raw', 'TLS', 'unknown'])('rejects unregistered hop scheme %s', scheme => {
     const f = validForm();
     f.hops = [{ ...emptyHop(), scheme, node_id: NODE, endpoint: 'exit.example:443' }];
     expect(validateRouteForm(f, 'admin')['hops.0.scheme']).toBe('hopScheme');
   });
 
+  it('preserves the complete path when rejecting or editing a rule beyond the default limit', () => {
+    const form = validForm();
+    form.hops = Array.from({ length: 4 }, (_, i) => ({ ...emptyHop(), node_id: NODE.slice(0, -1) + i, endpoint: 'node' + i + ':443' }));
+    expect(validateRouteForm(form, 'admin').hops).toBe('maxHops');
+    const before = buildCreatePayload(form);
+    expect(before.hops.map(h => h.hop_index)).toEqual([0, 1, 2, 3]);
+    expect(buildUpdatePayload({ ...form, remark: 'only' }, form)).toEqual({ remark: 'only' });
+    const next = { ...form, hops: form.hops.map((hop, i) => i === 3 ? { ...hop, endpoint: 'other:443' } : hop) };
+    const update = buildUpdatePayload(next, form);
+    expect(update.hops).toHaveLength(4);
+    expect(update.hops?.at(-1)?.endpoint).toBe('other:443');
+  });
   it('rejects >3 hops, duplicate nodes, bad target port', () => {
     const f = validForm();
     f.hops = Array.from({ length: 4 }, () => ({
@@ -194,9 +236,11 @@ describe('payload builders (deny_unknown_fields whitelist)', () => {
     expect(body.workspace_id).toBe(WS);
     expect(body.listen_port_start).toBe(0);
     expect(body.listen_port_end).toBe(0);
-    // The server rejects zero overrides, so validation flags zero and the payload omits it.
-    expect(body.multiplier_override_bps).toBeUndefined();
-    expect(validateRouteForm(f, 'admin').multiplier_override_text).toBe('multiplierZero');
+    expect(body.multiplier_override_bps).toBe(0);
+    expect(body.confirm_free_rate).toBeUndefined();
+    expect(billingFactors(f).effectiveBps).toBe(0);
+    expect(validateRouteForm(f, 'admin').multiplier_override_text).toBeUndefined();
+    expect(multiplierBpsFromText('0.00001')).toBe(-1);
     expect(body.hops[0]?.hop_index).toBe(0);
     expect(body.hops[0]).not.toHaveProperty('tunnel_credential');
     expect(body.hops[0]?.scheme).toBe('tls');
@@ -204,6 +248,15 @@ describe('payload builders (deny_unknown_fields whitelist)', () => {
     expect(Object.keys(body).sort()).not.toContain('port_mode');
     expect(Object.keys(body).sort()).not.toContain('lifecycle_state');
     expect(Object.keys(body).sort()).not.toContain('traffic_used_bytes');
+  });
+  it('never submits a managed hop or its credentials through the ordinary editor', () => {
+    const f = validForm();
+    const local = { ...emptyHop(), node_id: NODE, proof: 'invalid', grant_id: NODE, tunnel_credential: 'invalid' };
+    f.hops = [local];
+    const hop = buildCreatePayload(f).hops[0];
+    for (const key of ['grant_id', 'proof', 'tunnel_credential']) expect(hop).not.toHaveProperty(key);
+    f.hops = [{ ...local, origin: 'peer' }];
+    expect(() => buildCreatePayload(f)).toThrow(/local hops/);
   });
   it('omits empty optionals and credentials', () => {
     const body = buildCreatePayload(validForm());
@@ -449,5 +502,21 @@ it('clears the saved bind address when switching to a pool, without changing unt
   expect(buildUpdatePayload(form, opened)).toEqual({
     targets: buildCreatePayload(form).targets, egress_bind_ip_override: null,
     traffic_limit_bytes: null, bandwidth_down_bps: 0,
+  });
+});
+
+describe('guard choices survive creation and editing', () => {
+  it.each([
+    { reject_empty_sni: true, allow_http_websocket: false, block_plain_http: false },
+    { reject_empty_sni: false, allow_http_websocket: true, block_plain_http: true },
+  ])('keeps the configured handshake policy for %o', flags => {
+    const form = validForm();
+    form.guard_reject_empty_sni = flags.reject_empty_sni;
+    form.guard_allow_http_websocket = flags.allow_http_websocket;
+    form.guard_block_plain_http = flags.block_plain_http;
+    const request = buildCreatePayload(form);
+    expect(request.guard).toMatchObject(flags);
+    const opened = routeFormFromResponse({ ...request, id: WS } as RouteResponse);
+    expect(buildCreatePayload(opened).guard).toMatchObject(flags);
   });
 });

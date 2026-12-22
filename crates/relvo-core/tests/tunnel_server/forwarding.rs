@@ -1,61 +1,11 @@
 #[tokio::test]
-async fn relay_preserves_multiple_udp_datagrams_in_both_directions() {
-    timeout(DEADLINE, async {
-        let next = TcpListener::bind(LOOPBACK).await.unwrap();
-        let hop = NextHopSpec {
-            next_node_id: Uuid::nil(),
-            scheme_code: 1,
-            endpoint: next.local_addr().unwrap().to_string(),
-            via_endpoint: None,
-        };
-        let server = server(Policy {
-            relay: Some(approved_hop(&hop)),
-            ..Default::default()
-        });
-        let listener = server.listen(&listener_config()).await.unwrap();
-        let addr = registered_addr(&listener);
-        let handler = tokio::spawn(async move { server.accept(&listener).await });
-        let mut frame = header("udp.example.invalid.:6000");
-        frame.cmd = FrameCmd::UdpStream;
-        frame.hop_ttl = 2;
-        frame.remaining_hops.push(hop);
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        write_header(&mut client, &frame).await.unwrap();
-        let (mut downstream, _) = next.accept().await.unwrap();
-        let forwarded = read_header(&mut downstream).await.unwrap();
-        assert_eq!(forwarded.cmd, FrameCmd::UdpStream);
-        assert_eq!(forwarded.hop_ttl, 1);
-        assert_eq!(forwarded.remaining_hops, []);
-
-        let mut buffer = Vec::new();
-        for packet in [
-            b"one".as_slice(),
-            b"".as_slice(),
-            b"another packet".as_slice(),
-        ] {
-            write_udp_dgram(&mut client, packet).await.unwrap();
-            assert_eq!(
-                read_udp_dgram(&mut downstream, &mut buffer).await.unwrap(),
-                Some(packet.len())
-            );
-            assert_eq!(buffer, packet);
-            write_udp_dgram(&mut downstream, &buffer).await.unwrap();
-            assert_eq!(
-                read_udp_dgram(&mut client, &mut buffer).await.unwrap(),
-                Some(packet.len())
-            );
-            assert_eq!(buffer, packet);
-        }
-        client.shutdown().await.unwrap();
-        assert_eq!(
-            read_udp_dgram(&mut downstream, &mut buffer).await.unwrap(),
-            None
-        );
-        downstream.shutdown().await.unwrap();
-        handler.await.unwrap().unwrap().await.unwrap().unwrap();
-    })
-    .await
-    .unwrap();
+async fn udp_stream_cannot_request_a_relay() {
+    // Shared UDP uses UdpMux. Plain UDP streams are single-hop.
+    let mut frame = staged_header("udp.example.invalid.:6000");
+    frame.cmd = FrameCmd::UdpStream;
+    let mut wire = Vec::new();
+    assert!(write_header(&mut wire, &frame).await.is_err());
+    assert_eq!(wire, b"");
 }
 
 async fn check_relay_peer(
@@ -81,7 +31,9 @@ async fn check_relay_peer(
     }
     let session = accepted.unwrap();
     let mut stream = session.open_stream().await.unwrap();
-    assert_eq!(read_header(&mut stream).await.unwrap(), header(target));
+    let mut expected = staged_header(target);
+    expected.hop_ttl = 1;
+    assert_eq!(read_header(&mut stream).await.unwrap(), expected);
     let mut request = Vec::new();
     stream.read_to_end(&mut request).await.unwrap();
     assert_eq!(request, b"request");
@@ -89,64 +41,24 @@ async fn check_relay_peer(
     stream.shutdown().await.unwrap();
 }
 
-async fn check_private_relay(scheme: &str, scheme_code: u8) {
-    use relvo_crypto::ca::{MtlsPeerPolicy, RootCa};
-    use relvo_crypto::crl::{CrlSnapshot, CrlVerifier};
-    use relvo_crypto::ed25519::generate_keypair;
-    use relvo_transport::tls::TlsTransportModule;
-    use relvo_transport::wss::WssTransportModule;
-
-    const NEXT: Uuid = Uuid::from_u128(17);
-    const SNI: &str = "shared.example.test";
-    let now = std::time::SystemTime::now().into();
-    let root = RootCa::generate("private relay test CA", now).unwrap();
-    let panel = generate_keypair().unwrap();
-    let crl = Arc::new(CrlVerifier::new(panel.verifying_key()));
-    crl.update(&CrlSnapshot::sign(&panel, 1, now.timestamp(), &[]).unwrap())
-        .unwrap();
-    let mtls = MtlsPeerPolicy::new(crl);
-    let transports = |node: Uuid| {
-        let cert = root.issue_node(*node.as_bytes(), &[SNI], &[], now).unwrap();
-        let tls = TlsTransportModule::new(&mtls, &root.certificate_pem(), &cert).unwrap();
-        let wss = WssTransportModule::new(tls.clone(), "/").unwrap();
-        let mut registry = TransportRegistry::new();
-        registry.register_private(tls, wss);
-        registry
-    };
-
+async fn check_private_relay(scheme: &str) {
+    let transports = identities();
     let via = TcpListener::bind(LOOPBACK).await.unwrap();
-    let hop = NextHopSpec {
-        next_node_id: NEXT,
-        scheme_code,
-        endpoint: "logical.example.invalid:9443".into(),
-        via_endpoint: Some(via.local_addr().unwrap().to_string()),
-    };
-    let endpoint = TunnelEndpoint {
-        scheme: scheme.into(),
-        server_name: Some(SNI.into()),
-        ..approved_hop(&hop).1
-    };
+    let endpoint = local_endpoint(scheme, via.local_addr().unwrap());
     let policy = Policy {
         relay: Some((NEXT, endpoint)),
         ..Default::default()
     };
-    let mut registry = transports(Uuid::from_u128(1));
-    registry.register(Arc::new(RawTransportModule));
     let relay = TunnelServerModule::new(
-        registry,
+        transports(RELAY),
         DnsResolver::new().unwrap(),
         Arc::new(policy),
         None,
     );
-    let listener = relay.listen(&listener_config()).await.unwrap();
-    let mut frame = header("MiXeD.example.invalid.:443");
-    frame.hop_ttl = 2;
-    frame.remaining_hops.push(hop);
-    let cfg = ListenerConfig {
-        scheme: scheme.into(),
-        tls_server_name: Some(SNI.into()),
-        ..listener_config()
-    };
+    let listener = relay.listen(&private_config("tls")).await.unwrap();
+    let frame = staged_header("MiXeD.example.invalid.:443");
+    let cfg = private_config(scheme);
+    let ingress = transports(PREVIOUS);
 
     for node in [NEXT, Uuid::from_u128(18)] {
         let peer = transports(node).listen(&cfg).await.unwrap();
@@ -157,21 +69,14 @@ async fn check_private_relay(scheme: &str, scheme_code: u8) {
             let mut outgoing = TcpStream::connect(peer_addr).await.unwrap();
             tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await
         };
-        let mut client = TcpStream::connect(registered_addr(&listener))
-            .await
-            .unwrap();
+        let (mut client, handler) = open_relay(&relay, &listener, &ingress).await;
         write_header(&mut client, &frame).await.unwrap();
         client.write_all(b"request").await.unwrap();
         client.shutdown().await.unwrap();
 
         let receive = check_relay_peer(peer.as_ref(), node == NEXT, &frame.target);
-        let accept = async {
-            match relay.accept(&listener).await {
-                Ok(handle) => handle.await.unwrap(),
-                Err(error) => Err(error),
-            }
-        };
-        let (result, (), bridged) = tokio::join!(Box::pin(accept), receive, bridge);
+        let (result, (), bridged) = tokio::join!(handler, receive, bridge);
+        let result = result.unwrap();
         if node == NEXT {
             result.unwrap();
             bridged.unwrap();
@@ -188,49 +93,49 @@ async fn check_private_relay(scheme: &str, scheme_code: u8) {
 }
 
 #[tokio::test]
-async fn relay_rejects_frame_node_mismatch_before_dialing_approved_via() {
-    let via = TcpListener::bind(LOOPBACK).await.unwrap();
-    let mut hop = NextHopSpec {
-        next_node_id: Uuid::from_u128(17),
-        scheme_code: 2,
-        endpoint: "relay.example.invalid:9443".into(),
-        via_endpoint: Some(via.local_addr().unwrap().to_string()),
-    };
-    // tls (not raw) so the mismatch is exercised with a non-nil approved
-    // binding: approved 17 vs frame 18, denied before dialing the via.
-    let endpoint = TunnelEndpoint {
-        scheme: "tls".into(),
-        ..approved_hop(&hop).1
-    };
-    let policy = Policy {
-        relay: Some((Uuid::from_u128(17), endpoint)),
-        ..Default::default()
-    };
-    hop.next_node_id = Uuid::from_u128(18);
-    let mut frame = header("target.example.invalid.:443");
-    frame.hop_ttl = 2;
-    frame.remaining_hops.push(hop);
-    let error = rejected(server(policy), frame).await;
-    assert!(matches!(error, CoreError::PolicyDenied(reason) if reason.contains("approved route")));
-    assert!(
-        timeout(Duration::from_millis(50), via.accept())
-            .await
-            .is_err()
-    );
+async fn relay_rejects_stale_plan_and_unapproved_predecessor_before_dialing() {
+    timeout(DEADLINE, async {
+        let transports = identities();
+        let via = TcpListener::bind(LOOPBACK).await.unwrap();
+        let policy = Policy {
+            relay: Some((NEXT, local_endpoint("tls", via.local_addr().unwrap()))),
+            ..Default::default()
+        };
+        let relay = TunnelServerModule::new(
+            transports(RELAY),
+            DnsResolver::new().unwrap(),
+            Arc::new(policy),
+            None,
+        );
+        let listener = relay.listen(&private_config("tls")).await.unwrap();
+        for (peer, plan) in [(PREVIOUS, [8; 16]), (NEXT, PLAN)] {
+            let (mut client, handler) = open_relay(&relay, &listener, &transports(peer)).await;
+            let mut frame = staged_header("target.example.invalid.:443");
+            frame.plan = Some(plan);
+            write_header(&mut client, &frame).await.unwrap();
+            assert!(matches!(
+                handler.await.unwrap(),
+                Err(CoreError::PolicyDenied(_))
+            ));
+        }
+        assert!(
+            timeout(Duration::from_millis(50), via.accept())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
 async fn tls_relay_authenticates_the_approved_node_before_forwarding_rv() {
-    timeout(DEADLINE, check_private_relay("tls", 2))
-        .await
-        .unwrap();
+    timeout(DEADLINE, check_private_relay("tls")).await.unwrap();
 }
 
 #[tokio::test]
 async fn wss_relay_authenticates_the_approved_node_before_forwarding_rv() {
-    timeout(DEADLINE, check_private_relay("wss", 3))
-        .await
-        .unwrap();
+    timeout(DEADLINE, check_private_relay("wss")).await.unwrap();
 }
 
 fn source_options(ip: IpAddr) -> SocketOptions {
@@ -414,19 +319,13 @@ async fn check_final_udp_egress_drops_oversized_first_packet_then_wraps_exact_li
         assert_eq!(payload, first);
 
         let mut reply = Vec::new();
-        // An oversized follow-up must also be dropped without affecting
-        // the prefix on subsequent payloads, including empty datagrams.
-        write_udp_dgram(&mut client, &vec![0; limit + 1])
-            .await
-            .unwrap();
-        for packet in [b"next".as_slice(), b"".as_slice()] {
+        // A follow-up has the full datagram budget and no proxy prefix.
+        let maximum = vec![1; MAX_UDP_DGRAM_LEN];
+        for packet in [maximum.as_slice(), b"next".as_slice(), b"".as_slice()] {
             write_udp_dgram(&mut client, packet).await.unwrap();
             let (size, other_peer) = target.recv_from(&mut wire).await.unwrap();
             assert_eq!(other_peer, peer);
-            assert_eq!(
-                unwrap_udp_ppv2_endpoints(&wire[..size], other_peer, &trusted).unwrap(),
-                (Some((source, destination)), packet)
-            );
+            assert_eq!(&wire[..size], packet);
             target.send_to(packet, peer).await.unwrap();
             assert_eq!(
                 read_udp_dgram(&mut client, &mut reply).await.unwrap(),

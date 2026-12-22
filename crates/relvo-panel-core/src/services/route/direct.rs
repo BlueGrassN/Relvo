@@ -1,29 +1,23 @@
-//! Ordered TCP failover. Validate every signed candidate before storing
+//! Validate every signed candidate before storing
 //! it. The panel never runs a selector or resolves a destination here.
 
 use std::{collections::HashSet, net::IpAddr};
 
-use relvo_core::{
-    TargetSelector,
-    dns::{
-        DnsError, DnsPolicy as WireDnsPolicy, normalize_target_host, valid_target_host,
-        validate_candidates,
-    },
+use relvo_core::dns::{
+    DnsError, DnsPolicy as WireDnsPolicy, normalize_target_host, valid_target_host,
+    validate_candidates,
 };
-use sea_orm::ConnectionTrait;
 
 use super::{
     endpoint::ingress_endpoint_of, model::RouteInput, ports::load_existing,
     validate::prepare_with_capabilities, view::input_from_model,
 };
 use crate::{
-    dto::enums::{DnsPolicy, MatcherType, Protocol, TunnelDirection},
+    dto::enums::{DnsPolicy, TunnelDirection},
     entity::{node, node_group, route},
     error::{ApiError, ErrorCode},
     services::quota::validation,
 };
-
-pub(crate) const MAX_TARGETS: usize = 8;
 
 pub(crate) fn wire_dns_policy(policy: DnsPolicy) -> WireDnsPolicy {
     match policy {
@@ -41,40 +35,11 @@ fn canonical_host(host: &str) -> String {
     )
 }
 
-pub(super) fn normalize(
-    input: &mut RouteInput,
-    selector: Option<&dyn TargetSelector>,
-) -> Result<(), ApiError> {
-    if selector.is_none() {
-        return Err(validation(
-            "targets",
-            "multiple targets require an installed selector",
-        ));
-    }
-    if !(2..=MAX_TARGETS).contains(&input.targets.len()) {
-        return Err(validation(
-            "targets",
-            "expected two to eight direct targets",
-        ));
-    }
-    if input.protocol != Protocol::Tcp
-        || input.matcher_type != MatcherType::Port
-        || input.direction != TunnelDirection::Forward
-        || !input.hops.is_empty()
-        || input.egress_bind_ip_override.is_some()
-    {
-        return Err(validation(
-            "targets",
-            "multiple targets require direct forward TCP without egress binding",
-        ));
-    }
+pub(super) fn normalize(input: &mut RouteInput) -> Result<(), ApiError> {
     let mut seen = HashSet::with_capacity(input.targets.len());
     for target in &mut input.targets {
-        if target.weight != 1 {
-            return Err(validation(
-                "targets.weight",
-                "ordered direct targets require weight 1",
-            ));
+        if target.weight == 0 {
+            return Err(validation("targets.weight", "invalid target weight"));
         }
         let port = u16::try_from(target.port)
             .ok()
@@ -167,30 +132,59 @@ pub(super) fn check_listener(
 }
 
 /// Resume and expiry extension must recheck placement-dependent rules.
-pub(crate) async fn check_activation<C: ConnectionTrait>(
-    conn: &C,
+pub(crate) async fn check_activation(
+    conn: &sea_orm::DatabaseTransaction,
     model: &route::Model,
     capabilities: &super::Capabilities,
 ) -> Result<(), ApiError> {
-    if model
+    let rule_exhausted = model
         .traffic_limit_bytes
-        .is_some_and(|cap| model.traffic_used_bytes >= cap)
+        .is_some_and(|cap| model.traffic_used_bytes >= cap);
+    let workspace_error = match crate::services::quota::QuotaService::resolve_policy(
+        conn,
+        model.workspace_id,
+    )
+    .await
     {
-        return Err(ApiError::new(
-            ErrorCode::QuotaExceeded,
-            "route traffic exhausted",
-        ));
+        Ok(_) => None,
+        Err(err) if err.code == ErrorCode::QuotaExceeded => Some(err),
+        Err(err) => return Err(err),
+    };
+    if rule_exhausted || workspace_error.is_some() {
+        let continued = match &capabilities.flow {
+            Some(flow) => {
+                flow.continue_after_quota(
+                    conn,
+                    model.workspace_id,
+                    model.id,
+                    workspace_error.is_some(),
+                    rule_exhausted,
+                )
+                .await?
+            }
+            None => false,
+        };
+        if !continued {
+            return Err(workspace_error.unwrap_or_else(|| {
+                ApiError::new(ErrorCode::QuotaExceeded, "route traffic exhausted")
+            }));
+        }
     }
-    crate::services::quota::QuotaService::resolve_policy(conn, model.workspace_id).await?;
     let targets = model
         .target_pool_json
         .as_array()
         .ok_or_else(|| validation("targets", "invalid persisted target list"))?;
     let mut input = input_from_model(model)?;
+    capabilities.require_available(model, &input)?;
     if input.direction == TunnelDirection::Forward
+        && super::ports::check_expansion((input.listen_port_start, input.listen_port_end)).is_ok()
         && targets.len() == 1
-        && !input.hops.iter().any(super::streams::extension)
-        && !super::weighted::requested(&input)
+        && input.hops.len() <= usize::from(capabilities.streams.path_limit())
+        && !super::streams::planned(&input, capabilities.streams)
+        && !input
+            .hops
+            .iter()
+            .any(|h| h.selection.is_some() || super::streams::extension(h))
     {
         // Apply the same admission checks on resume and expiry extension.
         super::scalars::validate_scalars(&mut input)?;
@@ -211,6 +205,13 @@ pub(crate) async fn check_activation<C: ConnectionTrait>(
         ));
     }
     let existing = load_existing(conn).await?;
+    let stored_group = input.shared_egress_group;
     prepare_with_capabilities(conn, &mut input, &existing, Some(model.id), capabilities).await?;
+    if stored_group != input.shared_egress_group {
+        return Err(validation(
+            "hops",
+            "egress group changed, save the route before resuming it",
+        ));
+    }
     Ok(())
 }

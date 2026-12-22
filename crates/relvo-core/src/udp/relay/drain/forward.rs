@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::{DirectSessions, SessionForward, SessionKey, UdpRouteConfig, Upstream, reply};
 use crate::peek::{PeekDecision, inspect_udp_first_packet};
+use crate::traits::ConnPermit;
 use crate::udp::{pktinfo::ReplyAddress, touch};
 
 pub(super) struct PacketForwarder<'a> {
@@ -29,12 +30,28 @@ impl PacketForwarder<'_> {
         peer: SocketAddr,
         packet: &[u8],
     ) -> io::Result<()> {
+        let result = self.try_forward(reply_address, peer, packet).await;
+        if let Err(error) = &result
+            && error.kind() != io::ErrorKind::Interrupted
+            && let Some(metrics) = &self.route.metrics
+        {
+            metrics.note_failure(crate::ringlog::io_label(error, "udp"));
+        }
+        result
+    }
+
+    async fn try_forward(
+        &mut self,
+        reply_address: ReplyAddress,
+        peer: SocketAddr,
+        packet: &[u8],
+    ) -> io::Result<()> {
         let start = self.start;
         let local = reply_address.local_addr();
         // Decode before the session lookup: with trusted proxies enabled every
         // datagram is unwrapped first, so the PPv2 claimed client — not the
         // proxy transport tuple — is the session key and the policy/quota
-        // subject. Headerless datagrams fall back to the physical peer.
+        // subject. Untrusted or missing headers cannot select a session.
         let route = self.route;
         let (endpoints, payload) = route
             .proxy
@@ -52,17 +69,7 @@ impl PacketForwarder<'_> {
         // packet instead of pinning the initial route until idle expiry.
         match self.sessions.advance_route(key, route)? {
             SessionForward::Forward { upstream } => {
-                // The socket is nonblocking. Kernel backpressure affects only this datagram.
-                send_datagram(
-                    self.stop,
-                    route,
-                    key,
-                    payload,
-                    &SockRef::from(&upstream.socket),
-                )
-                .await?;
-                touch(&upstream.activity, start.elapsed().as_secs());
-                return Ok(());
+                return self.send_existing(key, payload, &upstream).await;
             }
             SessionForward::Evict => return Ok(()),
             SessionForward::Missing => {}
@@ -76,11 +83,14 @@ impl PacketForwarder<'_> {
         // First-packet peek: a blocked datagram creates no session and takes
         // no permit or eviction slot.
         if let PeekDecision::Block(reason) = inspect_udp_first_packet(payload, &route.peek) {
-            tracing::warn!(%client, ?reason, "UDP first packet blocked by peek policy");
+            if let Some(metrics) = &route.metrics {
+                metrics.note_failure("policy");
+            }
+            tracing::warn!(?reason, "UDP first packet blocked by peek policy");
             return Ok(());
         }
         if !self.sessions.can_open() {
-            self.sessions.note_capacity_drop(client);
+            self.sessions.note_capacity_drop();
             return Ok(());
         }
         // A denied source must never evict a live session for room it
@@ -94,19 +104,29 @@ impl PacketForwarder<'_> {
         if self.sessions.at_capacity() {
             drop(self.sessions.evict_oldest());
         }
-        let permit = route
-            .guard
-            .try_acquire_ip(client.ip())
-            .map_err(io::Error::other)?;
-        let target = route.checked_target()?;
-        let socket = self.sessions.bind_upstream(route)?;
+        let permit = tokio::select! {
+            biased;
+            () = self.stop.cancelled() => return Ok(()),
+            () = self.retire.cancelled() => return Ok(()),
+            result = route.guard.admit(client.ip(), true) => result.map_err(io::Error::other)?,
+        };
+        let (listener, target, socket) = self.open_destination(local)?;
         // The upstream socket was connect()ed in bind_upstream.
-        send_datagram(self.stop, route, key, payload, &SockRef::from(&socket)).await?;
+        let termination = permit.termination();
+        let upstream_ref = SockRef::from(&socket);
+        tokio::select! {
+            biased;
+            () = crate::traits::terminated(termination.as_ref()) => return Ok(()),
+            result = send_datagram(self.stop, route, Some(key), payload, &upstream_ref) => result?,
+        }
         let upstream = Arc::new(Upstream {
             socket: UdpSocket::from_std(socket)?,
             activity: Arc::new(AtomicU64::new(start.elapsed().as_secs())),
         });
-        let (reply_socket, listener) = (upstream.clone(), self.listener.clone());
+        let reply_socket = upstream.clone();
+        let observe = permit.reply_observer();
+        #[cfg(target_os = "linux")]
+        let mut reader = super::batch::Reader::new(target, self.sessions.socket_buffer);
         self.sessions.insert(
             key,
             &upstream,
@@ -116,30 +136,92 @@ impl PacketForwarder<'_> {
                 reply::pump(
                     &reply_socket.socket,
                     &reply_socket.activity,
-                    || start.elapsed().as_secs(),
+                    || {
+                        if let Some(observer) = &observe {
+                            observer();
+                        }
+                        start.elapsed().as_secs()
+                    },
                     reply::Mode::Direct { target, policy },
                     |packet| reply_address.send_to(&listener, peer, packet),
+                    #[cfg(target_os = "linux")]
+                    |mode| {
+                        reader.replies(mode, &reply_socket.socket, &listener, peer, &reply_address)
+                    },
+                    #[cfg(not(target_os = "linux"))]
+                    |_| Ok(None),
                 )
                 .await
             },
         );
         Ok(())
     }
+
+    async fn send_existing(
+        &mut self,
+        key: SessionKey,
+        payload: &[u8],
+        upstream: &Upstream,
+    ) -> io::Result<()> {
+        // The socket is nonblocking. Kernel backpressure affects only this datagram.
+        let Some(association) = self.sessions.shard.get(key) else {
+            return Ok(());
+        };
+        association.permit.on_datagram();
+        let termination = association.permit.termination();
+        let upstream_ref = SockRef::from(&upstream.socket);
+        tokio::select! {
+            biased;
+            () = crate::traits::terminated(termination.as_ref()) => return Ok(()),
+            result = send_datagram(self.stop, self.route, None, payload, &upstream_ref) => result?,
+        }
+        touch(&upstream.activity, self.start.elapsed().as_secs());
+        Ok(())
+    }
+
+    fn open_destination(
+        &self,
+        local: SocketAddr,
+    ) -> io::Result<(Arc<UdpSocket>, SocketAddr, std::net::UdpSocket)> {
+        let route = self.route;
+        Ok(if let Some(adapter) = &route.guard.listener {
+            let mut mapped = (**route).clone();
+            mapped
+                .target
+                .set_port(adapter.target_port(local, route.target.port())?);
+            let target = mapped.checked_target()?;
+            if target == local {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let listener = adapter.reply_socket(self.listener, local)?;
+            (listener, target, self.sessions.bind_upstream(&mapped)?)
+        } else {
+            (
+                self.listener.clone(),
+                route.checked_target()?,
+                self.sessions.bind_upstream(route)?,
+            )
+        })
+    }
 }
 
-// PPv2 describes a datagram, including empty ones. Charge the wire size
+// Only the association-opening datagram carries PPv2. Charge the wire size
 // against pacing and only the application bytes against raw traffic.
 async fn send_datagram(
     stop: &CancellationToken,
     route: &UdpRouteConfig,
-    key: SessionKey,
+    opening: Option<SessionKey>,
     payload: &[u8],
     socket: &SockRef<'_>,
 ) -> io::Result<()> {
-    let framed = route
-        .proxy
-        .encode_datagram(key.peer, key.local, payload)
-        .map_err(io::Error::other)?;
+    let framed = if let Some(key) = opening {
+        route
+            .proxy
+            .encode_datagram(key.peer, key.local, payload)
+            .map_err(io::Error::other)?
+    } else {
+        None
+    };
     let wire = framed.as_deref().unwrap_or(payload);
     debit_upload(stop, route, wire.len()).await?;
     reply::record_upload(route, socket.send(wire)?, wire.len(), payload.len())
@@ -173,7 +255,7 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn every_direct_packet_carries_endpoints_and_only_payload_is_metered() {
+    async fn only_the_first_direct_packet_carries_endpoints_and_no_header_is_metered() {
         let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = receiver.local_addr().unwrap();
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -207,16 +289,26 @@ mod tests {
                 local,
                 transport: peer,
             };
-            for payload in [b"one".as_slice(), b"", b"two"] {
-                send_datagram(&stop, &route, key, payload, &SockRef::from(&sender))
-                    .await
-                    .unwrap();
+            for (index, payload) in [b"".as_slice(), b"one", b"two"].into_iter().enumerate() {
+                send_datagram(
+                    &stop,
+                    &route,
+                    (index == 0).then_some(key),
+                    payload,
+                    &SockRef::from(&sender),
+                )
+                .await
+                .unwrap();
                 let mut buf = [0_u8; 128];
                 let n = tokio::time::timeout(Duration::from_secs(2), receiver.recv(&mut buf))
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(&buf[..n], wrap_udp_ppv2(peer, local, payload).unwrap());
+                if index == 0 {
+                    assert_eq!(&buf[..n], wrap_udp_ppv2(peer, local, payload).unwrap());
+                } else {
+                    assert_eq!(&buf[..n], payload);
+                }
             }
             let delta = metrics.drain_delta();
             assert_eq!((delta.raw_in, delta.raw_out), (6, 0));

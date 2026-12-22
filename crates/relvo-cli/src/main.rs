@@ -25,6 +25,12 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
+    /// TOML rules with at most one `[[rules.hops]]` entry per rule.
+    ///
+    /// For a coordinated route, set `plan_id` (nonzero UUID) and `remaining`
+    /// (1 to 3 segments including this one) together in `[[rules.hops]]`.
+    /// Use authenticated TLS or WSS with TCP or with UDP and `udp_mux = true`.
+    /// Omit both fields for an ordinary single hop.
     #[arg(long, value_name = "FILE", required = true)]
     config: Option<PathBuf>,
     #[arg(long)]
@@ -78,7 +84,7 @@ fn main() -> anyhow::Result<()> {
         hard_limit = nofile.hard,
         "effective file descriptor limits"
     );
-    let profile = MemoryProfile::detect(args.low_memory);
+    let profile = relvo_sys_io::memory::activate(args.low_memory);
     let mut builder = match profile {
         MemoryProfile::Low => Builder::new_current_thread(),
         MemoryProfile::Standard => Builder::new_multi_thread(),

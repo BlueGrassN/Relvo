@@ -90,6 +90,7 @@ fn apply_patch_b(input: &mut RouteInput, req: &RouteUpdateRequest) {
     }
     if let Some(v) = req.multiplier_override_bps {
         input.multiplier_override_bps = v;
+        input.confirm_free_rate = req.confirm_free_rate;
     }
     if let Some(v) = req.traffic_limit_bytes {
         input.traffic_limit_bytes = v;

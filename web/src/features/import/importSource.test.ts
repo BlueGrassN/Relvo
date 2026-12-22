@@ -18,6 +18,17 @@ describe('local file checks before preview', () => {
     expect(inspectImportSource('nyanpass_legacy', 'rules.txt', 'test#8080#example.org#443')).toBeUndefined();
   });
 
+  it.each(['nyanpass_legacy', 'nyanpass'] as const)('checks %s JSON arrays before upload', format => {
+    const file = format + '.json';
+    const good = fixture(file);
+    expect(inspectImportSource(format, file, good)).toBeUndefined();
+    for (const bad of ['[]', fixture(format === 'nyanpass' ? 'nyanpass_legacy.json' : 'nyanpass.json'),
+      good.replace('{', '{"name":"duplicate",'), good.replace('{', '{"token":"private",'),
+      good.replace('18080', '18080.5'), good.replace('example.org', 'private@example.org')]) {
+      expect(() => inspectImportSource(format, file, bad)).toThrow(ImportSourceError);
+    }
+  });
+
   it.each([['ALL', 'tcp_udp'], ['UDP', 'udp'], ['TCP', 'tcp']])('retains the source SOCAT protocol %s', (type, expected) => {
     expect(inspectImportSource('aurora', 'port.json', aurora.replace('ALL', type))).toBe(expected);
   });

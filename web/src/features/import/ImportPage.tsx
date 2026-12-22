@@ -1,4 +1,4 @@
-import { ArrowLeft, FileInput, ListChecks, ReceiptText } from 'lucide-react';
+import { ArrowLeft, Download, FileInput, ListChecks, ReceiptText } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useInRouterContext } from 'react-router';
@@ -19,11 +19,14 @@ import {
   formatBytes,
   formatLabelKey,
   isDirectTemplate,
+  uncheckedPlacement,
 } from './importLogic';
 import { ImportContextPanel, type IngressGroups } from './ImportContextPanel';
 import { ImportFilePicker } from './ImportFilePicker';
 import { ImportPreviewTable } from './ImportPreviewTable';
-import { ImportTemplateGuide } from './ImportTemplates';
+import { ImportSample, ImportTemplateGuide } from './ImportTemplates';
+import { ImportCommit } from './ImportCommit';
+import { downloadCsv, receiptCsv } from './importResults';
 import {
   createImportPreviewController,
   currentPreview,
@@ -95,6 +98,7 @@ export function ImportPage({ controller: suppliedController }: { controller?: Im
   const outcome = currentPreview(state);
   const displayRows = useMemo(() => outcome ? previewDisplayRows(outcome, format) : [], [outcome, format]);
   const submitted = latestReceipt?.submission.generation === state.generation;
+  const unchecked = useMemo(() => displayRows.filter(uncheckedPlacement).length, [displayRows]);
   const canCommit = !submitted && previewForCommit(state) !== null;
   const issues = state.preview.status === 'ready' ? state.preview.batchIssues : [];
   const commitScopeHintId = useId();
@@ -218,7 +222,7 @@ export function ImportPage({ controller: suppliedController }: { controller?: Im
               {t('format.genericLimits')}
             </details>
           )}
-          {template && <ImportTemplateGuide key={format} format={format} />}
+          {template ? <ImportTemplateGuide key={format} format={format} /> : <ImportSample format={format} />}
           <ImportFilePicker
             onFiles={selectFiles}
             onOpenPicker={() => fileInputRef.current?.click()}
@@ -342,16 +346,12 @@ export function ImportPage({ controller: suppliedController }: { controller?: Im
             {t('commitScopeHint', { count: outcome.items.length })}
           </p>
         )}
-        <button
-          type="button"
-          className={primaryButtonClass}
-          disabled={!canCommit}
-          aria-busy={committing}
-          aria-describedby={outcome ? commitScopeHintId : undefined}
-          onClick={() => void controller.runCommit()}
-        >
-          {committing ? t('actions.committing') : t('commit')}
-        </button>
+        {unchecked > 0 && <p role="status" className="imp-warning text-sm">{t('mode.unchecked', { count: unchecked })}</p>}
+        <ImportCommit key={state.generation + '-' + mode} disabled={!canCommit} busy={committing}
+          describedBy={outcome ? commitScopeHintId : undefined} mode={mode}
+          count={outcome?.items.length ?? 0} rejected={outcome?.report.rejected ?? 0}
+          unchecked={unchecked} template={template}
+          onCommit={() => void controller.runCommit(state.preview)} />
       </section>
 
       {receipts.length > 0 ? (
@@ -389,6 +389,10 @@ export function ImportPage({ controller: suppliedController }: { controller?: Im
                       {t('results.returned')} {t('results.succeeded', { count: succeeded })} ·{' '}
                       {t('results.failed', { count: receipt.items.length - succeeded })}
                     </p>
+                    <button type="button" className="rv-btn imp-receipt-download"
+                      onClick={() => downloadCsv(`import-batch-${submission.number}.csv`, receiptCsv(receipt, t))}>
+                      <Download size={16} aria-hidden />{t('export.receipt')}
+                    </button>
                     {succeeded > 0 && <p className="text-muted-foreground">{t('results.checkSync')}</p>}
                     <ol className="max-h-80 space-y-1 overflow-auto">
                       {receipt.items.map((item) => (

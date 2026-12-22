@@ -1,132 +1,24 @@
-//! Immutable per-generation verification. A retained grant budget is mutable
-//! only for accounting and lease renewal after the view has been committed.
+//! Signed identity, audience and lifetime checks for externally authorized routes.
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 
-use relvo_core::tunnel_server::GrantBudget;
+use relvo_core::tunnel_server::FlowPermit;
 use relvo_core::{CoreError, PeerGrantVerifier, VerifiedPeerGrant};
 use relvo_crypto::Zeroizing;
 use relvo_proto::SIGNED_GRANT_CAPABILITY;
 use relvo_proto::v1::{RuleSpec, TunnelRole};
-use relvo_transport::frame::{FLAG_HAS_GRANT, RvFrameHeader};
+use relvo_transport::frame::{FLAG_HAS_GRANT, FLAG_PROXY_PROTO, RvFrameHeader};
 use uuid::Uuid;
 
 use super::super::{GrantAuthorization, RuntimeConfig};
 use crate::conn::now_unix;
 
-const MAX_BUDGETS: usize = 16_384;
-const MAX_PER_PREDECESSOR: usize = 4_096;
-
-struct Account {
-    rule: Uuid,
-    terms: Terms,
-    peers: HashSet<Uuid>,
-    budget: Arc<GrantBudget>,
-}
-
-// Grant identity includes the signature. Reusing an ID with another payload
-// cannot buy a fresh account, even if the original rule was briefly removed.
-#[derive(PartialEq, Eq)]
-struct Terms {
-    id: Uuid,
-    proof: Zeroizing<Vec<u8>>,
-    bytes: u64,
-    rate: u64,
-    expiry: i64,
-}
-
-#[derive(Default)]
-pub(in crate::runtime) struct Ledger {
-    accounts: HashMap<Uuid, Account>,
-    per_peer: HashMap<Uuid, usize>,
-}
-
-impl Ledger {
-    pub(super) fn prune(&mut self) {
-        let now = now_unix();
-        self.accounts.retain(|_, entry| entry.terms.expiry > now);
-        self.per_peer.clear();
-        for peer in self.accounts.values().flat_map(|a| &a.peers) {
-            *self.per_peer.entry(*peer).or_default() += 1;
-        }
-    }
-
-    // Validate all additions before releasing any old memberships. A rejected
-    // renewal must leave both the retained account and every peer count intact.
-    fn replace_peers(
-        counts: &mut HashMap<Uuid, usize>,
-        previous: &HashSet<Uuid>,
-        next: &HashSet<Uuid>,
-    ) -> Result<(), &'static str> {
-        if next
-            .difference(previous)
-            .any(|peer| counts.get(peer).copied().unwrap_or(0) >= MAX_PER_PREDECESSOR)
-        {
-            return Err("grant accounting capacity reached");
-        }
-        for peer in previous.difference(next) {
-            if let Some(count) = counts.get_mut(peer) {
-                *count -= 1;
-                if *count == 0 {
-                    counts.remove(peer);
-                }
-            }
-        }
-        for peer in next.difference(previous) {
-            *counts.entry(*peer).or_default() += 1;
-        }
-        Ok(())
-    }
-
-    fn account(
-        &mut self,
-        config: &RuntimeConfig,
-        rule: Uuid,
-        terms: Terms,
-        peers: HashSet<Uuid>,
-        deadline: i64,
-    ) -> Result<Arc<GrantBudget>, &'static str> {
-        if let Some(account) = self.accounts.get_mut(&terms.id) {
-            if account.rule != rule || account.terms != terms {
-                return Err("grant ID reissued with different terms or rule");
-            }
-            if account.peers != peers {
-                Self::replace_peers(&mut self.per_peer, &account.peers, &peers)?;
-                account.peers = peers;
-            }
-            return Ok(account.budget.clone());
-        }
-        if self.accounts.len() >= MAX_BUDGETS {
-            return Err("grant accounting capacity reached");
-        }
-        Self::replace_peers(&mut self.per_peer, &HashSet::new(), &peers)?;
-        let checkpoint = config
-            .state_dir
-            .join("grant-usage")
-            .join(terms.id.to_string());
-        let budget = Arc::new(
-            GrantBudget::new(terms.bytes, terms.rate, deadline).with_checkpoint(checkpoint),
-        );
-        self.accounts.insert(
-            terms.id,
-            Account {
-                rule,
-                terms,
-                peers,
-                budget: budget.clone(),
-            },
-        );
-        Ok(budget)
-    }
-}
-
 struct Lease {
     id: Uuid,
     proof: Zeroizing<Vec<u8>>,
     auth: GrantAuthorization,
-    budget: Option<Arc<GrantBudget>>,
+    receiver: bool,
 }
 
 #[derive(Default)]
@@ -143,16 +35,15 @@ impl Grants {
         epoch: &str,
         rule: Uuid,
         spec: &RuleSpec,
-        ledger: &mut Ledger,
+        provider: &mut super::Provider,
     ) -> Result<(), &'static str> {
         if !config.known_extensions.contains(SIGNED_GRANT_CAPABILITY) {
             return Err("unsupported grant capability");
         }
-        let factory = config
-            .grant_factory
-            .as_ref()
+        let provider = provider
+            .as_deref_mut()
             .ok_or("missing grant verifier factory")?;
-        let [hop] = spec.hops.as_slice() else {
+        let Some(hop) = spec.hops.first() else {
             return Err("missing grant hop");
         };
         let id = hop
@@ -165,65 +56,41 @@ impl Grants {
             .tunnel_assignment
             .as_ref()
             .ok_or("missing grant assignment")?;
-        let auth = factory(epoch, config.node_id, spec)?;
-        if auth.expires_at_unix <= now_unix()
-            || auth.expires_at_unix > auth.grant_expires_at_unix
-            || auth.max_bytes_total == 0
-            || auth.rate_bps == 0
-        {
-            return Err("expired grant or invalid limits");
-        }
-        if !self.ids.insert(id) {
+        if self.ids.contains(&id) {
             return Err("grant reused across rules");
         }
-        let budget = if assignment.role == i32::from(TunnelRole::Egress) {
-            let terms = Terms {
-                id,
-                proof: proof.clone(),
-                bytes: auth.max_bytes_total,
-                rate: auth.rate_bps,
-                expiry: auth.grant_expires_at_unix,
-            };
-            let peers = assignment
-                .predecessor_node_ids
-                .iter()
-                .map(|p| Uuid::parse_str(p))
-                .collect::<Result<_, _>>()
-                .map_err(|_| "invalid grant predecessor")?;
-            Some(ledger.account(config, rule, terms, peers, auth.expires_at_unix)?)
-        } else {
+        let auth = provider.authorize(epoch, config.node_id, spec)?;
+        if auth.expires_at_unix <= now_unix() {
+            return Err("expired grant");
+        }
+        self.ids.insert(id);
+        let receiver = matches!(
+            TunnelRole::try_from(assignment.role),
+            Ok(TunnelRole::Egress | TunnelRole::Relay)
+        );
+        if !receiver {
             self.ingress_deadline = Some(
                 self.ingress_deadline
                     .map_or(auth.expires_at_unix, |previous| {
                         previous.min(auth.expires_at_unix)
                     }),
             );
-            None
-        };
+        }
         self.by_rule.insert(
             rule,
             Lease {
                 id,
                 proof,
                 auth,
-                budget,
+                receiver,
             },
         );
         Ok(())
     }
 
-    pub(in crate::runtime) fn budgets(&self) -> HashMap<Uuid, Arc<GrantBudget>> {
-        self.by_rule
-            .values()
-            .filter_map(|l| Some((l.id, l.budget.clone()?)))
-            .collect()
-    }
-
     pub(in crate::runtime) fn commit(&self) {
         for lease in self.by_rule.values() {
-            if let Some(budget) = &lease.budget {
-                budget.renew(lease.auth.expires_at_unix);
-            }
+            lease.auth.verifier.publish();
         }
     }
 
@@ -234,9 +101,11 @@ impl Grants {
         a.id == b.id
             && a.proof == b.proof
             && a.auth.expires_at_unix > now_unix()
-            && a.auth.grant_expires_at_unix == b.auth.grant_expires_at_unix
-            && a.auth.max_bytes_total == b.auth.max_bytes_total
-            && a.auth.rate_bps == b.auth.rate_bps
+            && a.receiver == b.receiver
+            && a.auth
+                .verifier
+                .continuity()
+                .is_some_and(|key| !key.is_empty() && Some(key) == b.auth.verifier.continuity())
     }
 
     pub(super) fn live_ingress(
@@ -245,22 +114,40 @@ impl Grants {
         presentation: &relvo_core::types::HopGrant,
     ) -> bool {
         self.by_rule.get(&rule).is_some_and(|lease| {
-            lease.budget.is_none()
+            !lease.receiver
                 && lease.id == presentation.grant_id
                 && lease.proof.as_slice() == presentation.proof.as_slice()
                 && lease.auth.expires_at_unix > now_unix()
         })
     }
 
-    pub(super) fn permits(&self, frame: &RvFrameHeader) -> bool {
+    pub(super) fn present(
+        &self,
+        rule: Uuid,
+        grant: &mut relvo_core::types::HopGrant,
+    ) -> Result<(), CoreError> {
+        let lease = self
+            .by_rule
+            .get(&rule)
+            .filter(|_| self.live_ingress(rule, grant))
+            .ok_or_else(|| CoreError::InvalidGrant("inactive stream authorization".into()))?;
+        grant.proof = lease.auth.verifier.present(&grant.proof)?;
+        Ok(())
+    }
+
+    pub(super) fn permits(&self, frame: &RvFrameHeader, sends_proxy: bool) -> bool {
         match (self.by_rule.get(&frame.rule_id), &frame.grant) {
-            (None, None) => frame.flags == 0,
+            (None, None) => frame.flags == if sends_proxy { FLAG_PROXY_PROTO } else { 0 },
             (Some(lease), Some(grant)) => {
-                frame.flags == FLAG_HAS_GRANT
-                    && lease.budget.is_some()
+                !sends_proxy
+                    && frame.flags == FLAG_HAS_GRANT
+                    && lease.receiver
                     && lease.auth.expires_at_unix > now_unix()
                     && grant.grant_id == lease.id
-                    && grant.proof.as_slice() == lease.proof.as_slice()
+                    && lease
+                        .auth
+                        .verifier
+                        .matches_presentation(&lease.proof, &grant.proof)
             }
             _ => false,
         }
@@ -286,9 +173,9 @@ impl PeerGrantVerifier for Grants {
                 .by_rule
                 .get(&rule)
                 .filter(|l| {
-                    l.budget.is_some()
+                    l.receiver
                         && l.id == grant_id
-                        && l.proof.as_slice() == proof
+                        && l.auth.verifier.matches_presentation(&l.proof, proof)
                         && l.auth.expires_at_unix > now_unix()
                 })
                 .ok_or_else(denied)?;
@@ -299,7 +186,6 @@ impl PeerGrantVerifier for Grants {
                 .await?;
             if checked.subject_rule_id != Some(rule)
                 || checked.grant_id != grant_id
-                || checked.max_speed_bps != Some(lease.auth.rate_bps)
                 || checked.expires_at_unix != lease.auth.expires_at_unix
             {
                 return Err(denied());
@@ -307,49 +193,52 @@ impl PeerGrantVerifier for Grants {
             Ok(checked)
         })
     }
+
+    fn open_flow(&self, checked: &VerifiedPeerGrant) -> Result<Box<dyn FlowPermit>, CoreError> {
+        let lease = checked
+            .subject_rule_id
+            .and_then(|id| self.by_rule.get(&id))
+            .filter(|lease| {
+                lease.receiver
+                    && lease.id == checked.grant_id
+                    && lease.auth.expires_at_unix == checked.expires_at_unix
+                    && checked.expires_at_unix > now_unix()
+            })
+            .ok_or_else(|| {
+                CoreError::InvalidGrant("grant outside active signed authorization".into())
+            })?;
+        lease.auth.verifier.open_flow(checked)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relvo_transport::frame::{FLAG_REVERSE_DIR, FrameCmd};
 
     #[test]
-    fn retained_memberships_change_atomically_without_replacing_the_budget() {
-        let key = relvo_crypto::ed25519::generate_keypair().unwrap();
-        let config = RuntimeConfig::new(Uuid::new_v4(), key.verifying_key(), std::env::temp_dir());
-        let [rule, id, old, full, new] = std::array::from_fn(|_| Uuid::new_v4());
-        let terms = || Terms {
-            id,
-            proof: Zeroizing::new(vec![9; 64]),
-            bytes: 32,
-            rate: 16,
-            expiry: i64::MAX,
-        };
-        let mut ledger = Ledger::default();
-        let budget = ledger
-            .account(&config, rule, terms(), [old].into(), i64::MAX)
-            .unwrap();
-        ledger.per_peer.insert(full, MAX_PER_PREDECESSOR);
-        assert!(
-            ledger
-                .account(&config, rule, terms(), [new, full].into(), i64::MAX)
-                .is_err()
-        );
-        assert_eq!(ledger.accounts[&id].peers, [old].into());
-        assert_eq!(
-            ledger.per_peer,
-            [(old, 1), (full, MAX_PER_PREDECESSOR)].into()
-        );
-
-        let renewed = ledger
-            .account(&config, rule, terms(), [new].into(), i64::MAX)
-            .unwrap();
-        assert!(Arc::ptr_eq(&budget, &renewed));
-        assert_eq!(
-            ledger.per_peer,
-            [(new, 1), (full, MAX_PER_PREDECESSOR)].into()
-        );
-        ledger.prune();
-        assert_eq!(ledger.per_peer, [(new, 1)].into());
+    fn signed_rule_must_match_the_exact_proxy_flag() {
+        let grants = Grants::default();
+        for cmd in [FrameCmd::TcpConnect, FrameCmd::UdpMux] {
+            let mut header = RvFrameHeader {
+                flags: 0,
+                hop_ttl: 1,
+                rule_id: Uuid::new_v4(),
+                cmd,
+                plan: None,
+                target: "example.org:443".into(),
+                grant: None,
+            };
+            assert!(grants.permits(&header, false));
+            assert!(!grants.permits(&header, true));
+            header.flags = FLAG_PROXY_PROTO;
+            assert!(grants.permits(&header, true));
+            assert!(!grants.permits(&header, false));
+            for extra in [FLAG_REVERSE_DIR, FLAG_HAS_GRANT, 0x80] {
+                header.flags = FLAG_PROXY_PROTO | extra;
+                assert!(!grants.permits(&header, true));
+                assert!(!grants.permits(&header, false));
+            }
+        }
     }
 }

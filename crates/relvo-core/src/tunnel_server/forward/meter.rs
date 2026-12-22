@@ -19,14 +19,14 @@ impl<'a> Meter<'a> {
         }
     }
 
-    pub(super) fn accepted(&mut self, bytes: &[u8]) {
+    pub(super) fn accepted(&mut self, bytes: &[u8], upload: bool) {
         let (metrics, count) = match self {
             Self::Off => return,
             Self::Tcp(m) => (m, bytes.len()),
             Self::Udp(m, state) => (m, state.accepted(bytes)),
         };
         if count > 0 {
-            metrics.add_forwarded(count as u64);
+            metrics.record_forwarded(upload, count as u64);
         }
     }
 }

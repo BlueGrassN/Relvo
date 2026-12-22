@@ -15,7 +15,7 @@ use relvo_panel_core::hub::{Hub, ws};
 use relvo_panel_core::services::ca::{CaService, control::ControlPeer};
 use relvo_panel_core::state::AppState;
 use relvo_panel_core::{ApiError, ErrorCode};
-use settings::Address;
+use settings::AgentAddress as Address;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -31,7 +31,8 @@ struct Bound {
     address: Address,
     live: LiveCertificate,
     stop: watch::Sender<bool>,
-    previous_host: Option<String>,
+    previous_hosts: Vec<String>,
+    listen_port: u16,
 }
 
 pub(super) struct PrivateControl {
@@ -93,12 +94,9 @@ impl PreparedTls {
                 }
             }
         } else if let Some(bind) = config.private_control_listen {
-            let address = config
-                .effective_agent_endpoints()
-                .first()
-                .and_then(|raw| Address::from_endpoint(raw))
+            let address = Address::from_endpoints(&config.effective_agent_endpoints())
                 .context("invalid Agent address")?;
-            let cert = identity(&control.ca, &address.host, None).await?;
+            let cert = identity(&control.ca, &address, &[]).await?;
             let listener = ws::bind_control_listener(bind)
                 .with_context(|| format!("cannot bind private control listener {bind}"))?;
             control.initial = Some((address, listener, cert));
@@ -107,9 +105,8 @@ impl PreparedTls {
             control
                 .initial
                 .as_ref()
-                .map(|(addr, _, _)| addr.endpoint(&state.secret_base_path))
-                .into_iter()
-                .collect(),
+                .map(|(addr, _, _)| addr.endpoints(&state.secret_base_path))
+                .unwrap_or_default(),
         );
         self.control = Some(Box::new(control));
         Ok(self)
@@ -118,15 +115,23 @@ impl PreparedTls {
 
 async fn identity(
     ca: &CaService,
-    host: &str,
-    previous: Option<&str>,
+    address: &Address,
+    previous: &[String],
 ) -> anyhow::Result<TlsIdentity> {
     let policy = MtlsPeerPolicy::new(ca.refresh_control_crl().await?);
-    let (leaf, bundle) = ca.control_credentials_during_move(host, previous)?;
+    let aliases: Vec<_> = address
+        .hosts()
+        .skip(1)
+        .chain(previous.iter().map(String::as_str))
+        .collect();
+    let (leaf, bundle) = ca.control_credentials_with_aliases(&address.host, &aliases)?;
     let (not_before, not_after) = certificate_validity_unix(leaf.certificate_der())?;
     let mut config = policy.server_config(&bundle, &leaf)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsIdentity {
+        fingerprint: relvo_panel_core::services::auth::sha256::sha256_hex(
+            leaf.certificate_der().as_ref(),
+        ),
         config: Arc::new(config),
         not_before,
         not_after,
@@ -154,11 +159,23 @@ impl PrivateControl {
         router.layer(Extension(self.commands.clone()))
     }
 
+    // Preserve an explicit bind IP (including a loopback-only TLS forwarder)
+    // and the mapped external port when only advertised names change.
+    fn listen_port(&self, address: &Address) -> u16 {
+        if let Some(bind) = self.config.private_control_listen
+            && let Some(initial) = Address::from_endpoints(&self.config.effective_agent_endpoints())
+            && address.port == initial.port
+        {
+            return bind.port();
+        }
+        address.port
+    }
+
     fn bound(&self, port: u16) -> Option<&Bound> {
         self.current
             .iter()
             .chain(self.previous.iter())
-            .find(|item| item.address.port == port)
+            .find(|item| item.listen_port == port)
     }
 
     fn moving(&self) -> bool {
@@ -166,30 +183,32 @@ impl PrivateControl {
             || self
                 .current
                 .as_ref()
-                .is_some_and(|b| b.previous_host.is_some())
+                .is_some_and(|b| !b.previous_hosts.is_empty())
     }
 
     async fn prepare(
         &self,
         address: &mut Address,
     ) -> Result<(Option<TcpListener>, TlsIdentity), ApiError> {
-        address.host = self
-            .config
-            .control_host(&address.host, address.port)
-            .map_err(|_| {
-                ApiError::new(
-                    ErrorCode::ValidationFailed,
-                    "Invalid Agent host, HTTPS origin or conflicting port",
-                )
-            })?;
-        let prior = self.bound(address.port);
+        address.normalize(&self.config).map_err(|_| {
+            ApiError::new(
+                ErrorCode::ValidationFailed,
+                "Invalid or duplicate Agent address, conflicting port, or too many endpoints",
+            )
+        })?;
+        let port = self.listen_port(address);
+        let prior = self.bound(port);
         let listener = if prior.is_some() {
             None
         } else {
-            Some(bind(address)?)
+            Some(bind(&self.config, address, port)?)
         };
-        let alias = prior.map(|b| b.address.host.as_str());
-        let cert = identity(&self.ca, &address.host, alias)
+        let previous: Vec<_> = prior
+            .into_iter()
+            .flat_map(|b| b.address.hosts())
+            .map(str::to_owned)
+            .collect();
+        let cert = identity(&self.ca, address, &previous)
             .await
             .map_err(|err| {
                 tracing::error!(%err, "cannot prepare private Agent certificate");
@@ -219,7 +238,8 @@ impl PrivateControl {
             shutdown,
         });
         let live = LiveCertificate::new(cert);
-        tracing::info!(port = address.port, "private Agent listener ready");
+        let listen_port = self.listen_port(&address);
+        tracing::info!(port = listen_port, "private Agent listener ready");
         self.tasks.spawn(super::serve_bounded_with_tls(
             listener,
             private,
@@ -231,7 +251,8 @@ impl PrivateControl {
             address,
             live,
             stop,
-            previous_host: None,
+            previous_hosts: Vec::new(),
+            listen_port,
         }
     }
 
@@ -254,7 +275,7 @@ impl PrivateControl {
             if self
                 .previous
                 .as_ref()
-                .is_some_and(|old| old.address.port == address.port)
+                .is_some_and(|old| old.listen_port == self.listen_port(&address))
             {
                 std::mem::swap(&mut self.current, &mut self.previous);
             }
@@ -264,11 +285,16 @@ impl PrivateControl {
                 .ok_or_else(|| ApiError::internal("Agent listener unavailable"))?;
             if active.address != address {
                 active.live.publish(cert);
-                active.previous_host =
-                    Some(std::mem::replace(&mut active.address, address.clone()).host);
+                active.previous_hosts = active
+                    .address
+                    .hosts()
+                    .filter(|host| !address.hosts().any(|new| new == *host))
+                    .map(str::to_owned)
+                    .collect();
+                active.address = address.clone();
             }
         }
-        let next = vec![address.endpoint(&self.state.secret_base_path)];
+        let next = address.endpoints(&self.state.secret_base_path);
         let prior = self.state.agent_endpoints.send_replace(next.clone());
         if !prior.is_empty() && prior != next {
             self.push().await;
@@ -323,8 +349,9 @@ impl PrivateControl {
                 () = tokio::time::sleep_until(retirement), if self.moving() => {
                     self.retire();
                     if let Some(active) = self.current.as_mut()
-                        && active.previous_host.take().is_some()
+                        && !active.previous_hosts.is_empty()
                     {
+                        active.previous_hosts.clear();
                         self.refresh().await?;
                     }
                 },
@@ -348,20 +375,19 @@ impl PrivateControl {
 
     async fn refresh(&self) -> anyhow::Result<()> {
         for bound in self.current.iter().chain(self.previous.iter()) {
-            bound.live.publish(
-                identity(
-                    &self.ca,
-                    &bound.address.host,
-                    bound.previous_host.as_deref(),
-                )
-                .await?,
-            );
+            bound
+                .live
+                .publish(identity(&self.ca, &bound.address, &bound.previous_hosts).await?);
         }
         Ok(())
     }
 }
 
-fn bind(address: &Address) -> Result<TcpListener, ApiError> {
+fn bind(config: &Config, address: &Address, port: u16) -> Result<TcpListener, ApiError> {
+    if let Some(explicit) = config.private_control_listen {
+        return ws::bind_control_listener(SocketAddr::new(explicit.ip(), port))
+            .map_err(|_| ApiError::new(ErrorCode::Conflict, "Agent port is unavailable"));
+    }
     // Dual-stack wildcard when available, including for a DNS name with AAAA.
     let dual = ws::bind_dual_control_listener(address.port);
     let listener = match dual {

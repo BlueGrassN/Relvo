@@ -8,6 +8,13 @@ struct Policy {
 
 #[async_trait]
 impl TunnelPolicy for Policy {
+    fn route_stage(&self, rule: Uuid) -> Option<Stage> {
+        (self.relay.is_some() && rule == RULE).then_some(Stage {
+            plan: PLAN,
+            remaining: 1,
+        })
+    }
+
     fn relay(
         &self,
         _: SocketAddr,
@@ -16,7 +23,7 @@ impl TunnelPolicy for Policy {
     ) -> Option<(Uuid, &TunnelEndpoint)> {
         self.peer_node_ids.lock().unwrap().push(peer_node_id);
         let (node, endpoint) = self.relay.as_ref()?;
-        (frame.rule_id == RULE).then_some((*node, endpoint))
+        (frame.rule_id == RULE && peer_node_id == Some(PREVIOUS)).then_some((*node, endpoint))
     }
 
     fn egress(
@@ -64,22 +71,6 @@ fn server_with_dns(policy: Policy, dns: DnsResolver) -> TunnelServerModule {
     let mut transports = TransportRegistry::new();
     transports.register(Arc::new(RawTransportModule));
     TunnelServerModule::new(transports, dns, Arc::new(policy), None)
-}
-
-fn approved_hop(hop: &NextHopSpec) -> (Uuid, TunnelEndpoint) {
-    let endpoint = TunnelEndpoint {
-        scheme: "raw".into(),
-        endpoint: hop.endpoint.clone(),
-        via_endpoint: hop.via_endpoint.clone(),
-        server_name: None,
-        pinned_spki_sha256: None,
-        auth_credential: None,
-        pro_extensions: HashMap::new(),
-    };
-    // Raw transports can never report an authenticated peer_node_id, so
-    // the approved binding for a raw endpoint is nil (see
-    // `relay_uses_approved_via_and_preserves_target_and_later_hop`).
-    (Uuid::nil(), endpoint)
 }
 
 fn listener_config() -> ListenerConfig {
@@ -153,7 +144,7 @@ fn header(target: impl Into<String>) -> RvFrameHeader {
         hop_ttl: 1,
         rule_id: RULE,
         cmd: FrameCmd::TcpConnect,
-        remaining_hops: Vec::new(),
+        plan: None,
         target: target.into(),
         grant: None,
     }
@@ -192,42 +183,13 @@ async fn rejected(server: TunnelServerModule, frame: RvFrameHeader) -> CoreError
 }
 
 #[tokio::test]
-async fn relay_uses_approved_via_and_preserves_target_and_later_hop() {
+async fn relay_uses_approved_via_and_preserves_target_and_plan() {
     timeout(DEADLINE, async {
-        let next = TcpListener::bind(LOOPBACK).await.unwrap();
-        let hop = NextHopSpec {
-            next_node_id: Uuid::nil(),
-            scheme_code: 1,
-            endpoint: "relay.example.invalid:8000".into(),
-            via_endpoint: Some(next.local_addr().unwrap().to_string()),
-        };
-        let later = NextHopSpec {
-            next_node_id: Uuid::from_u128(18),
-            scheme_code: 2,
-            endpoint: "exit.example.invalid:8000".into(),
-            via_endpoint: None,
-        };
-        let peer_node_ids = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let server = server(Policy {
-            relay: Some(approved_hop(&hop)),
-            peer_node_ids: Arc::clone(&peer_node_ids),
-            ..Default::default()
-        });
-        let listener = server.listen(&listener_config()).await.unwrap();
-        let addr = registered_addr(&listener);
-        let handler = tokio::spawn(async move { server.accept(&listener).await });
-        let mut frame = header("MiXeD.Case.example.invalid.:443");
-        frame.hop_ttl = 3;
-        frame.remaining_hops = vec![hop, later.clone()];
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        write_header(&mut client, &frame).await.unwrap();
+        let fixture = PrivateRelay::new().await;
+        let (mut client, mut downstream, handler) =
+            fixture.connect("MiXeD.Case.example.invalid.:443").await;
         client.write_all(b"request").await.unwrap();
         client.shutdown().await.unwrap();
-
-        let (mut downstream, _) = next.accept().await.unwrap();
-        frame.hop_ttl = 2;
-        frame.remaining_hops = vec![later];
-        assert_eq!(read_header(&mut downstream).await.unwrap(), frame);
         let mut request = Vec::new();
         downstream.read_to_end(&mut request).await.unwrap();
         assert_eq!(request, b"request");
@@ -236,10 +198,7 @@ async fn relay_uses_approved_via_and_preserves_target_and_later_hop() {
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         assert_eq!(response, b"response");
-        handler.await.unwrap().unwrap().await.unwrap().unwrap();
-        // Raw transports verify no node identity; the None must be passed
-        // through to policy instead of being dropped at the session layer.
-        assert_eq!(&*peer_node_ids.lock().unwrap(), &[None]);
+        handler.await.unwrap().unwrap();
     })
     .await
     .unwrap();
@@ -283,70 +242,45 @@ async fn active_udp_egress_rule_cannot_connect_to_loopback() {
 }
 
 #[tokio::test]
-async fn relay_rejects_exhausted_ttl_and_unapproved_via_before_connecting() {
-    let next = TcpListener::bind(LOOPBACK).await.unwrap();
-    let hop = NextHopSpec {
-        next_node_id: Uuid::nil(),
-        scheme_code: 1,
-        endpoint: next.local_addr().unwrap().to_string(),
-        via_endpoint: None,
-    };
-    let policy = || Policy {
-        relay: Some(approved_hop(&hop)),
-        ..Default::default()
-    };
-    let mut frame = header("unchanged.example.invalid.:443");
-    frame.remaining_hops.push(hop.clone());
-    let error = rejected(server(policy()), frame.clone()).await;
-    assert!(matches!(error, CoreError::PolicyDenied(reason) if reason.contains("TTL")));
-
-    frame.hop_ttl = 2;
-    frame.remaining_hops[0].via_endpoint = Some(hop.endpoint.clone());
-    let error = rejected(server(policy()), frame).await;
-    assert!(matches!(error, CoreError::PolicyDenied(reason) if reason.contains("approved route")));
-    assert!(
-        timeout(Duration::from_millis(50), next.accept())
-            .await
-            .is_err()
-    );
+async fn relay_rejects_missing_plan_and_wrong_position_before_connecting() {
+    timeout(DEADLINE, async {
+        let fixture = PrivateRelay::new().await;
+        let listener = fixture.server.listen(&private_config("tls")).await.unwrap();
+        for (plan, ttl) in [(None, 2), (Some(PLAN), 1), (Some(PLAN), 3)] {
+            let (mut client, handler) =
+                open_relay(&fixture.server, &listener, &fixture.ingress).await;
+            let mut frame = header("target.example.invalid:443");
+            frame.hop_ttl = ttl;
+            frame.plan = plan;
+            write_header(&mut client, &frame).await.unwrap();
+            assert!(matches!(
+                handler.await.unwrap(),
+                Err(CoreError::PolicyDenied(_))
+            ));
+        }
+        assert!(
+            timeout(Duration::from_millis(50), fixture.exit.accept_session())
+                .await
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
-async fn raw_relay_returning_non_nil_node_is_denied_before_dial() {
-    // Nil raw relay succeeds: covered by
-    // `relay_uses_approved_via_and_preserves_target_and_later_hop`
-    // (`approved_hop` returns `Uuid::nil()` for raw). Here the approved
-    // node matches the frame hop, so only the nil convention can deny it.
-    let next = TcpListener::bind(LOOPBACK).await.unwrap();
-    let hop = NextHopSpec {
-        next_node_id: Uuid::from_u128(17),
-        scheme_code: 1,
-        endpoint: next.local_addr().unwrap().to_string(),
-        via_endpoint: None,
-    };
-    let endpoint = TunnelEndpoint {
-        scheme: "raw".into(),
-        endpoint: hop.endpoint.clone(),
-        via_endpoint: None,
-        server_name: None,
-        pinned_spki_sha256: None,
-        auth_credential: None,
-        pro_extensions: HashMap::new(),
-    };
+async fn raw_peer_cannot_present_a_route_plan() {
+    let via = TcpListener::bind(LOOPBACK).await.unwrap();
     let policy = Policy {
-        relay: Some((Uuid::from_u128(17), endpoint)),
+        relay: Some((NEXT, local_endpoint("tls", via.local_addr().unwrap()))),
         ..Default::default()
     };
-    let mut frame = header("unchanged.example.invalid.:443");
-    frame.hop_ttl = 2;
-    frame.remaining_hops.push(hop);
-    let error = rejected(server(policy), frame).await;
+    let observed = policy.peer_node_ids.clone();
+    let error = rejected(server(policy), staged_header("target.example.invalid:443")).await;
+    assert!(matches!(error, CoreError::PolicyDenied(_)));
+    assert!(observed.lock().unwrap().is_empty());
     assert!(
-        matches!(&error, CoreError::PolicyDenied(reason) if reason.contains("nil convention")),
-        "{error:?}"
-    );
-    assert!(
-        timeout(Duration::from_millis(50), next.accept())
+        timeout(Duration::from_millis(50), via.accept())
             .await
             .is_err()
     );
@@ -492,7 +426,7 @@ async fn outbound_proxy_requires_metadata_and_compatible_command() {
     let mut frame = header("127.0.0.1:9000");
     let configured = |metadata| {
         let mut policy = egress("127.0.0.1", 9000);
-        policy.rule.outbound_proxy_proto = OutboundProxyProto::TcpStream.into();
+        policy.rule.outbound_proxy_proto = OutboundProxyProto::V1.into();
         policy.proxy = metadata;
         policy
     };
@@ -501,7 +435,7 @@ async fn outbound_proxy_requires_metadata_and_compatible_command() {
 
     let approved = Some(ShouldSendPp);
     let error = run(configured(approved), frame.clone()).await;
-    assert!(matches!(error, CoreError::BlockedTarget(_)), "{error:?}");
+    assert!(matches!(error, CoreError::PolicyDenied(reason) if reason.contains("metadata")));
 
     frame.cmd = FrameCmd::UdpStream;
     let error = run(configured(approved), frame.clone()).await;
@@ -509,7 +443,7 @@ async fn outbound_proxy_requires_metadata_and_compatible_command() {
         matches!(error, CoreError::PolicyDenied(reason) if reason.contains("mode for command"))
     );
 
-    for unsupported in [2, 3, 4, 13] {
+    for unsupported in [2, 3, 4, 10, 11, 12, 15] {
         let mut policy = configured(approved);
         policy.rule.outbound_proxy_proto = unsupported;
         let error = run(policy, frame.clone()).await;
@@ -521,6 +455,49 @@ async fn outbound_proxy_requires_metadata_and_compatible_command() {
     frame.flags = FLAG_PROXY_PROTO;
     let error = run(configured(approved), frame).await;
     assert!(matches!(error, CoreError::PolicyDenied(reason) if reason.contains("flags")));
+}
+
+#[tokio::test]
+async fn authenticated_client_cannot_enable_or_change_proxy_policy_on_its_own() {
+    use relvo_transport::frame::proxy::Origin;
+    use relvo_transport::proxy_proto::ProxyProtoMode::V2Only;
+    timeout(DEADLINE, async {
+        let registry = identities();
+        for mode in [OutboundProxyProto::Off, OutboundProxyProto::V1] {
+            let mut policy = egress("127.0.0.1", 9000);
+            policy.rule.outbound_proxy_proto = mode.into();
+            policy.proxy = (mode != OutboundProxyProto::Off).then_some(ShouldSendPp);
+            let server = TunnelServerModule::new(
+                registry(RELAY),
+                DnsResolver::new().unwrap(),
+                Arc::new(Policy {
+                    egress: Some(policy),
+                    ..Default::default()
+                }),
+                None,
+            );
+            let listener = server.listen(&private_config("tls")).await.unwrap();
+            let ingress = registry(PREVIOUS);
+            let (mut stream, handler) = open_relay(&server, &listener, &ingress).await;
+            let mut frame = header("127.0.0.1:9000");
+            frame.flags = FLAG_PROXY_PROTO;
+            let mut wire = Vec::new();
+            write_header(&mut wire, &frame).await.unwrap();
+            let source = Origin::new("192.0.2.25:5555".parse().unwrap(), V2Only).unwrap();
+            source.write(&mut wire).await.unwrap();
+            stream.write_all(&wire).await.unwrap();
+            stream.flush().await.unwrap();
+            let error = handler.await.unwrap().unwrap_err();
+            let expected = if mode == OutboundProxyProto::Off {
+                "mode for command"
+            } else {
+                "version differs"
+            };
+            assert!(matches!(error,CoreError::PolicyDenied(reason) if reason.contains(expected)));
+        }
+    })
+    .await
+    .unwrap();
 }
 
 struct AcceptGrant;
@@ -575,10 +552,12 @@ fn grant_frame() -> RvFrameHeader {
 }
 
 #[tokio::test]
-async fn grant_requires_budget_even_with_verifier() {
+async fn grant_requires_flow_authorization_even_with_verifier() {
     let server = server(Policy::default()).with_grant_verifier(Some(Arc::new(AcceptGrant)));
     let error = rejected(server, grant_frame()).await;
-    assert!(matches!(error, CoreError::PolicyDenied(reason) if reason.contains("budget")));
+    assert!(
+        matches!(error, CoreError::PolicyDenied(reason) if reason.contains("flow authorization"))
+    );
 }
 
 #[tokio::test]
@@ -607,35 +586,60 @@ async fn grant_frame_denied_without_verifier_on_verifier_error_and_bad_flags() {
 #[tokio::test]
 async fn outbound_proxy_header_written_at_egress_before_payload() {
     timeout(DEADLINE, async {
-        // Loopback targets are SSRF-blocked by design even with
-        // allow_private_lan, so dial the primary LAN address (found
-        // via a UDP connect probe; no packets are sent) with the
-        // listener bound on all interfaces.
-        let target = TcpListener::bind("0.0.0.0:0").await.unwrap();
-        let port = target.local_addr().unwrap().port();
-        let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        probe.connect("8.8.8.8:80").await.unwrap();
-        let lan_ip = probe.local_addr().unwrap().ip();
+        // SSRF protection still rejects literal loopback targets. In the
+        // namespace fixture use its local test address and no default route.
+        let isolated = std::env::var_os("RELVO_TEST_NETNS");
+        let lan_ip = if let Some(expected) = isolated {
+            let actual = std::fs::read_link("/proc/self/ns/net").unwrap();
+            assert_eq!(actual.as_os_str(), expected);
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))
+        } else {
+            // On ordinary runners ask the kernel for the primary LAN
+            // address. UDP connect never sends a datagram.
+            let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+            probe.connect("192.0.2.1:80").await.unwrap();
+            probe.local_addr().unwrap().ip()
+        };
         assert!(
             !lan_ip.is_loopback(),
             "requires a non-loopback local address"
         );
+        let bind = if std::env::var_os("RELVO_TEST_NETNS").is_some() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            lan_ip
+        };
+        let target = TcpListener::bind(SocketAddr::new(bind, 0)).await.unwrap();
+        let port = target.local_addr().unwrap().port();
         let target_addr = SocketAddr::new(lan_ip, port);
         let mut egress = egress(&lan_ip.to_string(), port);
-        egress.rule.outbound_proxy_proto = 10;
+        egress.rule.outbound_proxy_proto = OutboundProxyProto::V2.into();
         egress.proxy = Some(ShouldSendPp);
-        let server = server(Policy {
-            egress: Some(egress),
-            ..Default::default()
-        });
-        let listener = server.listen(&listener_config()).await.unwrap();
-        let addr = registered_addr(&listener);
-        let handler = tokio::spawn(async move { server.accept(&listener).await });
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        let source = client.local_addr().unwrap();
-        write_header(&mut client, &header(target_addr.to_string()))
-            .await
-            .unwrap();
+        let registry = identities();
+        let server = TunnelServerModule::new(
+            registry(RELAY),
+            DnsResolver::new().unwrap(),
+            Arc::new(Policy {
+                egress: Some(egress),
+                ..Default::default()
+            }),
+            None,
+        );
+        let listener = server.listen(&private_config("tls")).await.unwrap();
+        let ingress = registry(PREVIOUS);
+        let (mut client, handler) = open_relay(&server, &listener, &ingress).await;
+        let source = "192.0.2.55:4000".parse().unwrap();
+        let mut frame = header(target_addr.to_string());
+        frame.flags = FLAG_PROXY_PROTO;
+        write_header(&mut client, &frame).await.unwrap();
+        relvo_transport::frame::proxy::Origin::new(
+            source,
+            relvo_transport::proxy_proto::ProxyProtoMode::V2Only,
+        )
+        .unwrap()
+        .write(&mut client)
+        .await
+        .unwrap();
         client.write_all(b"hello").await.unwrap();
         client.shutdown().await.unwrap();
         let (mut downstream, _) = target.accept().await.unwrap();
@@ -651,7 +655,7 @@ async fn outbound_proxy_header_written_at_egress_before_payload() {
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
         assert_eq!(response, b"reply");
-        handler.await.unwrap().unwrap().await.unwrap().unwrap();
+        handler.await.unwrap().unwrap();
     })
     .await
     .unwrap();
@@ -778,40 +782,16 @@ async fn concurrency_limit_waits_for_a_permit_before_spawning() {
 #[tokio::test]
 async fn configured_idle_timeout_closes_quiet_relay() {
     timeout(DEADLINE, async {
-        let next = TcpListener::bind(LOOPBACK).await.unwrap();
-        let hop = NextHopSpec {
-            next_node_id: Uuid::nil(),
-            scheme_code: 1,
-            endpoint: next.local_addr().unwrap().to_string(),
-            via_endpoint: None,
-        };
-        let server = server(Policy {
-            relay: Some(approved_hop(&hop)),
-            ..Default::default()
-        })
-        .with_idle_timeout(Some(Duration::from_millis(150)));
-        let listener = server.listen(&listener_config()).await.unwrap();
-        let addr = registered_addr(&listener);
-        let handler = tokio::spawn(async move { server.accept(&listener).await });
-        let mut frame = header("idle.example.invalid.:443");
-        frame.hop_ttl = 2;
-        frame.remaining_hops.push(hop);
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        write_header(&mut client, &frame).await.unwrap();
-        let (mut downstream, _) = next.accept().await.unwrap();
-        let _ = read_header(&mut downstream).await.unwrap();
-
+        let mut fixture = PrivateRelay::new().await;
+        fixture.server = fixture
+            .server
+            .with_idle_timeout(Some(Duration::from_millis(150)));
+        let (mut client, mut downstream, handler) =
+            fixture.connect("idle.example.invalid.:443").await;
         // No payload flows in either direction, so the idle deadline must
         // close the relay instead of holding both sides open forever.
-        let mut byte = [0; 1];
-        assert_eq!(
-            timeout(DEADLINE, downstream.read(&mut byte))
-                .await
-                .unwrap()
-                .unwrap(),
-            0
-        );
-        let error = handler.await.unwrap().unwrap().await.unwrap().unwrap_err();
+        assert_stream_closed(&mut downstream).await;
+        let error = handler.await.unwrap().unwrap_err();
         assert!(
             matches!(&error, CoreError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut),
             "{error:?}"
@@ -828,35 +808,18 @@ async fn admitted_relay_survives_keep_then_closes_on_force_across_generation_bou
 
     timeout(DEADLINE, async {
         let mut generations = TunnelAdmissionControl::default();
-        let next = TcpListener::bind(LOOPBACK).await.unwrap();
-        let hop = NextHopSpec {
-            next_node_id: Uuid::nil(),
-            scheme_code: 1,
-            endpoint: next.local_addr().unwrap().to_string(),
-            via_endpoint: None,
-        };
+        let mut fixture = PrivateRelay::new().await;
         let metrics = Arc::new(relvo_core::metrics::RuleMetrics::default());
         let meters = metrics.clone();
-        let relay = server(Policy {
-            relay: Some(approved_hop(&hop)),
-            ..Default::default()
-        })
-        .with_admission(generations.stamp())
-        .with_metrics_for(Some(Arc::new(move |_| meters.clone())));
-        let bound = relay.listen(&listener_config()).await.unwrap();
-        let addr = registered_addr(&bound);
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        let worker = relay.accept(&bound).await.unwrap();
-        let mut frame = header("example.invalid:443");
-        frame.remaining_hops.push(hop);
-        frame.hop_ttl = 2;
-        write_header(&mut client, &frame).await.unwrap();
-        let (mut downstream, _) = next.accept().await.unwrap();
-        read_header(&mut downstream).await.unwrap();
+        fixture.server = fixture
+            .server
+            .with_admission(generations.stamp())
+            .with_metrics_for(Some(Arc::new(move |_| meters.clone())));
+        let (mut client, mut downstream, worker) = fixture.connect("example.invalid:443").await;
 
         // A second connection has been accepted but has not requested a route.
-        let waiting = TcpStream::connect(addr).await.unwrap();
-        let unadmitted = relay.accept(&bound).await.unwrap();
+        let bound = fixture.server.listen(&private_config("tls")).await.unwrap();
+        let (waiting, unadmitted) = open_relay(&fixture.server, &bound, &fixture.ingress).await;
         generations.advance(|_| false);
         let denied = unadmitted.await.unwrap();
         assert!(matches!(denied, Err(CoreError::PolicyDenied(_))));
@@ -872,8 +835,8 @@ async fn admitted_relay_survives_keep_then_closes_on_force_across_generation_bou
             worker.await.unwrap(),
             Err(CoreError::PolicyDenied(_))
         ));
-        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
-        assert_eq!(downstream.read(&mut buf).await.unwrap(), 0);
+        assert_stream_closed(&mut client).await;
+        assert_stream_closed(&mut downstream).await;
         assert_eq!(metrics.wire_totals(), (2, 2)); // RV headers never enter the copy meter
     })
     .await
@@ -917,12 +880,8 @@ async fn policy_observes_bound_transport_and_never_frame_scheme() {
     let mut frame = header("example.invalid:443");
     let _egress = rejected(server.clone(), frame.clone()).await;
     frame.hop_ttl = 2;
-    frame.remaining_hops.push(NextHopSpec {
-        scheme_code: 3,
-        next_node_id: Uuid::from_u128(11),
-        endpoint: "example.invalid:443".into(),
-        via_endpoint: None,
-    });
-    let _relay = rejected(server, frame).await;
-    assert_eq!(observer.0.lock().unwrap().as_slice(), ["raw", "raw"]);
+    frame.plan = Some(PLAN);
+    let error = rejected(server, frame).await;
+    assert!(matches!(error, CoreError::PolicyDenied(_)));
+    assert_eq!(observer.0.lock().unwrap().as_slice(), ["raw"]);
 }

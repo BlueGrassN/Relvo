@@ -31,6 +31,8 @@ message DiagTaskRequest {
   uint32 probe_count = 5;
   uint32 timeout_ms = 6;
   bool include_hops = 7;
+  // Set only by the panel after resolving the current signed projection.
+  string next_node_id = 8;
 }
 
 message DiagSegmentResult {
@@ -47,6 +49,8 @@ message DiagSegmentResult {
   // named field 6, but 6 is already `reachable`, so the next free
   // number 8 is used — no existing field is renumbered or removed.
   uint32 handshake_rtt_ms = 8;
+  // Present only when the authorized final egress resolved a named target.
+  optional double dns_ms = 9;
 }
 
 // Panel-side input only. The control stream carries signed commands.
@@ -70,6 +74,11 @@ message DiagThroughputRequest {
   bytes tunnel_credential = 10;
   reserved 11;
   reserved "scheme_kind";
+  string protocol = 12;
+  uint32 max_bytes = 13;
+  uint64 bandwidth_bps = 14;
+  // Non-empty only when the panel is resolving a complete signed route.
+  string rule_id = 15;
   reserved 100 to 199;
 }
 
@@ -83,6 +92,11 @@ message DiagProgressEvent {
   repeated DiagSegmentResult segments = 6;
   ErrorDetail error = 7;
   DiagStage stage_state = 8;
+  uint32 bytes_transferred = 9;
+  uint32 packets_sent = 10;
+  uint32 packets_received = 11;
+  double packet_loss_pct = 12;
+  double jitter_ms = 13;
   reserved 100 to 199;
 }
 
@@ -112,6 +126,8 @@ message RingLogEntry {
   string target = 3;
   string message = 4;
   LogLevel log_level = 5;
+  // Structured origin. Absent on node-wide events.
+  optional string route_id = 6;
   reserved 100 to 199;
 }
 
@@ -133,6 +149,8 @@ message RingLogRequest {
   optional int64 since_unix = 3;
   // Minimum severity filter; UNSPECIFIED = all levels.
   LogLevel min_level = 4;
+  // Filter before selecting the newest max_entries.
+  optional string route_id = 5;
   reserved 100 to 199;
 }
 
@@ -143,6 +161,9 @@ enum DiagOperation {
   DIAG_OPERATION_UNSPECIFIED = 0;
   DIAG_OPERATION_PREPARE = 1;
   DIAG_OPERATION_START = 2;
+  // One reverse TCP open. Only the authenticated immediate successor can
+  // perform this check, using the signed ingress port for the same rule.
+  DIAG_OPERATION_LISTENER = 3;
 }
 
 message DiagThroughputPermit {
@@ -169,6 +190,14 @@ message DiagThroughputPermit {
   string message_id = 19;
   string correlation_id = 20;
   string ingress_node_id = 21;
+  string protocol = 22;
+  uint32 streams = 23;
+  uint64 bandwidth_bps = 24;
+  // Non-empty only on a PREPARE at an intermediate relay. The actual
+  // next-hop socket and identity must come from the local signed stage.
+  string next_node_id = 25;
+  // Operator-enrolled ingress IP selected by the panel. No hostnames.
+  string listener_ip = 26;
 }
 
 message DiagThroughputCommand {

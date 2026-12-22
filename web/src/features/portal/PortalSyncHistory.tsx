@@ -1,7 +1,11 @@
+import { useEffect } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { usePanelEvents } from '@/app/PanelEvents';
+import { isPortalSessionCurrent } from './portalEvents';
 import { useTranslation } from 'react-i18next';
 import { getRouteStatus, type SyncState } from '../routes/routesApi';
 
-const SYNC_STATES = ['synced', 'pending', 'failed'] as const;
+const SYNC_STATES = ['synced', 'bound', 'received', 'pending', 'failed'] as const;
 
 type SyncSnapshot =
   | { kind: 'loading' | 'empty' | 'error' }
@@ -23,7 +27,7 @@ async function loadSyncSnapshot(routeId: string): Promise<SyncSnapshot> {
     if (!Array.isArray(records)) return { kind: 'error' };
     if (records.length === 0) return { kind: 'empty' };
 
-    const counts = { synced: 0, pending: 0, failed: 0 };
+    const counts = { synced: 0, bound: 0, received: 0, pending: 0, failed: 0 };
     let updatedAt = -Infinity;
     for (const record of records) {
       if (record?.route_id !== routeId || !SYNC_STATES.includes(record.state)) {
@@ -40,8 +44,8 @@ async function loadSyncSnapshot(routeId: string): Promise<SyncSnapshot> {
   }
 }
 
-// One controller per mounted portal. No shared query cache, subscriptions to
-// panel events, or automatic retries. A closed or replaced request may still
+// One controller per mounted portal. No shared query cache or automatic retries.
+// Refreshes target the current request of the explicitly opened rule. A closed or replaced request may still
 // finish at the transport, but cannot update the current selection.
 export function createPortalSyncHistory() {
   let selection: Selection | null = null;
@@ -105,7 +109,7 @@ export function PortalSyncHistory({ id, snapshot, onRefresh }: {
       {snapshot.kind === 'error' ? <p role="alert" className="text-danger">{t('portal.syncHistory.error')}</p> : null}
       {snapshot.kind === 'ready' && updatedAt ? (
         <>
-          <dl className="grid grid-cols-3 gap-2">
+          <dl className="grid grid-cols-2 gap-2 sm:grid-cols-5">
             {SYNC_STATES.map((state) => (
               <div key={state} data-state={state}>
                 <dt className="text-muted-foreground">{t(`syncState.${state}`)}</dt>
@@ -124,4 +128,27 @@ export function PortalSyncHistory({ id, snapshot, onRefresh }: {
       </button>
     </section>
   );
+}
+
+export function useSyncRefresh(syncHistory: ReturnType<typeof createPortalSyncHistory>, openRule: string | undefined,
+  historyScope: string | null, userId?: string, workspaceId?: string) {
+  const queryClient = useQueryClient();
+  const { subscribe } = usePanelEvents();
+  useEffect(() => {
+    if (!openRule || !historyScope || !workspaceId || !userId) return;
+    let timer: number | undefined;
+    const stop = subscribe(event => {
+      if (event.type !== 'route.status' && event.type !== 'route.stage_changed') return;
+      const payload = event.data;
+      if (!payload || typeof payload !== 'object' || !('route_id' in payload) || payload.route_id !== openRule
+        || ('workspace_id' in payload && payload.workspace_id !== workspaceId)) return;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const current = syncHistory.getSnapshot();
+        if (current?.scope === historyScope && current.routeId === openRule
+          && isPortalSessionCurrent(queryClient, userId, workspaceId)) syncHistory.refresh(current.requestId);
+      }, 150);
+    });
+    return () => { window.clearTimeout(timer); stop(); };
+  }, [openRule, historyScope, queryClient, subscribe, syncHistory, userId, workspaceId]);
 }

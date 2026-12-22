@@ -104,7 +104,10 @@ impl Harness {
         let mut msg = FullSnapshot {
             cluster_epoch: epoch.into(),
             config_version: version,
-            required_extensions: vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into()],
+            required_extensions: vec![
+                SIGNED_TUNNEL_ROLE_CAPABILITY.into(),
+                relvo_proto::stage::CAPABILITY.into(),
+            ],
             rules,
             issued_at_unix: now,
             ..Default::default()
@@ -122,7 +125,10 @@ impl Harness {
             cluster_epoch: "e".into(),
             base_version: base,
             target_version: base + 1,
-            required_extensions: vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into()],
+            required_extensions: vec![
+                SIGNED_TUNNEL_ROLE_CAPABILITY.into(),
+                relvo_proto::stage::CAPABILITY.into(),
+            ],
             issued_at_unix: now,
             ops: vec![RuleDeltaOp {
                 op: Some(Op::Rule(spec)),
@@ -167,7 +173,18 @@ fn rule(
         listen_port_end: at.into(),
         port_map_mode: PortMapMode::PortToPort.into(),
         cutoff_mode: cutoff.into(),
+        tunnel_direction: relvo_proto::v1::TunnelDirection::Forward.into(),
+        pro_extensions: [(
+            relvo_proto::stage::CAPABILITY.into(),
+            relvo_proto::stage::Stage {
+                plan: *id.as_bytes(),
+                remaining: 1,
+            }
+            .encode(),
+        )]
+        .into(),
         hops: vec![HopSpec {
+            origin: relvo_proto::v1::NodeOrigin::Local.into(),
             node_id: EGRESS.to_string(),
             scheme: "tls".into(),
             server_name: node_dns_name(EGRESS.into_bytes()),
@@ -223,10 +240,8 @@ impl Flow {
             .unwrap();
         assert_eq!(frame.rule_id, id);
         assert_eq!(frame.target, "fixture.example.test:443");
-        assert_eq!(
-            frame.remaining_hops,
-            [] as [relvo_transport::frame::NextHopSpec; 0]
-        );
+        assert_eq!(frame.plan, Some(*id.as_bytes()));
+        assert_eq!(frame.hop_ttl, 1);
         let mut flow = Self { client, backend };
         flow.verify(0x31).await;
         flow

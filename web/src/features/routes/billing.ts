@@ -1,3 +1,4 @@
+import type { RoutePathEditor } from '../../app/plugins';
 import { formatHostPort } from '../../lib/hostPort';
 import { isValidIpv4, isValidIpv6 } from './ipLiteral';
 import type { RouteFormState } from './routeForm';
@@ -15,7 +16,7 @@ export const DEFAULT_OVERHEAD_BPS = 10_000;
 export function multiplierBpsFromText(text: string): number | null {
   const s = text.trim();
   if (s === '') return null;
-  if (!/^\d+(?:\.\d+)?$/.test(s)) return -1;
+  if (!/^\d+(?:\.\d{1,4})?$/.test(s)) return -1;
   const bps = Math.round(Number(s) * 10_000);
   return Number.isSafeInteger(bps) ? bps : -1;
 }
@@ -43,7 +44,7 @@ export function billedBytes(base: number, multiplierBps: number, overheadBps: nu
   const billed = (numerator + BPS_DENOMINATOR / 2n) / BPS_DENOMINATOR;
   return Number(billed);
 }
-export interface GroupMemberLike { group_id: string; node_id: string; weight?: number; is_backup?: boolean }
+export interface GroupMemberLike { group_id: string; node_id: string; weight?: number; priority?: number; is_backup?: boolean }
 export interface BillingFactors {
   /** Exact effective M, or null when unresolved (then `estimateBps` may hold an ingress-only estimate). */
   effectiveBps: number | null;
@@ -58,6 +59,7 @@ export interface BillingFactors {
 export interface BillingResolveOptions {
   allGroups?: readonly NodeGroupResponse[];
   members?: readonly GroupMemberLike[];
+  pathEditor?: RoutePathEditor;
 }
 const NIL_NODE = '00000000-0000-0000-0000-000000000000';
 /**
@@ -70,12 +72,18 @@ function resolveLegFactors(form: RouteFormState, ingressGroup: NodeGroupResponse
   const members = opts.members ?? [];
   const factors = [ingressGroup.multiplier_bps];
   let unresolved = 0;
-  form.hops.forEach((hop, idx) => {
-    // The parallel exits share a single eligible egress group.
-    if (hop.scheme === 'weighted_tls' && idx === 0) return;
+  const editor = opts.pathEditor;
+  const hops = editor && form.hops.some(h => h.scheme === editor.scheme) ? editor.billingHops(form.hops) : form.hops;
+  hops.forEach((hop, idx) => {
+    if (hop.extension !== undefined) {
+      const group = groupsById.get(editor?.hop?.group(hop.extension) ?? '');
+      if (group) factors.push(group.multiplier_bps);
+      else unresolved += 1;
+      return;
+    }
     const nodeId = hop.node_id.trim();
     if (!nodeId || nodeId === NIL_NODE) return;
-    const isLast = idx + 1 === form.hops.length;
+    const isLast = idx + 1 === hops.length;
     const eligible = members
       .filter((m) => m.node_id === nodeId)
       .map((m) => groupsById.get(m.group_id))
@@ -90,14 +98,12 @@ function resolveLegFactors(form: RouteFormState, ingressGroup: NodeGroupResponse
 }
 export function billingFactors(form: RouteFormState, ingressGroup?: NodeGroupResponse | null, opts: BillingResolveOptions = {}): BillingFactors {
   const overheadBps = ingressGroup?.overhead_factor_bps ?? DEFAULT_OVERHEAD_BPS;
-  const textOverride = multiplierBpsFromText(form.multiplier_override_text);
-  // B1: override 0 is server-rejected (scalars.rs) and now client-rejected — never treat it as effective.
-  const overrideBps = textOverride;
-  if (overrideBps != null && overrideBps > 0) {
+  const overrideBps = multiplierBpsFromText(form.multiplier_override_text);
+  if (overrideBps != null && overrideBps >= 0) {
     return { effectiveBps: overrideBps, estimateBps: null, exact: true, mayBeFree: false, source: 'override', overheadBps, unresolvedLegs: 0 };
   }
   if (!ingressGroup) {
-    const hasManagedHop = form.hops.some((h) => h.node_id.trim() && h.node_id.trim() !== NIL_NODE);
+    const hasManagedHop = form.hops.some((h) => h.extension !== undefined || (h.node_id.trim() && h.node_id.trim() !== NIL_NODE));
     return { effectiveBps: null, estimateBps: null, exact: false, mayBeFree: hasManagedHop, source: 'none', overheadBps, unresolvedLegs: hasManagedHop ? 1 : 0 };
   }
   const { factors, unresolved } = resolveLegFactors(form, ingressGroup, opts);
@@ -162,7 +168,7 @@ type PublicAddressNode = { id: string; public_addrs?: unknown };
 /** GeoDNS group address wins, then only the explicitly pinned node. */
 function routePublicHost(route: RouteResponse, groups: readonly NodeGroupResponse[], nodes: PublicAddressNode[]): string | null {
   const group = route.ingress_group_id ? groups.find((g) => g.id === route.ingress_group_id) : undefined;
-  const groupAddr = firstPublicAddr(group?.public_addrs);
+  const groupAddr = firstPublicAddr(route.ingress_public_addrs) || firstPublicAddr(group?.public_addrs);
   if (groupAddr) return groupAddr;
   // N1: only the PINNED node may supply an address — never an arbitrary first node.
   const node = route.pinned_ingress_node_id ? nodes.find((n) => n.id === route.pinned_ingress_node_id) : undefined;

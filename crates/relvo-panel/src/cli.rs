@@ -1,20 +1,14 @@
 //! Panel commands that run before configuration, tracing, or database access.
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use clap::{Subcommand, ValueEnum};
 
-use crate::{openapi, service};
+use crate::service;
 
 #[derive(Debug, Subcommand)]
 pub enum LocalCommand {
-    /// Write the `OpenAPI` document (stdout or `--output` file).
-    ExportOpenapi {
-        /// Output file (default: stdout).
-        #[arg(long, value_name = "FILE")]
-        output: Option<PathBuf>,
-    },
     /// Native service lifecycle (root required for mutating ops).
     Service {
         #[arg(value_enum)]
@@ -38,23 +32,18 @@ impl LocalCommand {
     /// The global config option has no effect on these operations.
     pub fn run(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         match self {
-            Self::Service { action, purge } => run_service_panel(*action, *purge),
-            Self::ExportOpenapi { output } => {
-                let json = openapi::export_json()?;
-                match output {
-                    Some(path) => std::fs::write(path, format!("{json}\n"))
-                        .map_err(|err| format!("cannot write {}: {err}", path.display()))?,
-                    None => println!("{json}"),
-                }
-                Ok(())
+            Self::Service { action, purge } => {
+                run_service_panel(*action, *purge, &service::PanelServiceSpec::default())
             }
         }
     }
 }
 
-fn run_service_panel(
+/// Apply a lifecycle command to the instance selected by this executable.
+pub fn run_service_panel(
     action: ServiceAction,
     purge: bool,
+    spec: &service::PanelServiceSpec,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     if purge && action != ServiceAction::Uninstall {
         return Err("--purge is only valid with `service uninstall`".into());
@@ -66,17 +55,16 @@ fn run_service_panel(
         service::PanelPathSet::for_init(Path::new("/"), init),
         init,
     );
-    let spec = service::PanelServiceSpec::default();
     match action {
         ServiceAction::Install => {
             let source = std::env::current_exe()
                 .map_err(|e| format!("cannot locate current executable: {e}"))?;
-            manager.install(&spec, &source)?;
+            manager.install(spec, &source)?;
             println!("installed ({init:?})");
         }
-        ServiceAction::Uninstall => manager.uninstall(&spec, purge)?,
+        ServiceAction::Uninstall => manager.uninstall(spec, purge)?,
         ServiceAction::Status => {
-            let name = match manager.status(&spec)? {
+            let name = match manager.status(spec)? {
                 service::PanelServiceStatus::Active => "active",
                 service::PanelServiceStatus::Inactive => "inactive",
                 service::PanelServiceStatus::Unknown => "unknown",
@@ -85,13 +73,13 @@ fn run_service_panel(
             println!("{name}");
         }
         ServiceAction::Logs => {
-            let out = manager.logs(&spec)?;
+            let out = manager.logs(spec)?;
             print!("{out}");
             if !out.is_empty() && !out.ends_with('\n') {
                 println!();
             }
         }
-        ServiceAction::Restart => manager.restart(&spec)?,
+        ServiceAction::Restart => manager.restart(spec)?,
     }
     Ok(())
 }

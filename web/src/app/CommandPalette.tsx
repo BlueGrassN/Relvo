@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router';
 import { Command } from 'cmdk';
 import { ArrowDown, ArrowUp, ArrowUpRight, CornerDownLeft, LogOut, Moon, Search, Sun, Zap } from 'lucide-react';
 import { Kbd } from '../components/ui/kbd';
+import { useRuleSearch } from './useRuleSearch';
 import { useSession } from '../features/auth/useSession';
 import type { RelvoNavItem } from './plugins';
 import { ShellDialog } from './ShellDialog';
@@ -78,9 +79,13 @@ export function CommandPalette({ navItems, extraCommands }: CommandPaletteProps)
     if (command.path) void navigate(command.path, { state: { viewMode } });
     else command.run?.();
   };
+  const rules = useRuleSearch(debouncedQuery, viewMode === 'admin' && query === debouncedQuery
+    && navItems.some(item => item.path === '/routes'));
+  const matching = new Set(rules.commands.map(command => command.id));
   const sections = [
     { title: t('command.headingNavigation'), commands: filterPaletteCommands(navCommands, debouncedQuery) },
-    { title: t('command.headingActions'), commands: filterPaletteCommands(actions, debouncedQuery) },
+    { title: t('command.headingRules'), commands: rules.commands },
+    { title: t('command.headingActions'), commands: filterPaletteCommands(actions, debouncedQuery).filter(cmd => !matching.has(cmd.id)) },
   ];
 
   // A debounced result set may remove cmdk's current selection. Always leave
@@ -108,13 +113,15 @@ export function CommandPalette({ navItems, extraCommands }: CommandPaletteProps)
             placeholder={t('command.placeholder')}
             onKeyDown={(event) => {
               // Never fire a stale selection while the latest query is still pending.
-              if (event.key === 'Enter' && query !== debouncedQuery) event.stopPropagation();
+              if (event.key === 'Enter' && (query !== debouncedQuery || rules.loading)) event.stopPropagation();
             }}
           />
           <button type="button" onClick={close} aria-label={t('actions.cancel')}><Kbd>Esc</Kbd></button>
         </div>
-        <Command.List>
-          <Command.Empty className="rv-empty">{t('command.empty')}</Command.Empty>
+        <Command.List aria-busy={query !== debouncedQuery || rules.loading}>
+          {rules.loading || rules.error
+            ? <p role="status" className="rv-empty">{t(rules.loading ? 'command.searching' : 'command.failed')}</p>
+            : <Command.Empty className="rv-empty">{t('command.empty')}</Command.Empty>}
           {sections.map(({ title, commands }) => commands.length > 0 ? (
             <Command.Group key={title} heading={title}>
               {commands.map((command) => {

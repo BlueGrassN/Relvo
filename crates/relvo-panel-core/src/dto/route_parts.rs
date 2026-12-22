@@ -28,6 +28,11 @@ fn default_target_weight() -> u32 {
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HopDto {
+    /// Placement metadata owned by a registered path provider. Empty on
+    /// ordinary paths. Never infer a fixed route if the provider is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub selection: Option<serde_json::Value>,
     pub hop_index: u32,
     pub node_id: Uuid,
     /// Required transport identifier.
@@ -53,9 +58,33 @@ pub struct HopDto {
     pub proof: Option<SecretString>,
 }
 
+impl HopDto {
+    /// A referenced group is authoritative for membership. The stored
+    /// endpoint alone cannot prove that a node still participates.
+    #[must_use]
+    pub fn group_id(&self) -> Option<Uuid> {
+        self.selection.as_ref().and_then(Self::selection_group_id)
+    }
+
+    fn selection_group_id(selection: &serde_json::Value) -> Option<Uuid> {
+        let value = selection.get("group_id")?.as_str()?;
+        Uuid::parse_str(value).ok().filter(|id| !id.is_nil())
+    }
+
+    #[must_use]
+    pub fn includes(&self, node: Uuid, membership: impl FnOnce(Uuid) -> bool) -> bool {
+        if self.selection.is_some() {
+            self.group_id().is_some_and(membership)
+        } else {
+            self.node_id == node
+        }
+    }
+}
+
 impl Default for HopDto {
     fn default() -> Self {
         Self {
+            selection: None,
             hop_index: 0,
             node_id: Uuid::nil(),
             scheme: String::new(),
@@ -74,6 +103,10 @@ impl Default for HopDto {
 impl fmt::Debug for HopDto {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HopDto")
+            .field(
+                "selection_group_id",
+                &self.selection.as_ref().and_then(Self::selection_group_id),
+            )
             .field("hop_index", &self.hop_index)
             .field("node_id", &self.node_id)
             .field("scheme", &self.scheme)
@@ -137,6 +170,10 @@ pub struct GuardDto {
     pub sni_blacklist: Vec<String>,
     #[serde(default)]
     pub block_http_bittorrent: bool,
+    #[serde(default)]
+    pub reject_empty_sni: bool,
+    #[serde(default)]
+    pub allow_http_websocket: bool,
 }
 
 /// Rates are bits per second. An omitted directional override inherits

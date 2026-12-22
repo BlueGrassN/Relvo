@@ -53,13 +53,15 @@ pub(crate) fn policy_response(
     })
 }
 
-pub(crate) fn grant_response(model: &quota_grant::Model) -> QuotaGrantResponse {
+#[must_use]
+pub fn grant_response(model: &quota_grant::Model) -> QuotaGrantResponse {
     QuotaGrantResponse {
         id: model.id,
         workspace_id: model.workspace_id,
         policy_id: model.policy_id,
         total_bytes: model.total_bytes,
         used_bytes: model.used_bytes,
+        read_only: model.read_only,
         reset_at: model.reset_at,
         expires_at: model.expires_at,
         external_ref: model.external_ref.clone(),

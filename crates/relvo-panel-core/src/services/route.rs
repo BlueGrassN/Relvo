@@ -8,24 +8,31 @@
 //! `route/validate.rs` (save-time checks including loop detection).
 
 pub mod actions;
-pub use endpoint::registered_tls_endpoint;
+pub(crate) mod addresses;
+pub use endpoint::{registered_tls_endpoint, registered_wss_endpoint};
 mod batch;
 pub(crate) mod direct;
 pub(crate) mod endpoint;
 pub mod helpers;
 mod hops;
 pub(crate) use hops::hops_from_value;
+pub mod extension;
 mod intervals;
 pub mod model;
 pub(crate) mod patch;
 pub mod peer;
 pub mod ports;
+mod preview;
+mod reserved;
 pub(crate) mod reverse;
+pub use reverse::matches_native_reverse;
 mod scalars;
+pub use scalars::validate_proxy_modes;
+mod search;
+pub(crate) use search::RouteFilter;
 pub(crate) mod streams;
 pub mod validate;
 pub(crate) mod view;
-pub(crate) mod weighted;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,23 +48,42 @@ use crate::dto::envelope::PageQuery;
 use crate::dto::route::{RouteCreateRequest, RouteResponse};
 use crate::entity::route;
 use crate::error::{ApiError, ErrorCode};
-use crate::services::quota::{begin_immediate, map_db, not_found, with_params};
+use crate::services::quota::{begin_immediate, map_db, not_found};
 use crate::state::{AppState, RuleBillingMeta};
 use crate::traits::{EventBus, PanelEvent};
 use model::input_from_create;
 use ports::load_existing;
 use validate::prepare_with_capabilities;
-use view::to_response;
 
-/// Select routes eligible under independent deadlines, such as a paid
-/// subscription. The predicate runs in the caller's transaction and is
+/// Select routes eligible under independent deadlines.
+/// The predicate runs in the caller's transaction and is
 /// shared by explicit operations, grant changes and scheduled resets.
+#[async_trait::async_trait]
 pub trait RouteActivationGate: Send + Sync {
+    /// Resolve an explicit cap edit while the route is locked. Implementors
+    /// may preserve the requested value separately from an external ceiling.
+    async fn edit_traffic_limit(
+        &self,
+        _txn: &sea_orm::DatabaseTransaction,
+        _id: Uuid,
+        requested: Option<i64>,
+    ) -> Result<Option<i64>, ApiError> {
+        Ok(requested)
+    }
+
+    /// Explicit opt-in by an assembly that can enforce every preserved rule
+    /// extension. Routine renewals never release these suspensions.
+    fn allows_extension_resume(&self) -> bool {
+        false
+    }
+
     fn eligible_routes(&self, now: chrono::DateTime<Utc>) -> Condition;
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Capabilities {
+    reservation: Option<Uuid>,
+    flow: Option<Arc<dyn crate::hub::flow::FlowCoordinator>>,
     activation_gate: Option<Arc<dyn RouteActivationGate>>,
     selector: Option<Arc<dyn relvo_core::TargetSelector>>,
     streams: crate::state::AssignedStreams,
@@ -66,6 +92,8 @@ pub(crate) struct Capabilities {
 impl From<&AppState> for Capabilities {
     fn from(state: &AppState) -> Self {
         Self {
+            reservation: None,
+            flow: state.flow_coordinator.clone(),
             activation_gate: state.route_activation_gate.clone(),
             selector: state.target_selector.clone(),
             streams: state.assigned_streams,
@@ -118,6 +146,19 @@ impl RouteService {
             config_version: Some(config_version),
             billing_cache: Some(billing_cache),
         }
+    }
+
+    async fn stage_change(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        before: Option<&route::Model>,
+        model: &route::Model,
+        action: &str,
+    ) -> Result<(), ApiError> {
+        if let Some(bus) = &self.event_bus {
+            bus.stage_route(txn, before, model, action).await?;
+        }
+        Ok(())
     }
 
     async fn finish(&self, model: &route::Model, actor_id: Option<Uuid>, action: &str) {
@@ -186,8 +227,18 @@ impl RouteService {
         subject: &crate::traits::AuthSubject,
         req: &RouteCreateRequest,
     ) -> Result<RouteResponse, ApiError> {
+        let txn = self.creation_transaction(authorizer, subject, req).await?;
+        self.create_in_transaction(txn, req, Some(subject.user_id))
+            .await
+    }
+
+    async fn creation_transaction(
+        &self,
+        authorizer: &dyn crate::traits::PolicyAuthorizer,
+        subject: &crate::traits::AuthSubject,
+        req: &RouteCreateRequest,
+    ) -> Result<sea_orm::DatabaseTransaction, ApiError> {
         use crate::traits::{AuthAction, AuthResource};
-        let actor = Some(subject.user_id);
         match authorizer
             .authorize(
                 subject,
@@ -197,7 +248,7 @@ impl RouteService {
             )
             .await
         {
-            Ok(()) => self.create(req, actor).await,
+            Ok(()) => begin_immediate(&self.db).await,
             Err(denied)
                 if denied.code == ErrorCode::Forbidden
                     && subject.tenant_id == Some(req.workspace_id) =>
@@ -206,7 +257,7 @@ impl RouteService {
                 authorizer
                     .authorize_personal_route(&txn, subject, req, denied)
                     .await?;
-                self.create_in_transaction(txn, req, actor).await
+                Ok(txn)
             }
             Err(err) => Err(err),
         }
@@ -218,13 +269,11 @@ impl RouteService {
         req: &RouteCreateRequest,
         actor_id: Option<Uuid>,
     ) -> Result<RouteResponse, ApiError> {
-        let existing = load_existing(&txn).await?;
-        let mut input = input_from_create(req);
-        prepare_with_capabilities(&txn, &mut input, &existing, None, &self.capabilities).await?;
-        let model = helpers::create_one(&txn, &input).await?;
+        let operation = self.create_in(&txn, req).await?;
+        let response = self.display(operation.model())?;
         txn.commit().await.map_err(map_db)?;
-        self.finish(&model, actor_id, "created").await;
-        to_response(&model)
+        self.publish_operation(operation, actor_id).await;
+        Ok(response)
     }
 
     pub async fn get(&self, id: Uuid) -> Result<RouteResponse, ApiError> {
@@ -233,31 +282,7 @@ impl RouteService {
             .await
             .map_err(map_db)?
             .ok_or_else(|| not_found("route", id))?;
-        to_response(&model)
-    }
-
-    pub async fn get_by_ref(
-        &self,
-        workspace_id: Uuid,
-        external_ref: &str,
-    ) -> Result<RouteResponse, ApiError> {
-        let model = route::Entity::find()
-            .filter(route::Column::WorkspaceId.eq(workspace_id))
-            .filter(route::Column::ExternalRef.eq(external_ref.to_owned()))
-            .one(&self.db)
-            .await
-            .map_err(map_db)?;
-        match model {
-            Some(m) => to_response(&m),
-            None => Err(with_params(
-                ErrorCode::NotFound,
-                "route not found",
-                [
-                    ("kind".into(), "route".into()),
-                    ("external_ref".into(), external_ref.to_owned()),
-                ],
-            )),
-        }
+        self.display(&model)
     }
 
     /// Resolve the scope once for both the policy check and the rows/count query.
@@ -268,6 +293,7 @@ impl RouteService {
         subject: &crate::traits::AuthSubject,
         requested: Option<Uuid>,
         page: &PageQuery,
+        filter: RouteFilter,
     ) -> Result<(Vec<RouteResponse>, u64), ApiError> {
         use crate::services::auth::ROLE_SUPER_ADMIN;
         use crate::traits::{AuthAction, AuthResource};
@@ -276,13 +302,18 @@ impl RouteService {
         if workspace.is_none() && subject.role != ROLE_SUPER_ADMIN {
             return Err(ApiError::forbidden("A workspace is required"));
         }
-        // An explicit workspace still goes through the installed policy:
-        // community platform operators may select one; Pro checks tenant
-        // equality or the API key's stored workspace restrictions.
+        // The installed policy must authorize an explicitly selected
+        // workspace even when the subject has no default workspace.
         authorizer
             .authorize(subject, AuthAction::Read, AuthResource::Route, workspace)
             .await?;
-        self.list(workspace, page).await
+        let users = subject.role == ROLE_SUPER_ADMIN
+            && page.q.is_some()
+            && authorizer
+                .authorize(subject, AuthAction::Read, AuthResource::User, None)
+                .await
+                .is_ok();
+        self.filtered_list(workspace, page, filter, users).await
     }
 
     /// Internal query on an already-authorized workspace. Both the total
@@ -292,16 +323,37 @@ impl RouteService {
         workspace_id: Option<Uuid>,
         page: &PageQuery,
     ) -> Result<(Vec<RouteResponse>, u64), ApiError> {
+        self.filtered_list(workspace_id, page, RouteFilter::default(), false)
+            .await
+    }
+
+    async fn filtered_list(
+        &self,
+        workspace_id: Option<Uuid>,
+        page: &PageQuery,
+        filter: RouteFilter,
+        users: bool,
+    ) -> Result<(Vec<RouteResponse>, u64), ApiError> {
         let mut query = route::Entity::find();
         if let Some(ws) = workspace_id {
             query = query.filter(route::Column::WorkspaceId.eq(ws));
         }
-        if let Some(q) = &page.q {
-            let cond = Condition::any()
-                .add(route::Column::Remark.contains(q.as_str()))
-                .add(route::Column::ExternalRef.contains(q.as_str()))
-                .add(route::Column::MatcherValue.contains(q.as_str()));
-            query = query.filter(cond);
+        if let Some(protocol) = filter.protocol {
+            query = query.filter(
+                route::Column::Protocol.eq(crate::services::quota::model::enum_str(&protocol)?),
+            );
+        }
+        if let Some(state) = filter.lifecycle_state {
+            query = query.filter(route::Column::LifecycleState.eq(state));
+        }
+        if let Some(q) = page.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            if q.len() > 512 {
+                return Err(crate::services::quota::validation(
+                    "q",
+                    "search term too long",
+                ));
+            }
+            query = query.filter(search::search(self.db.get_database_backend(), q, users));
         }
         let total = query.clone().count(&self.db).await.map_err(map_db)?;
         let rows = query
@@ -312,9 +364,14 @@ impl RouteService {
             .all(&self.db)
             .await
             .map_err(map_db)?;
-        Ok((
-            rows.iter().map(to_response).collect::<Result<_, _>>()?,
-            total,
-        ))
+        let (groups, nodes) = addresses::load_groups_and_nodes(&self.db, &rows).await?;
+        let mut results = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut response = self.display(row)?;
+            // Display values are independent of the optimistic editing revision.
+            response.ingress_public_addrs = addresses::public_hosts(row, &groups, &nodes)?;
+            results.push(response);
+        }
+        Ok((results, total))
     }
 }

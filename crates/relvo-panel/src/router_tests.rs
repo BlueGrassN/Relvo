@@ -390,6 +390,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unknown_nested_route_api_never_falls_back_to_the_web_shell() {
+        for base in ["", "/hidden-x"] {
+            let fx = Fixture::serve(base).await;
+            let path = format!(
+                "{base}/api/v1/routes/unsupported/lookup?workspace_id={}",
+                Uuid::new_v4()
+            );
+            let missing = fx.request("GET", &path, &[("Accept", "text/html")]).await;
+            assert_eq!(missing.status, 404);
+            assert!(missing.headers.contains("content-type: application/json"));
+            let body: serde_json::Value = serde_json::from_str(&missing.body).expect("JSON error");
+            assert_eq!(body["code"], "NOT_FOUND");
+            fx.cleanup();
+        }
+    }
+
+    #[tokio::test]
     async fn stream_events_requires_session() {
         let fx = Fixture::serve("/hidden-x").await;
         let resp = fx

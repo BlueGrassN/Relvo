@@ -31,22 +31,50 @@ use crate::wal::WalError;
 /// Outbound control-envelope sink supplied by the conn layer.
 pub type EnvelopeSink = dyn Fn(ControlEnvelope) + Send + Sync;
 
-/// The verified limits for a grant. The expiration is the earlier of the
-/// grant's own expiration and the signed lease deadline.
-pub struct GrantAuthorization {
-    pub verifier: Arc<dyn relvo_core::PeerGrantVerifier>,
-    pub max_bytes_total: u64,
-    pub rate_bps: u64,
-    pub expires_at_unix: i64,
-    pub grant_expires_at_unix: i64,
+/// Access scoped to one authenticated rule. Implementations enforce
+/// presentation and stream admission through the same verifier.
+pub trait GrantAccess: relvo_core::PeerGrantVerifier {
+    /// Called only after validating a selected ingress path against its
+    /// signed rule. A provider can bind its credential to this connection.
+    fn present(&self, proof: &[u8]) -> Result<Vec<u8>, relvo_core::CoreError> {
+        Ok(proof.to_vec())
+    }
+
+    /// Cheap binding check only. Full verification still runs before dial.
+    fn matches_presentation(&self, proof: &[u8], wire: &[u8]) -> bool {
+        proof == wire
+    }
+
+    /// Publish only after the runtime commits this view.
+    fn publish(&self) {}
+
+    /// Matching nonempty values allow stream continuity for the same
+    /// unexpired identity and proof. The default cuts existing streams.
+    fn continuity(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
-/// Validate the grant in an authenticated rule for this cluster epoch and
-/// recipient. Called for both ingress and egress. The returned verifier must
-/// enforce the grant lifetime on each presentation and bind the rule ID.
-pub type GrantFactory = dyn Fn(&str, Uuid, &relvo_proto::v1::RuleSpec) -> Result<GrantAuthorization, &'static str>
-    + Send
-    + Sync;
+pub struct GrantAuthorization {
+    pub verifier: Arc<dyn GrantAccess>,
+    pub expires_at_unix: i64,
+}
+
+/// One provider per runtime. Previews use an independent instance.
+pub trait GrantProvider: Send + Sync {
+    /// Start processing a new authenticated view.
+    fn begin(&mut self) {}
+
+    fn authorize(
+        &mut self,
+        epoch: &str,
+        recipient: Uuid,
+        rule: &relvo_proto::v1::RuleSpec,
+    ) -> Result<GrantAuthorization, &'static str>;
+}
+
+/// Construct the external verifier with the runtime's private state directory.
+pub type GrantFactory = dyn Fn(&std::path::Path) -> Box<dyn GrantProvider> + Send + Sync;
 
 /// Shared control-link liveness, written by conn, read by runtime.
 #[derive(Debug, Default)]
@@ -121,17 +149,27 @@ pub enum RuntimeError {
 
 #[derive(Clone)]
 pub struct RuntimeConfig {
+    pub inspection: Option<Arc<dyn crate::inspection::InspectionClient>>,
+    pub(crate) source_audit: Option<Arc<crate::source_audit::SourceLog>>,
+    pub flow: Option<Arc<dyn crate::flow::FlowClient>>,
+    pub diagnostic_members: Option<Arc<dyn relvo_proto::diag::Members>>,
     pub node_id: Uuid,
     pub state_dir: PathBuf,
     pub panel_verifying_key: VerifyingKey,
     /// `pro_extensions` keys this build understands; anything else in a
     /// message's `required_extensions` rejects it fail-closed.
     pub known_extensions: HashSet<String>,
+    /// Runtime-only intersection with authenticated transport registrations.
+    pub(super) assigned_streams: HashSet<String>,
+    pub(super) enrolled_cdn: bool,
+    pub(super) websocket_listeners: relvo_transport::registry::WebSocketListeners,
+    pub(super) assigned_udp: HashSet<String>,
+    pub(super) assigned_reverse: HashSet<String>,
     /// Offline cap (canonical semantics, agent-wide): `None`
     /// (default) = forwarding from the last verified snapshot
     /// indefinitely AND mTLS cert grace until cert expiry (the
-    /// supervisor translates `None` via
-    /// `AgentConfig::effective_grace_secs` at disconnect; this
+    /// link observer translates `None` via
+    /// `relvo_crypto::crl::effective_offline_grace_secs` at disconnect; this
     /// runtime field only drives `max_offline_exceeded`).
     /// `Some(cap)` caps both: grace = `cap` verbatim and the
     /// supervisor force-flushes per tick once exceeded (it does
@@ -163,7 +201,7 @@ pub struct RuntimeConfig {
     /// reconcile. `None` (default) = static selector (the decision
     /// itself); threaded from `SupervisorConfig::selector_factory`.
     pub selector_factory: Option<Arc<relvo_core::engine::SelectorFactory>>,
-    /// Build a verifier for grants in this signed snapshot only.
+    /// Construct a runtime provider. Access is scoped to one signed view.
     pub grant_factory: Option<Arc<GrantFactory>>,
     /// Shared CRL verifier installed verbatim when `Some` (the
     /// supervisor passes the one `Arc` also used by the control
@@ -178,10 +216,19 @@ pub struct RuntimeConfig {
 impl std::fmt::Debug for RuntimeConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeConfig")
+            .field("inspection", &self.inspection.is_some())
+            .field("source_audit", &self.source_audit.is_some())
+            .field("websocket_listeners", &"<local configuration>")
+            .field("flow", &self.flow.is_some())
+            .field("diagnostic_members", &self.diagnostic_members.is_some())
             .field("node_id", &self.node_id)
             .field("state_dir", &self.state_dir)
             .field("panel_verifying_key", &self.panel_verifying_key)
             .field("known_extensions", &self.known_extensions)
+            .field("assigned_streams", &self.assigned_streams)
+            .field("enrolled_cdn", &self.enrolled_cdn)
+            .field("assigned_udp", &self.assigned_udp)
+            .field("assigned_reverse", &self.assigned_reverse)
             .field("max_offline_secs", &self.max_offline_secs)
             .field("sample_interval", &self.sample_interval)
             .field("metrics_interval", &self.metrics_interval)
@@ -205,13 +252,54 @@ impl std::fmt::Debug for RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    pub(super) fn register_transports(
+        &mut self,
+        transports: &relvo_transport::registry::TransportRegistry,
+    ) {
+        // A declared extension alone cannot authorize a plain factory.
+        // Use this intersection for both initial WAL replay and live updates.
+        self.enrolled_cdn = transports.has_enrolled_cdn();
+        self.websocket_listeners = transports.websocket_listeners();
+        self.assigned_streams = self
+            .known_extensions
+            .iter()
+            .filter(|scheme| transports.is_assigned_stream(scheme))
+            .cloned()
+            .collect();
+        self.assigned_udp = self
+            .assigned_streams
+            .iter()
+            .filter(|scheme| transports.is_assigned_udp(scheme))
+            .cloned()
+            .collect();
+        self.assigned_reverse = self
+            .assigned_streams
+            .iter()
+            .filter(|scheme| transports.return_capacity(scheme) > 0)
+            .cloned()
+            .collect();
+        self.known_extensions.retain(|scheme| {
+            crate::config::tunnel::extension(scheme).is_none()
+                || self.assigned_streams.contains(scheme)
+        });
+    }
+
     #[must_use]
     pub fn new(node_id: Uuid, panel_verifying_key: VerifyingKey, state_dir: PathBuf) -> Self {
         Self {
             node_id,
             state_dir,
             panel_verifying_key,
+            inspection: None,
+            source_audit: None,
+            flow: None,
+            diagnostic_members: None,
             known_extensions: HashSet::new(),
+            assigned_streams: HashSet::new(),
+            enrolled_cdn: false,
+            websocket_listeners: relvo_transport::registry::WebSocketListeners::default(),
+            assigned_udp: HashSet::new(),
+            assigned_reverse: HashSet::new(),
             max_offline_secs: None,
             sample_interval: Duration::from_secs(10),
             metrics_interval: Duration::from_secs(30),

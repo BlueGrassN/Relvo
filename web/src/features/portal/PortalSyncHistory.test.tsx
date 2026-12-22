@@ -193,6 +193,8 @@ describe('/portal configuration sync records', () => {
       { ...record(a, 'failed'), node_id: 'fixture-node-2' },
       { ...record(a, 'pending'), node_id: 'fixture-node-3' },
       { ...record(a, 'synced'), node_id: 'fixture-node-4' },
+      { ...record(a, 'bound'), node_id: 'fixture-node-5' },
+      { ...record(a, 'received'), node_id: 'fixture-node-6' },
     ]));
     toggle(0);
     const loading = portal();
@@ -212,7 +214,8 @@ describe('/portal configuration sync records', () => {
     const counts = Array.from(html.matchAll(/<dt\b[^>]*>([^<]+)<\/dt><dd\b[^>]*>(\d+)<\/dd>/g),
       ([, label, count]) => [label, count]);
     expect(counts).toEqual([
-      [routes.syncState.synced, '2'], [routes.syncState.pending, '1'], [routes.syncState.failed, '1'],
+      [routes.syncState.synced, '2'], [routes.syncState.bound, '1'], [routes.syncState.received, '1'],
+      [routes.syncState.pending, '1'], [routes.syncState.failed, '1'],
     ]);
     expect(html).not.toMatch(/fixture-node-\d|fixture-private-operator-error|61111|777000/);
     expectOnlyReads(a);

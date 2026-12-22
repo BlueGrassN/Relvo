@@ -29,3 +29,9 @@ it('shows existing advanced options and reveals advanced validation errors', () 
   }
   expect(render({}, { trusted_proxies_text: 'required' })).toMatch(/^<details class="rt-fold rt-advanced" open=/);
 });
+
+it('requires an explicit selection for an unsupported version instead of displaying off', () => {
+  const html = render({ inbound_proxy_protocol: 'unexpected', outbound_proxy_protocol: 'auto' } as unknown as RouteFormState);
+  expect(html.split(routes.fields.chooseProxyVersion)).toHaveLength(3);
+  expect(html).not.toContain('value="unexpected"');
+});

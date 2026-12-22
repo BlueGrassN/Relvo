@@ -260,9 +260,12 @@ impl Config {
         Ok(())
     }
 
-    /// The CA connects to public TCP 80 even when a proxy forwards to a
-    /// non-standard internal address. Never bind the application TLS port here.
+    /// HTTP-01 uses public TCP 80, TLS-ALPN-01 uses public TCP 443.
+    /// Local binds can instead receive forwarded connections.
     pub fn challenge_listener(&self) -> anyhow::Result<SocketAddr> {
+        if self.acme.challenge == super::AcmeChallenge::TlsAlpn01 {
+            return Ok(self.acme.challenge_listen.unwrap_or(self.listen));
+        }
         let addr = self
             .acme
             .challenge_listen

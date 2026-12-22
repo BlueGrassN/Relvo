@@ -33,6 +33,7 @@ pub const MAX_MESSAGE_CHARS: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RingLogRecord {
     pub timestamp_unix: i64,
+    pub route_id: Option<uuid::Uuid>,
     pub level: Level,
     pub target: String,
     pub message: String,
@@ -80,11 +81,25 @@ impl RingBuffer {
         min_level: Option<Level>,
         max: usize,
     ) -> Vec<RingLogRecord> {
+        self.filtered_entries(since_unix, min_level, max, None)
+    }
+
+    /// Filter on validated structured fields before selecting the tail.
+    /// A free-form message containing another rule's UUID is never a match.
+    #[must_use]
+    pub fn filtered_entries(
+        &self,
+        since_unix: Option<i64>,
+        min_level: Option<Level>,
+        max: usize,
+        route_id: Option<uuid::Uuid>,
+    ) -> Vec<RingLogRecord> {
         let Ok(deque) = self.inner.lock() else {
             return Vec::new();
         };
         let mut matching: Vec<RingLogRecord> = deque
             .iter()
+            .filter(|r| route_id.is_none() || r.route_id == route_id)
             .filter(|r| since_unix.is_none_or(|since| r.timestamp_unix >= since))
             .filter(|r| min_level.is_none_or(|min| r.level <= min))
             .cloned()
@@ -171,6 +186,8 @@ fn now_unix() -> i64 {
 /// message truncation at push time.
 #[derive(Default)]
 struct Collector {
+    route_id: Option<uuid::Uuid>,
+    ambiguous: bool,
     message: String,
     extras: Vec<String>,
 }
@@ -179,6 +196,15 @@ impl Collector {
     fn note(&mut self, field: &Field, rendered: String) {
         if is_secret_field(field.name()) {
             return;
+        }
+        if matches!(field.name(), "rule_id" | "route_id") {
+            let id = uuid::Uuid::parse_str(&rendered)
+                .ok()
+                .filter(|id| !id.is_nil());
+            if id.is_none() || (self.route_id.is_some() && self.route_id != id) {
+                self.ambiguous = true;
+            }
+            self.route_id = id;
         }
         if field.name() == "message" {
             self.message = rendered;
@@ -235,6 +261,11 @@ where
         let metadata = event.metadata();
         buffer.push(RingLogRecord {
             timestamp_unix: now_unix(),
+            route_id: if collector.ambiguous {
+                None
+            } else {
+                collector.route_id
+            },
             level: *metadata.level(),
             target: metadata.target().to_owned(),
             message: collector.finish(),

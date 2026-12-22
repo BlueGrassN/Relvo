@@ -21,21 +21,16 @@ pub struct Model {
     pub wire_rx_bytes: i64,
     pub wire_tx_bytes: i64,
     pub diag_bytes: i64,
-    pub applied_multiplier_bps: i32,
-    pub applied_overhead_bps: i32,
+    /// Scalars for a single base price. Across a price change the
+    /// segment list carries both coefficients for each original sample.
+    pub applied_multiplier_bps: Option<i32>,
+    pub applied_overhead_bps: Option<i32>,
+    pub rate_segments: Option<Json>,
     pub billed_bytes: i64,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
-    #[sea_orm(
-        belongs_to = "super::node::Entity",
-        from = "Column::NodeId",
-        to = "super::node::Column::Id",
-        on_update = "Cascade",
-        on_delete = "Cascade"
-    )]
-    Node,
     #[sea_orm(
         belongs_to = "super::route::Entity",
         from = "Column::RouteId",
@@ -54,7 +49,6 @@ pub enum Relation {
     TrafficBatch,
 }
 
-related!(node, Node);
 related!(route, Route);
 related!(traffic_batch, TrafficBatch);
 

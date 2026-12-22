@@ -16,6 +16,11 @@
 //! runtime CA via `relvo-crypto` (leaf with a `127.0.0.1` IP SAN)
 //! so the pinned-TLS dialer can be exercised end to end.
 
+#[path = "conn/resume.rs"]
+mod resume;
+#[path = "conn/stop.rs"]
+mod stop;
+
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -35,7 +40,8 @@ use relvo_agent::conn::{
     now_unix, reply_envelope, verify_endpoints_update,
 };
 use relvo_agent::enroll::{
-    EnrolledIdentity, enroll_client, enroll_with_client, enroll_with_client_keypair, load_identity,
+    EnrollError, EnrolledIdentity, enroll_client, enroll_with_client, enroll_with_client_keypair,
+    load_identity,
 };
 use relvo_agent::proxy_dial::{
     BoxedControlStream, ControlDialer, Endpoint, PinnedServerCertVerifier, ProxyDialError,
@@ -326,6 +332,16 @@ fn endpoints_update_verification_fail_closed_cases() {
         verified.endpoints,
         vec!["wss://panel.example:443".to_string()]
     );
+
+    for endpoints in [
+        Vec::new(),
+        vec!["wss://panel.example:443".into(); relvo_proto::MAX_CONTROL_ENDPOINTS + 1],
+    ] {
+        let invalid = signed_endpoints_update(&panel, endpoints, pins.clone(), now, false);
+        let mut unchanged = endpoints_state();
+        assert!(verify_endpoints_update(&invalid, &public, EPOCH, now, &mut unchanged).is_err());
+        assert_eq!(unchanged.last_epoch, 0);
+    }
 
     // Corrupted signature.
     let bad_sig = signed_endpoints_update(
@@ -1362,6 +1378,16 @@ async fn wire_crl_update_is_applied_not_forwarded_to_generic_handler() {
 // Proxy dialing (loopback fakes)
 
 #[tokio::test]
+async fn direct_control_stream_does_not_coalesce_lifecycle_reports() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream = TcpControlDialer::direct()
+        .dial_tcp("127.0.0.1", listener.local_addr().unwrap().port())
+        .await
+        .unwrap();
+    assert!(stream.nodelay().unwrap());
+}
+
+#[tokio::test]
 async fn http_connect_tunnel_passes_bytes() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
@@ -1396,6 +1422,7 @@ async fn http_connect_tunnel_passes_bytes() {
         Duration::from_secs(5),
     );
     let mut stream = dialer.dial_tcp("127.0.0.1", 443).await.unwrap();
+    assert!(stream.nodelay().unwrap());
     stream.write_all(b"ping").await.unwrap();
     let mut pong = [0_u8; 4];
     stream.read_exact(&mut pong).await.unwrap();
@@ -1440,6 +1467,7 @@ async fn socks5_tunnel_passes_bytes() {
         Duration::from_secs(5),
     );
     let mut stream = dialer.dial_tcp("127.0.0.1", 443).await.unwrap();
+    assert!(stream.nodelay().unwrap());
     stream.write_all(b"hi").await.unwrap();
     let mut reply = [0_u8; 2];
     stream.read_exact(&mut reply).await.unwrap();
@@ -1468,14 +1496,26 @@ fn enroll_config() -> AgentConfig {
         },
         control_proxy: None,
         max_offline_secs: None,
+        websockets: relvo_agent::config::WebSockets::default(),
+        source_audit: None,
         tunnel_listens: Vec::new(),
         agent_version: None,
     }
 }
 
+fn enroll_data() -> serde_json::Value {
+    serde_json::json!({
+        "node_id": NODE_ID.to_string(),
+        "cert_pem": LEAF_PEM,
+        "ca_bundle_pem": CA_PEM,
+        "agent_endpoints": ["wss://panel.example:8443/agent-ws"],
+        "expires_at": null
+    })
+}
+
 async fn run_enroll_server(
     listener: TcpListener,
-    enveloped: bool,
+    body_value: serde_json::Value,
     captured: Arc<Mutex<Option<String>>>,
 ) {
     let Ok((mut stream, _)) = listener.accept().await else {
@@ -1505,18 +1545,6 @@ async fn run_enroll_server(
     let body =
         String::from_utf8_lossy(&raw[header_end + 4..header_end + 4 + content_length]).into_owned();
     *captured.lock().unwrap() = Some(body);
-    let data = serde_json::json!({
-        "node_id": NODE_ID.to_string(),
-        "cert_pem": LEAF_PEM,
-        "ca_bundle_pem": CA_PEM,
-        "agent_endpoints": ["wss://panel.example:8443/agent-ws"],
-        "expires_at": null
-    });
-    let body_value = if enveloped {
-        serde_json::json!({ "data": data, "request_id": "req-9" })
-    } else {
-        data
-    };
     let payload = serde_json::to_string(&body_value).unwrap();
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -1535,12 +1563,15 @@ async fn enroll_persists_identity_with_0600_perms() {
         )]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
-    for enveloped in [false, true] {
+    for response in [
+        serde_json::json!({ "data": enroll_data() }),
+        serde_json::json!({ "data": enroll_data(), "request_id": "req-9" }),
+    ] {
         let dir = temp_dir();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let server = tokio::spawn(run_enroll_server(listener, enveloped, captured.clone()));
+        let server = tokio::spawn(run_enroll_server(listener, response, captured.clone()));
         let mut config = enroll_config();
         config.agent_endpoints = vec!["wss://panel.example:443/agent-ws".into()];
         let client = reqwest::Client::builder()
@@ -1592,6 +1623,39 @@ async fn enroll_persists_identity_with_0600_perms() {
             identity.signing_key.verifying_key()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn enroll_rejects_bare_and_ambiguous_responses_before_persisting() {
+    #[expect(deprecated, reason = "ring provider (same as agent main.rs)")]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut mixed = enroll_data();
+    mixed["data"] = enroll_data();
+    let mut extra = enroll_data();
+    extra["unrecognized"] = serde_json::json!(true);
+    for response in [enroll_data(), mixed, serde_json::json!({ "data": extra })] {
+        let dir = temp_dir();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(run_enroll_server(listener, response, Arc::default()));
+        let result = enroll_with_client_keypair(
+            &client,
+            &format!("http://{addr}"),
+            Zeroizing::new("tok-invalid-envelope".into()),
+            &enroll_config(),
+            &dir,
+            private_key_from_pem(KEY_PEM).unwrap(),
+        )
+        .await;
+        assert!(matches!(result, Err(EnrollError::InvalidResponse)));
+        server.await.unwrap();
+        assert!(!dir.join("state").exists());
+        std::fs::remove_dir(dir).unwrap();
     }
 }
 
@@ -1806,7 +1870,11 @@ async fn enroll_mismatched_cert_leaves_existing_identity_untouched() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let server = tokio::spawn(run_enroll_server(listener, false, captured));
+    let server = tokio::spawn(run_enroll_server(
+        listener,
+        serde_json::json!({ "data": enroll_data() }),
+        captured,
+    ));
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1820,7 +1888,7 @@ async fn enroll_mismatched_cert_leaves_existing_identity_untouched() {
     )
     .await;
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
-    assert!(result.is_err(), "mismatched cert must be rejected");
+    assert!(matches!(result, Err(EnrollError::InvalidKey)));
     assert_eq!(std::fs::read(state.join("node.key.pem")).unwrap(), before);
     assert_eq!(
         std::fs::read(state.join("node.cert.pem")).unwrap(),
@@ -2046,6 +2114,7 @@ async fn handrolled_client_talks_to_tungstenite_server() {
         unix_ts: now_unix(),
         config_version: 3,
         crl_version: 2,
+        refresh_crl: false,
     }));
     let reply_bytes = reply.encode_to_vec();
     client.send_message(&reply_bytes).await.unwrap();

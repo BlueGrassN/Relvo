@@ -22,6 +22,7 @@ pub(crate) use address::{LogicalEndpoint, parse_via};
 type StreamIo = dyn AsyncStream;
 pub(crate) enum SessionStream {
     Plain(BoxedStream, Option<Uuid>),
+    Private(Box<crate::tls::PrivateStream>, Option<Uuid>),
     WebSocket(WebSocketBytes, Option<Uuid>),
 }
 
@@ -29,13 +30,14 @@ impl SessionStream {
     fn io(&mut self) -> &mut StreamIo {
         match self {
             Self::Plain(stream, _) => stream.as_mut(),
+            Self::Private(stream, _) => &mut stream.io,
             Self::WebSocket(stream, _) => stream,
         }
     }
 
     fn peer_node_id(&self) -> Option<Uuid> {
         match self {
-            Self::Plain(_, node) | Self::WebSocket(_, node) => *node,
+            Self::Plain(_, node) | Self::Private(_, node) | Self::WebSocket(_, node) => *node,
         }
     }
 }

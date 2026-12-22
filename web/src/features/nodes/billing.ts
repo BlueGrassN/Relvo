@@ -1,10 +1,11 @@
 /**
- * Monthly NIC fuse math (pure). The panel exposes no progress DTO:
+ * Monthly node quota math (pure). The panel exposes no progress DTO:
  * usage is Σ `counted_quota_bytes` over node rollups inside the
  * current billing window derived from the node's `billing_reset_day`
  * + IANA `billing_timezone` (landed `dto/billing.rs` +
  * `dto/node.rs`), compared against `monthly_traffic_limit_bytes`.
- * Wire bytes (NIC RX+TX) ride along for the wire-vs-counted display.
+ * The nic_* rollup fields measure forwarded bytes at this hop. The separate
+ * system interface samples do not contribute to this quota.
  */
 
 export interface BillingWindow {

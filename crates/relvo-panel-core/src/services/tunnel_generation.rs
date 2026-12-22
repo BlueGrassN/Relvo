@@ -53,9 +53,16 @@ pub(crate) async fn record_view(
     match previous {
         Some(last) if last.version == version && last.fingerprint == fingerprint => {}
         Some(last) => {
+            // The live status projection excludes all earlier generations.
+            // A new signed view can publish individual fresh reports again.
+            let pending = last.status_pending;
             let mut row: node_snapshot_view::ActiveModel = last.into();
             row.fingerprint = Set(fingerprint.to_vec());
             row.version = Set(version);
+            row.confirmed_hash = Set(None);
+            if pending {
+                row.status_pending = Set(false);
+            }
             row.update(txn).await?;
         }
         None => {
@@ -63,6 +70,8 @@ pub(crate) async fn record_view(
                 node_id: Set(node_id),
                 version: Set(version),
                 fingerprint: Set(fingerprint.to_vec()),
+                confirmed_hash: Set(None),
+                status_pending: Set(false),
             }
             .insert(txn)
             .await?;
@@ -86,12 +95,12 @@ mod tests {
         let id = Uuid::new_v4();
         db.execute_raw(Statement::from_sql_and_values(DbBackend::Sqlite,
             "INSERT INTO node (id, origin, name, status, port_pool_spec, reserved_ports, listen_ips, public_addrs, tunnel_endpoint, ed25519_pubkey, billing_reset_day, node_billing_direction, over_limit_action, config_version) VALUES (?, 'local', 'peer', 'online', '', '', '[]', '[]', '{}', '', 1, 'nic_bidir_rx_plus_tx', 'alert', 15)", [id.into()])).await.unwrap();
-        for (actual, marker, expect) in [
-            (15, 1, 15),
-            (15, 1, 15),
-            (15, 2, 16),
-            (16, 2, 16),
-            (16, 1, 17),
+        for (actual, marker, expect, retained) in [
+            (15, 1, 15, false),
+            (15, 1, 15, true),
+            (15, 2, 16, false),
+            (16, 2, 16, true),
+            (16, 1, 17, false),
         ] {
             let txn = begin_immediate(&db).await.unwrap();
             let node = node::Entity::find_by_id(id)
@@ -104,6 +113,15 @@ mod tests {
                 record_view(&txn, id, actual, &[marker; 32]).await.unwrap(),
                 expect
             );
+            let view = node_snapshot_view::Entity::find_by_id(id)
+                .one(&txn)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.confirmed_hash, retained.then(|| vec![42; 32]));
+            let mut ack = node_snapshot_view::ActiveModel::from(view);
+            ack.confirmed_hash = Set(Some(vec![42; 32]));
+            ack.update(&txn).await.unwrap();
             txn.commit().await.unwrap();
         }
         let txn = begin_immediate(&db).await.unwrap();
@@ -116,6 +134,7 @@ mod tests {
             .unwrap();
         assert_eq!(row.version, 17);
         assert_eq!(row.fingerprint, [1; 32]);
+        assert_eq!(row.confirmed_hash, Some(vec![42; 32]));
         let txn = begin_immediate(&db).await.unwrap();
         node::Entity::update_many()
             .col_expr(node::Column::ConfigVersion, Expr::val(20_i64))
@@ -123,7 +142,13 @@ mod tests {
             .exec(&txn)
             .await
             .unwrap();
-        assert_eq!(record_view(&txn, id, 20, &[4; 32]).await.unwrap(), 20);
+        assert_eq!(record_view(&txn, id, 20, &[1; 32]).await.unwrap(), 20);
+        let view = node_snapshot_view::Entity::find_by_id(id)
+            .one(&txn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(view.confirmed_hash.is_none());
         txn.commit().await.unwrap();
     }
 }

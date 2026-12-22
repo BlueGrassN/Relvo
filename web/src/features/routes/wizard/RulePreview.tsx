@@ -26,6 +26,8 @@ export function RulePreview({ form, initial, inventory }: PreviewProps) {
   const group = inventory.groups.find(g => g.id === form.ingress_group_id)?.name;
   const pin = form.pinned_ingress_node_id && (node(form.pinned_ingress_node_id) ?? t('fields.retainedNode'));
   const entry = pin || group || t(initial || form.ingress_group_id ? 'fields.retainedGroup' : 'wizard.pendingEntry');
+  const editor = inventory.pathEditor;
+  const Preview = editor && form.hops.some(h => h.scheme === editor.scheme) ? editor.Preview : null;
   const start = form.listen_port_start.trim();
   const end = form.listen_port_end.trim();
   const ports = form.port_mode === 'auto' ? t('wizard.auto') : end && end !== start ? start + '–' + end : start;
@@ -38,15 +40,12 @@ export function RulePreview({ form, initial, inventory }: PreviewProps) {
     <section className="rt-review" aria-label={t('wizard.review')}>
       <ol aria-label={t('wizard.review')}>
         <li><Waypoints aria-hidden /><div><small>{t('wizard.entryLabel')}</small><bdi>{entry}</bdi></div></li>
-        {form.hops[0]?.scheme === 'weighted_tls' ? (
-          <li><ArrowRight aria-hidden /><div>
-            <small>{t('paths:weightedExits')}</small>
-            {form.hops.map((hop, i) => <bdi className="block" key={i}>{node(hop.node_id) || t('paths:pickExit')}</bdi>)}
-          </div></li>
-        ) : form.hops.map((hop, i) => (
+        {Preview ? <Preview names={form.hops.map(hop => node(hop.node_id))} /> : form.hops.map((hop, i) => (
           <li key={i}><ArrowRight aria-hidden /><div>
             <small>{t(i === form.hops.length - 1 ? 'wizard.exitLabel' : 'wizard.relayLabel')}</small>
-            <bdi>{node(hop.node_id) || t('hops.hopN', { n: i + 1 })}</bdi>
+            <bdi>{(hop.extension === undefined ? node(hop.node_id) :
+              inventory.groups.find(g => g.id === editor?.hop?.group(hop.extension))?.name)
+              || t('hops.hopN', { n: i + 1 })}</bdi>
           </div></li>
         ))}
         <li className="min-w-0"><ArrowRight aria-hidden />

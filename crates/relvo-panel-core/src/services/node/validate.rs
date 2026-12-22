@@ -20,7 +20,10 @@ pub mod mapping;
 mod tunnel;
 pub use billing::{validate_billing_fields, validate_billing_timezone};
 pub use tunnel::validate_tunnel_endpoint;
-pub(crate) use tunnel::{manual_address, validate_tunnel_addr};
+pub(crate) use tunnel::{
+    assigned_address, manual_address, public_endpoint, update_endpoint, validate_endpoint_with,
+    validate_tunnel_addr, websocket_address,
+};
 
 use crate::dto::NodeStatus;
 use crate::error::{ApiError, ErrorCode};

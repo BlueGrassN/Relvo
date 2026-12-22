@@ -56,7 +56,16 @@ impl RuleManager {
             lease,
             workers,
             listener_rx,
-        } = self.queues(key)?;
+        } = if route.guard.listener.is_some() {
+            Queues {
+                credit: None,
+                lease: None,
+                workers: NonZeroUsize::MIN,
+                listener_rx: None,
+            }
+        } else {
+            self.queues(key)?
+        };
 
         // Workers consult the current route on each tick. Their fallback
         // must survive both removal of an override and listener restarts.

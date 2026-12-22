@@ -66,6 +66,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
         Payload::Heartbeat(_) => "heartbeat",
         Payload::RouteStatusReport(_) => "route_status_report",
         Payload::TrafficBatchReport(_) => "traffic_batch_report",
+        Payload::TrafficPageFrame(_) => "traffic_page_frame",
         Payload::TrafficBatchAck(_) => "traffic_batch_ack",
         Payload::NodeMetrics(_) => "node_metrics",
         Payload::DiagTaskRequest(_) => "diag_task_request",
@@ -77,6 +78,7 @@ pub fn payload_kind(payload: &Payload) -> &'static str {
         Payload::RingLogSnapshot(_) => "ring_log_snapshot",
         Payload::UpgradeTask(_) => "upgrade_task",
         Payload::UpgradeStatusReport(_) => "upgrade_status_report",
+        Payload::CaRotation(_) => "ca_rotation",
         Payload::CertRenewRequest(_) => "cert_renew_request",
         Payload::CertRenewResponse(_) => "cert_renew_response",
         Payload::ErrorDetail(_) => "error_detail",
@@ -155,6 +157,19 @@ pub trait ControlHandler: Send + Sync {
         &'a self,
         envelope: ControlEnvelope,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    /// A validated resume reply or a snapshot to reconcile. The ticket is
+    /// local to the connection loop and never comes from the peer. A busy
+    /// production bridge must fail the session rather than lose the request.
+    fn on_sync<'a>(
+        &'a self,
+        envelope: ControlEnvelope,
+        _ticket: u64,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.on_envelope(envelope).await;
+            true
+        })
+    }
     /// Link-state transition (`true` after WS connect, before auth).
     fn on_connection_state<'a>(
         &'a self,

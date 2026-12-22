@@ -20,7 +20,7 @@ use relvo_diag::tcping::{DiagEchoPolicy, TcpingProbe};
 use relvo_proto::v1::{
     DiagTaskRequest, DnsPolicy, EgressRulePolicy, ReachabilityProbeRequest, RouteLifecycleState,
 };
-use relvo_transport::frame::{FrameCmd, NextHopSpec, read_header, write_header};
+use relvo_transport::frame::{FrameCmd, read_header, write_header};
 use relvo_transport::raw::RawTransportModule;
 use relvo_transport::registry::TransportRegistry;
 use relvo_transport::{BoxedStream, TransportFactory};
@@ -76,6 +76,7 @@ fn request(route: &RouteDecision) -> DiagTaskRequest {
         probe_count: 2,
         timeout_ms: 1000,
         include_hops: true,
+        next_node_id: String::new(),
     }
 }
 
@@ -482,12 +483,7 @@ async fn responder_checks_peer_rule_endpoint_and_whole_header_before_payload() {
             1 => bad.1.target.push('x'),
             2 => bad.1.cmd = FrameCmd::DiagThroughput,
             3 => bad.1.flags = 1,
-            _ => bad.1.remaining_hops.push(NextHopSpec {
-                next_node_id: EXIT.parse().unwrap(),
-                scheme_code: 2,
-                endpoint: "fixture.invalid".into(),
-                via_endpoint: None,
-            }),
+            _ => bad.1.plan = Some([5; 16]),
         }
         assert!(matches!(
             scope.authorize_frame(peer, &bad.1, FrameCmd::DiagEcho),

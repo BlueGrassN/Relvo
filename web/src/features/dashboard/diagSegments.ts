@@ -1,7 +1,19 @@
 import { parseSegments } from '../nodes/diag/events';
 
 /** One accumulated diagnostic segment (mirrors `DiagSegmentResultDto`). */
+export interface LinkHistory {
+  samples:number;
+  min_ms:number;
+  avg_ms:number;
+  p95_ms:number;
+  max_ms:number;
+  jitter_ms:number;
+  loss_pct:number;
+  history:Array<{ at:number; latency_ms:number | null; packet_loss_pct:number }>;
+}
+
 export interface DiagSegment {
+  stats?: LinkHistory;
   fromNodeId: string;
   toLabel: string;
   latencyMs: number;

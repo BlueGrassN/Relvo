@@ -41,7 +41,11 @@ impl Drop for ServiceReady {
 }
 
 /// Called once after replay and listener setup, before the control loop.
-pub(crate) fn publish(state: &Path, replayed: bool) -> io::Result<Option<ServiceReady>> {
+pub(crate) fn publish(
+    state: &Path,
+    replayed: bool,
+    link: std::sync::Arc<crate::runtime::LinkState>,
+) -> io::Result<Option<ServiceReady>> {
     let current = std::env::current_exe()?;
     let mut backup = current.as_os_str().to_os_string();
     backup.push(".bak");
@@ -65,7 +69,10 @@ pub(crate) fn publish(state: &Path, replayed: bool) -> io::Result<Option<Service
                         return;
                     }
                 };
-                if let Err(error) = stream.write_all(ready).await {
+                // An offline replay does not establish that the replacement
+                // can actually authenticate and reconnect to its panel.
+                let status = if link.is_connected() { ready } else { b"N" };
+                if let Err(error) = stream.write_all(status).await {
                     tracing::debug!(%error, "upgrade readiness client disconnected");
                 }
             }

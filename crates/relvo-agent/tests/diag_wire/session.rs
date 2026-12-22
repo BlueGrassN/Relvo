@@ -5,6 +5,10 @@ fn sample(session: Uuid, probe: Uuid, operation: DiagOperation) -> Measurement {
     Measurement {
         permit: DiagThroughputPermit {
             operation: operation as i32,
+            protocol: "tcp".into(),
+            streams: 1,
+            duration_secs: 1,
+            payload_bytes: 1024,
             session_id: session.as_bytes().to_vec(),
             probe_id: probe.to_string(),
             expires_at_unix: crate::conn::now_unix() + 15,
@@ -18,6 +22,8 @@ fn sample(session: Uuid, probe: Uuid, operation: DiagOperation) -> Measurement {
         },
         metrics: Arc::default(),
         peer: Uuid::new_v4(),
+        listener: None,
+        next: None,
         deadline: Instant::now() + Duration::from_secs(15),
     }
 }
@@ -63,4 +69,27 @@ async fn stale_reservations_do_not_hold_the_receiver_slot() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     let outgoing = sample(id, Uuid::new_v4(), DiagOperation::Start);
     assert!(probes.reserve(outgoing, &state).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn listener_is_exclusive_and_revoked_by_updates_and_disconnects() {
+    let probes = Arc::new(Probes::default());
+    let guard = probes.guard();
+    let session = probes.begin();
+    let make = || sample(session, Uuid::new_v4(), DiagOperation::Listener);
+    let first = make();
+    let other = make();
+    let mut revoked = probes.claim_listener(&first.permit, first.peer).unwrap();
+    assert!(probes.claim_listener(&other.permit, other.peer).is_err());
+    let transfer = sample(session, Uuid::new_v4(), DiagOperation::Start);
+    assert!(matches!(
+        probes.reserve(transfer, &DiagState::new()),
+        Err(BUSY)
+    ));
+    probes.invalidate();
+    assert!(revoked.changed().await.is_err());
+    assert!(probes.claim_listener(&first.permit, first.peer).is_err());
+    let mut revoked = probes.claim_listener(&other.permit, other.peer).unwrap();
+    drop(guard);
+    assert!(revoked.changed().await.is_err());
 }

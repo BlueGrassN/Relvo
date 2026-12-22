@@ -1,6 +1,8 @@
+import { useSiteIdentity } from '../../app/siteIdentity';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { AlertCircle, ArrowRight, CircleHelp, Clock3, LoaderCircle, Mail } from 'lucide-react';
-import { useState } from 'react';
+import { useContext, useState } from 'react';
+import { LoginExtensionContext } from './loginExtension';
 import { useForm } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import { Link, useLocation, useSearchParams } from 'react-router';
@@ -39,8 +41,11 @@ interface LoginLocationState {
  * no setup API call exists to wire here until a contract lands.
  */
 export function LoginPage() {
+  const siteTitle = useSiteIdentity()?.name ?? getBootConfig().siteTitle?.trim();
   const { t } = useTranslation('auth');
   const { status, login } = useSession();
+  const extension = useContext(LoginExtensionContext);
+  const [continuation, setContinuation] = useState<unknown>();
   const location = useLocation();
   const [searchParams] = useSearchParams();
   const [submitError, setSubmitError] = useState<ErrorMessageKey | null>(null);
@@ -53,6 +58,7 @@ export function LoginPage() {
   const {
     register,
     handleSubmit,
+    resetField,
     formState: { errors, isSubmitting },
   } = useForm<LoginFormValues>({
     resolver: zodResolver(schema),
@@ -69,11 +75,21 @@ export function LoginPage() {
       await login({ email: values.email.trim(), password: values.password });
       // Session context flips to authenticated; the guard above redirects.
     } catch (error) {
-      setSubmitError(loginErrorMessageKey(error));
+      if (extension?.accepts(error)) {
+        resetField('password');
+        setContinuation(error);
+      } else {
+        setSubmitError(loginErrorMessageKey(error));
+      }
     }
   });
 
-  const siteTitle = getBootConfig().siteTitle?.trim();
+  if (extension?.accepts(continuation)) {
+    return <AuthLayout title={t('login.title')} description={siteTitle ?? t('login.subtitle')}>
+      <extension.Continue failure={continuation} returnPath={returnPath} />
+    </AuthLayout>;
+  }
+
   const description = siteTitle && siteTitle !== 'Relvo Console'
     ? t('login.site', { siteTitle })
     : t('login.subtitle');
@@ -132,6 +148,7 @@ export function LoginPage() {
         </button>
       </form>
 
+      {extension && <extension.Alternative />}
       <footer className="rv-auth-foot">
         <p>{t('login.newHere')} <Link to="/register">{t('login.registerLink')}</Link></p>
         <p className="rv-setup-link">

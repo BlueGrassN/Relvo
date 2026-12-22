@@ -74,7 +74,8 @@ async fn inject_subject(
 
 struct Fixture {
     router: Router,
-    #[allow(dead_code)]
+    backup: Arc<BackupService>,
+    bus: Arc<dyn EventBus>,
     dir: PathBuf,
     sessions: Arc<SessionStore>,
     db: sea_orm::DatabaseConnection,
@@ -132,12 +133,16 @@ async fn fixture() -> Fixture {
             state.clone(),
             inject_subject,
         ));
+    let backup = state.backup_service.clone().unwrap();
+    let bus = state.event_bus.clone();
     let router = Router::new()
         .nest("/api/v1", relative)
         .merge(full)
         .with_state(state);
     Fixture {
         router,
+        backup,
+        bus,
         dir,
         sessions,
         db,
@@ -201,6 +206,101 @@ async fn call(
 
 fn json_text(bytes: &Bytes) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[tokio::test]
+async fn scheduled_backup_reports_per_destination_without_exposing_configuration() {
+    use relvo_panel_core::{
+        backup::{
+            s3::S3Config,
+            scheduler::{BackupScheduler, SchedulerConfig},
+            tg::TgConfig,
+            webdav::WebdavConfig,
+        },
+        security::notify::alert_event_from_panel,
+    };
+    let fx = fixture().await;
+    let admin = plant_session(&fx, "super_admin").await;
+    let mut alerts = fx.bus.subscribe();
+    let run = |tg, s3, webdav| {
+        BackupScheduler::new(
+            fx.backup.clone(),
+            SchedulerConfig::default(),
+            fx.dir.join("scheduled"),
+            tg,
+            s3,
+            webdav,
+        )
+        .with_alerts(fx.bus.clone())
+    };
+
+    // Invalid endpoints are rejected locally without making network requests.
+    let mut telegram = TgConfig::new("fixture-private-token", "fixture-private-id");
+    telegram.api_base = "invalid-private-url".into();
+    let s3 = S3Config::new(
+        "invalid-private-url",
+        "private-bucket",
+        "private-id",
+        "private-key",
+    );
+    let webdav = WebdavConfig::new("invalid-private-url", "private-user", "private-pass");
+    let report = run(Some(telegram), Some(s3), Some(webdav))
+        .run_once(PASSPHRASE.as_bytes())
+        .await
+        .expect("local export");
+    assert!(report.backup_path.exists());
+    assert_eq!(report.failed_sinks, ["telegram", "s3", "webdav"]);
+    for sink in ["telegram", "s3", "webdav"] {
+        let mut event = alerts.try_recv().expect("one event per failed destination");
+        assert_eq!(event.event_type, "scheduled_backup_failed");
+        assert_eq!(
+            event.payload,
+            serde_json::json!({"stage":"delivery","sink":sink})
+        );
+        let alert = alert_event_from_panel(&event).unwrap();
+        assert!(alert.message.contains(sink));
+        assert!(!alert.message.contains("private"));
+        event.payload["url"] = "private-url".into();
+        assert!(alert_event_from_panel(&event).is_none());
+    }
+    assert!(alerts.try_recv().is_err());
+    let (code, _, body) = call(&fx, "GET", "/api/v1/backup/config", Some(&admin), None).await;
+    assert_eq!(code, StatusCode::OK);
+    let data = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+    let status = &data["data"]["last_run"];
+    assert!(status["finished_at_unix"].as_i64().unwrap() > 0);
+    assert_eq!(status["outcome"], "delivery_failed");
+    assert_eq!(
+        status["failed_sinks"],
+        serde_json::json!(report.failed_sinks)
+    );
+    assert_eq!(status["pushed"], serde_json::json!([]));
+    assert!(!status.to_string().contains("private"));
+    assert!(!status.to_string().contains("rvbk"));
+
+    assert!(run(None, None, None).run_once(b"short").await.is_err());
+    assert_eq!(
+        alerts.try_recv().unwrap().payload,
+        serde_json::json!({"stage":"export"})
+    );
+    for _ in 0..2 {
+        fx.backup.scheduler_config_failed(fx.bus.as_ref()).await;
+    }
+    assert_eq!(
+        alerts.try_recv().unwrap().payload,
+        serde_json::json!({"stage":"configuration"})
+    );
+    assert!(alerts.try_recv().is_err());
+    fx.backup.scheduler_config_recovered();
+    assert!(fx.backup.last_scheduled_backup().is_none());
+    run(None, None, None)
+        .run_once(PASSPHRASE.as_bytes())
+        .await
+        .unwrap();
+    let last = serde_json::to_value(fx.backup.last_scheduled_backup()).unwrap();
+    assert_eq!(last["outcome"], "completed");
+    assert_eq!(last["failed_sinks"], serde_json::json!([]));
+    assert!(alerts.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -341,7 +441,7 @@ async fn backup_export_validate_roundtrip() {
     .await;
     assert_eq!(status, StatusCode::OK, "validate: {}", json_text(&bytes));
     let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-    assert_eq!(value["data"]["manifest"]["format"], 1);
+    assert_eq!(value["data"]["manifest"]["format"], 2);
     assert_eq!(value["data"]["ca_verified"], true);
 
     let bad_body =
@@ -459,13 +559,13 @@ async fn explicit_template_preview_joins_only_valid_rows_and_discloses_lost_sett
         assert_eq!(data["report"]["warnings"][0]["code"], "direct_template");
         assert_eq!(data["rows"][0]["ok"], false);
         assert_eq!(
-            data["rows"][0]["error"]["params"]["reason_code"],
+            data["rows"][0]["error"]["details"]["reason_code"],
             "ssrf_blocked"
         );
         assert!(!json_text(&bytes).contains("hidden"));
         assert!(!json_text(&bytes).contains("127.0.0.1"));
         assert_eq!(
-            data["rows"][1]["error"]["params"]["reason_code"],
+            data["rows"][1]["error"]["details"]["reason_code"],
             "udp_target_requires_ip"
         );
         let row = &data["rows"][2];

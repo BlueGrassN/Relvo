@@ -5,7 +5,6 @@ use crate::{
     dto::route::HopDto,
     entity::route,
     error::{ApiError, ErrorCode},
-    state::AssignedStreams,
 };
 use sea_orm::DatabaseTransaction;
 use uuid::Uuid;
@@ -32,7 +31,7 @@ impl Hub {
         let denied = || ApiError::forbidden("local tunnel placement is unavailable");
         let entry = model.pinned_ingress_node_id.ok_or_else(denied)?;
         let exit = hops.last().ok_or_else(denied)?.node_id;
-        let topology = Topology::load(tx, AssignedStreams::default()).await?;
+        let topology = Topology::load(tx, self.snapshots.assigned_streams()).await?;
         let mut groups = topology.egress_groups(exit);
         if let Some(requested) = egress_group {
             groups.retain(|id| *id == requested);
@@ -46,7 +45,7 @@ impl Hub {
         }
         for participant in std::iter::once(entry).chain(hops.iter().map(|h| h.node_id)) {
             topology
-                .assignment(model, hops, participant, false)
+                .assignment(model, hops, participant, false, None)
                 .map_err(|_| denied())?;
             if !self.has_tunnel_session(participant) {
                 return Err(ApiError::new(

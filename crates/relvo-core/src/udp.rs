@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::metrics::RuleMetrics;
 use bytes::Bytes;
 use ipnet::IpNet;
-use relvo_transport::proxy_proto::{ProxyProtoError, unwrap_udp_ppv2_endpoints, wrap_udp_ppv2};
+use relvo_transport::proxy_proto::{
+    ProxyProtoError, unwrap_udp_ppv2_endpoints, wire_endpoints, wrap_udp_ppv2,
+};
 use socket2::SockRef;
 use tokio::net::UdpSocket;
 
@@ -20,6 +22,7 @@ mod pump;
 pub use pump::pump_udp_stream;
 pub(crate) use pump::{pump_with_pacing, pump_with_progress};
 mod relay;
+pub(crate) use relay::DEFAULT_UDP_DRAIN_TIMEOUT;
 
 pub use relay::{UdpRelay, UdpRelayConfig, UdpReloadHandle, UdpRouteConfig};
 
@@ -39,14 +42,14 @@ pub enum PortMapping {
     ManyToOne(u16),
 }
 
-/// Expands a configured port range after checking both rule and plan limits.
+/// Expands a configured port range after checking the rule limit and remaining port allowance.
 pub fn expand_udp_ports(
     listen: RangeInclusive<u16>,
     mapping: PortMapping,
-    plan_limit: usize,
+    port_limit: usize,
 ) -> io::Result<Vec<(u16, u16)>> {
     let width = listen.clone().count();
-    if width == 0 || *listen.start() == 0 || width > plan_limit.min(MAX_UDP_PORTS) {
+    if width == 0 || *listen.start() == 0 || width > port_limit.min(MAX_UDP_PORTS) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid UDP port range",
@@ -269,8 +272,8 @@ impl<T, K: Copy + Hash + Ord> Shard<T, K> {
     }
 }
 
-/// Optional inbound and outbound UDP Proxy Protocol v2 on every datagram.
-#[derive(Debug, Default, Clone)]
+/// Require v2 for every inbound datagram when trusted. Send v2 only on a new association.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UdpProxyConfig {
     /// When enabled, require a full PROXY v2 header from a trusted peer on every datagram.
     pub trusted_proxies: Option<Vec<IpNet>>,
@@ -287,7 +290,7 @@ impl UdpProxyConfig {
         Ok((endpoints.map_or(peer, |(client, _)| client), payload))
     }
 
-    fn decode_datagram<'a>(
+    pub(crate) fn decode_datagram<'a>(
         &self,
         peer: SocketAddr,
         packet: &'a [u8],
@@ -305,7 +308,10 @@ impl UdpProxyConfig {
         payload: &[u8],
     ) -> Result<Option<Bytes>, ProxyProtoError> {
         self.send_v2
-            .then(|| wrap_udp_ppv2(client, destination, payload))
+            .then(|| {
+                let (client, destination) = wire_endpoints(client, destination);
+                wrap_udp_ppv2(client, destination, payload)
+            })
             .transpose()
     }
 }
@@ -333,6 +339,7 @@ pub async fn pump_udp_replies(
         || clock.load(Ordering::Relaxed),
         relay::reply::Mode::Tunnel(metrics),
         |packet| SockRef::from(listener).send_to(packet, &peer.into()),
+        |_| Ok(None),
     )
     .await
 }

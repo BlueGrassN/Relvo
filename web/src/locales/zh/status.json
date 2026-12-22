@@ -19,9 +19,11 @@
     "routesSuspended": "已暂停",
     "routesExpiredSuspended": "过期暂停",
     "routesQuotaExceeded": "配额超限",
-    "routesSuspendedPro": "Pro 功能暂停",
+    "routesUnavailable": "当前版本不可用",
     "syncTotal": "同步记录总数",
-    "syncSynced": "已同步",
+    "syncSynced": "已同步生效",
+    "syncReceived": "已接收",
+    "syncBound": "已绑定",
     "syncPending": "同步中",
     "syncFailed": "同步失败",
     "noRecords": "暂无记录"
@@ -101,7 +103,17 @@
     "windowInvalid": "过期时间必须晚于发布时间。"
   },
   "batch": {
+    "preview": {
+      "ready": "仅预览，尚未保存。共 {{total}} 条规则，其中 {{accepted}} 条将提交。保存时会再次校验。",
+      "blocked": "尚未提交。共 {{total}} 条规则，{{accepted}} 条通过。请先解决冲突。",
+      "before": "当前",
+      "after": "修改为",
+      "affected": "涉及 {{count}} 个节点",
+      "skipped": "预览未通过，已跳过",
+      "unverified": "预览不完整或与当前选择不符。请重新预览。"
+    },
     "title": "批量操作",
+    "selectionLimit": "每次最多选择 {{max}} 条规则。已保留之前的选择。",
     "selectedCount": "已选 {{count}} 条规则",
     "clearSelection": "清除选择",
     "modeLabel": "批量模式",
@@ -134,8 +146,12 @@
       "allowPrivateLan": "允许私有局域网目标",
       "privateLanWarning": "开启后将可转发到私有局域网地址，请确认目标可信。",
       "ingressGroup": "入口组",
-      "pinnedNode": "固定入口节点（留空保持不变）",
+      "pinnedNode": "固定入口节点（留空取消固定）",
       "egressNode": "出口节点",
+      "egressGroup": "筛选出口组（可选）",
+      "noMembers": "未找到可选成员，请检查组成员和节点状态。",
+      "egressEndpoint": "指定出口地址（可选）",
+      "egressHint": "留空时按规则协议匹配新节点的登记监听。手填地址将用于所有选中的正向规则。CDN-WSS 必须填写地址，WSS 可带路径。",
       "tags": "标签（逗号或换行分隔，留空将清除全部标签）",
       "bandwidthUp": "上行限速（bps）",
       "bandwidthDown": "下行限速（bps）",
@@ -145,11 +161,15 @@
       "sortOrder": "排序值",
       "moveUp": "上移",
       "moveDown": "下移",
-      "dragHint": "可拖拽排序，或用上移/下移按钮与排序值输入框调整。"
+      "grip": "调整 {{label}} 的位置",
+      "position": "第 {{position}} 项，共 {{count}} 项",
+      "cancelMove": "已取消排序",
+      "dragHint": "拖动手柄排序，也可按空格或回车选择，用上下键移动，再按空格或回车放下。按 Esc 取消。"
     },
     "validation": {
       "hostRequired": "目标主机不能为空。",
       "portInvalid": "目标端口须为 1–65535 的整数。",
+      "pinRequired": "请选择当前入口组内的节点。",
       "groupRequired": "请选择入口组。",
       "nodeRequired": "请选择出口节点。",
       "rateInvalid": "限速须为非负整数（bps）。",

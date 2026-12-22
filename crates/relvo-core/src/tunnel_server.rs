@@ -2,14 +2,16 @@ pub mod admission;
 pub mod diagnostic;
 mod dispatch;
 mod forward;
-mod grant_budget;
 mod mux;
+mod permit;
 mod reverse;
-pub use grant_budget::GrantBudget;
-pub use reverse::RETURN_TLS;
+mod trace;
+pub use permit::{FlowPermit, FlowStream};
+pub use reverse::{return_scheme, return_transport};
+pub(crate) use trace::record_stage;
 
-pub use forward::forward_connected;
-pub use relvo_transport::registry::validate_assigned_address;
+pub use forward::{ForwardOpts, forward_connected, forward_connected_opts};
+pub use relvo_transport::registry::{validate_assigned_address, validate_builtin_address};
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -34,11 +36,8 @@ use crate::{
 
 /// Marker that local egress policy opts into outbound Proxy Protocol.
 /// The mode itself is derived from `EgressPolicy::rule` (the single
-/// source of truth for mode/command compatibility); source and
-/// destination metadata are per-connection values built inside the
-/// egress path (source = accepted tunnel peer socket address,
-/// destination = the resolved+validated target socket address), so
-/// they cannot be carried by this static policy table.
+/// source of truth for mode/command compatibility). Only authenticated
+/// paths can relay the client origin. The target always comes from policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShouldSendPp;
 pub struct EgressPolicy {
@@ -112,7 +111,6 @@ pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 #[derive(Clone)]
 pub struct TunnelServerModule {
     returns: Arc<reverse::Returns>,
-    grant_budgets: Arc<grant_budget::Budgets>,
     inner: Arc<TunnelServerInner>,
     admission: admission::AdmissionEpoch,
 }
@@ -134,7 +132,6 @@ impl TunnelServerModule {
         Self {
             returns: Arc::default(),
             admission: admission::AdmissionEpoch::default(),
-            grant_budgets: Arc::default(),
             inner: Arc::new(TunnelServerInner {
                 transports,
                 dns,
@@ -245,13 +242,9 @@ impl TunnelServerModule {
         self
     }
 
-    /// Installs the verifier for federation grants presented in RV
-    /// frames (`FLAG_HAS_GRANT`). Mirrors [`Self::with_metrics_for`]:
-    /// a consuming setter on the shared inner state, so clones see
-    /// the same verifier. `None` (the constructor default) is
-    /// fail-closed: any grant-bearing frame is denied loudly instead
-    /// of being forwarded unverified. Community builds ship no
-    /// production verifier; Pro federation supplies one here.
+    /// Install the verifier shared by all clones. Each RV frame carrying
+    /// `FLAG_HAS_GRANT` requires a verified identity and a live flow permit.
+    /// Without a verifier the server rejects all such frames.
     #[must_use]
     pub fn with_grant_verifier(self, verifier: Option<Arc<dyn PeerGrantVerifier>>) -> Self {
         match self.inner.grant_verifier.lock() {
@@ -296,12 +289,24 @@ impl TunnelServerModule {
         self.inner.transports.is_assigned_stream(scheme)
     }
 
+    pub(super) fn binds_listener(&self, scheme: &str) -> bool {
+        self.is_assigned_stream(scheme)
+            || (scheme == "cdn_wss" && self.inner.transports.has_enrolled_cdn())
+    }
+
+    pub async fn listener_pending(&self, scheme: &str) -> bool {
+        if let Some(factory) = self.inner.transports.get(scheme) {
+            return factory.listener_pending().await;
+        }
+        false
+    }
+
     /// Binds through the registered transport factory for the configured scheme.
     pub async fn listen(&self, cfg: &ListenerConfig) -> Result<TunnelListener, CoreError> {
         let listener = self.inner.transports.listen(cfg).await?;
         Ok(TunnelListener::Transport(BoundTransport {
             assigned_to: self
-                .is_assigned_stream(&cfg.scheme)
+                .binds_listener(&cfg.scheme)
                 .then(|| Arc::downgrade(&self.inner)),
             acceptor: listener,
             scheme: cfg.scheme.clone(),

@@ -9,10 +9,6 @@ use super::{
     WriteProgress, io, run_relay,
 };
 
-/// Bounded buffered-copy chunk. A pipe lease is retried between chunks, so
-/// a busy (or zero) pool downgrades only the chunks moved under contention.
-const COPY_CHUNK: usize = 32 * 1024;
-
 /// Direction of a byte reservation, relative to the relay's socket arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayDirection {
@@ -184,7 +180,9 @@ where
         mut bytes: &[u8],
     ) -> io::Result<()> {
         while !bytes.is_empty() {
-            let limit = self.available(bytes.len().min(COPY_CHUNK)).await?;
+            let limit = self
+                .available(bytes.len().min(crate::memory::copy_buffer_bytes()))
+                .await?;
             let written = writer.write(&bytes[..limit]).await?;
             if written == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
@@ -279,7 +277,7 @@ where
             fallback_used = true;
         }
         if fallback_buffer.is_empty() {
-            fallback_buffer = vec![0; COPY_CHUNK];
+            fallback_buffer = vec![0; crate::memory::copy_buffer_bytes()];
         }
         let read = source.read(&mut fallback_buffer).await?;
         if read == 0 {

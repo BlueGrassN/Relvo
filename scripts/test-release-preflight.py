@@ -67,11 +67,11 @@ class ReleasePreflight(unittest.TestCase):
         self.source.mkdir()
         self.ready = self.case / "verified"
 
-    def run_tool(self, *args, error=None):
+    def run_tool(self, *args, error=None, build_env=None):
         # The preflight must run with only the Python standard library.
         reply = subprocess.run(
             [sys.executable, "-I", "-B", TOOL, *args],
-            env={"PATH": "", "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
+            env={"PATH": "", "LC_ALL": "C", **(build_env or {})}, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=20,
         )
         if error is None:
@@ -81,13 +81,13 @@ class ReleasePreflight(unittest.TestCase):
             self.assertIn(error, reply.stderr)
         return reply.stdout
 
-    def stage_archives(self):
+    def stage_archives(self, pins=None):
         for arch, machine in ARCHES.items():
             binary_dir = self.case / arch
             binary_dir.mkdir()
             for file in BINARIES:
                 path = binary_dir / file
-                path.write_bytes(fixture_elf(machine))
+                path.write_bytes(fixture_elf(machine) + (pins or {}).get((arch, file), b""))
                 path.chmod(0o755)
             packages = self.case / (arch + "-packed")
             self.run_tool("package", "--arch", arch, "--bin-dir", binary_dir, "--out-dir", packages)
@@ -103,6 +103,33 @@ class ReleasePreflight(unittest.TestCase):
 
     def verify(self, *, error=None):
         self.run_tool("verify", "--release-dir", self.ready, error=error)
+
+    def test_release_record_binds_checkout_manifest_and_public_fingerprint(self):
+        key = "b7" * 32
+        env = {"RELEASE_REVISION": "a" * 40, "RELVO_RELEASE_PUBKEY": key}
+        self.stage_archives({(arch, name): key.encode() for arch in ARCHES for name in BINARIES})
+        self.prepare()
+        report = self.case / "summary.md"
+        args = ("verify", "--release-dir", self.ready, "--record", report)
+        self.run_tool(*args, error="full release commit")
+        self.run_tool(*args, build_env={**env, "RELVO_RELEASE_PUBKEY": "00" * 32},
+                      error="verification key missing")
+        self.assertFalse(report.exists())
+        self.run_tool(*args, build_env=env)
+        text = report.read_text()
+        self.assertIn(env["RELEASE_REVISION"], text)
+        self.assertIn(hashlib.sha256(bytes.fromhex(key)).hexdigest(), text)
+        self.assertIn((self.ready / "SHA256SUMS.txt").read_text(), text)
+        self.assertNotIn(key, text)
+        self.verify()
+
+    def test_bundled_agent_pin_cannot_stand_in_for_missing_panel_pin(self):
+        key = "b7" * 32
+        self.stage_archives({(arch, "relvo-agent"): key.encode() for arch in ARCHES})
+        self.prepare()
+        self.run_tool("verify", "--release-dir", self.ready, "--record", self.case / "summary.md",
+                      build_env={"RELEASE_REVISION": "c" * 64, "RELVO_RELEASE_PUBKEY": key},
+                      error="verification key missing")
 
     def canonical_manifest(self):
         return "".join(

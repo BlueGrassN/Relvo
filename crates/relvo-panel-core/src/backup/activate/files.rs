@@ -186,6 +186,7 @@ pub(super) fn unlink(path: &Path) -> Result<(), ApiError> {
 /// Persisted alongside a Prepared/Installed phase; unlike the mere presence
 /// of a live file this proves which prepared generation actually occupies it.
 #[derive(PartialEq, Eq, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Image {
     bytes: u64,
     sha256: [u8; 32],

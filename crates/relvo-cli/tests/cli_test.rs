@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use relvo_crypto::ca::{MtlsPeerPolicy, RootCa};
 use relvo_crypto::crl::{CrlSnapshot, CrlVerifier};
 use relvo_crypto::ed25519::{generate_keypair, private_key_to_pem, public_key_to_pem};
-use relvo_transport::frame::{DEFAULT_HOP_TTL, FrameCmd, NextHopSpec, RvFrameHeader, read_header};
+use relvo_transport::frame::{DEFAULT_HOP_TTL, FrameCmd, RvFrameHeader, read_header};
 use relvo_transport::tls::TlsTransportModule;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 #[path = "cli/private_hop.rs"]
 mod private_hop;
+#[path = "cli/proxy.rs"]
+mod proxy;
 #[path = "cli/scale.rs"]
 mod scale;
 #[path = "cli/udp_mux.rs"]
@@ -395,23 +397,21 @@ async fn direct_rules_reject_prohibited_numeric_targets_before_readiness() {
 #[tokio::test]
 async fn static_path_limit_and_protocol_checks_run_before_readiness() {
     let dir = Fixture::new();
-    // Raw legs carry the nil no-binding node (see hop_node convention):
-    // repeated nil nodes are exempt from the distinct-node check.
-    let hops = [Uuid::nil(), Uuid::nil(), Uuid::nil()]
-        .map(|id| hop(id, "raw", NEXT, NEXT_VIA))
-        .concat();
+    let hops = hop(Uuid::nil(), "raw", NEXT, NEXT_VIA);
     let valid = dir
         .accepted(|[listen]| config(RAW, &(rule(RULE, listen, HOST, 443) + &hops)))
         .await;
     let long_label = format!("{}.invalid.", "x".repeat(64));
     dir.rejects("invalid DNS label", &valid.replace(HOST, &long_label))
         .await;
-    let fourth = hop(Uuid::nil(), "raw", NEXT, NEXT_VIA);
-    dir.rejects("fourth hop", &format!("{valid}{fourth}")).await;
-    // UDP-with-hops is supported since the engine gained its
-    // UdpTunnel plan (audit-coredata): the same config now serves.
-    // (UDP lease + direct startup, mirroring check_udp_profile:
-    // the TCP-centric `accepted` helper asserts TCP binds.)
+    // A static CLI route has no signed receiver-local stages. Reject an
+    // appended hop even when the endpoints and transports are well formed.
+    for protocol in ["tcp", "udp"] {
+        let multi = format!("{valid}{hops}").replace("'tcp'", &format!("'{protocol}'"));
+        dir.rejects("complete paths are not local routes", &multi)
+            .await;
+    }
+    // A single UDP leg still binds successfully.
     let mut child = retry_bind(async || {
         let lease = tokio::net::UdpSocket::bind(BIND).await.unwrap();
         let listen = lease.local_addr().unwrap();
@@ -540,17 +540,17 @@ async fn framed_exchange(
     peer: &mut (impl AsyncRead + AsyncWrite + Unpin),
     client: &mut TcpStream,
     host: &str,
-    remaining_hops: Vec<NextHopSpec>,
+    stage: Option<(Uuid, u8)>,
 ) {
     let frame = read_header(peer).await.unwrap();
     assert_eq!(
         frame,
         RvFrameHeader {
             flags: 0,
-            hop_ttl: DEFAULT_HOP_TTL,
+            hop_ttl: stage.map_or(DEFAULT_HOP_TTL, |(_, ttl)| ttl),
             rule_id: RULE,
             cmd: FrameCmd::TcpConnect,
-            remaining_hops,
+            plan: stage.map(|(id, _)| id.into_bytes()),
             target: format!("{host}:443"),
             grant: None,
         }
@@ -565,7 +565,7 @@ async fn client_request(listen: SocketAddr) -> TcpStream {
 }
 
 #[tokio::test]
-async fn raw_first_hop_uses_via_and_preserves_final_domain_and_remaining_hop() {
+async fn raw_first_hop_uses_via_and_preserves_final_domain() {
     let peer = TcpListener::bind(BIND).await.unwrap();
     // Raw hops cannot authenticate a node identity; the nil expected node
     // is the explicit no-binding case (a non-nil node here must fail closed).
@@ -574,7 +574,7 @@ async fn raw_first_hop_uses_via_and_preserves_final_domain_and_remaining_hop() {
         "raw",
         "first.invalid:443",
         &peer.local_addr().unwrap().to_string(),
-    ) + &hop(Uuid::nil(), "raw", NEXT, NEXT_VIA);
+    );
     let dir = Fixture::new();
     for host in [HOST, "1.2.3.4.0xFaCe."] {
         let (mut child, [listen]) = dir
@@ -585,13 +585,7 @@ async fn raw_first_hop_uses_via_and_preserves_final_domain_and_remaining_hop() {
         dir.exchange_while_serving(&mut child, async {
             let mut client = client_request(listen).await;
             let (mut stream, _) = peer.accept().await.unwrap();
-            let next = NextHopSpec {
-                next_node_id: Uuid::nil(),
-                scheme_code: 1,
-                endpoint: NEXT.into(),
-                via_endpoint: Some(NEXT_VIA.into()),
-            };
-            framed_exchange(&mut stream, &mut client, host, vec![next]).await;
+            framed_exchange(&mut stream, &mut client, host, None).await;
         })
         .await;
         stop(&mut child).await;

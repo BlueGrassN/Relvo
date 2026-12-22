@@ -18,7 +18,7 @@ import type { components, paths } from './generated';
  *
  * Error copy: {@link ApiClientError.message} carries the server
  * message for diagnostics only. Features MUST localize from
- * `code` + `params` (frozen error envelope, `error.rs`) rather than
+ * `code` + `details` (frozen error envelope, `error.rs`) rather than
  * rendering the raw message as primary UI copy.
  */
 
@@ -31,7 +31,7 @@ export const CSRF_HEADER_NAME = 'x-csrf-token';
 /** Methods that mutate state and must echo the CSRF cookie. Source: `crates/relvo-panel-core/src/routes/auth/csrf.rs:11` (safe methods, incl. GET, are exempt). */
 const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-/** Frozen server error body (`ApiErrorBody {code,message,params,request_id}`), from the generated schema. Source: `crates/relvo-panel-core/src/error.rs:67-72`. */
+/** Frozen server error body (`ApiErrorBody {code,message,details,request_id}`), from the generated schema. Source: `crates/relvo-panel-core/src/error.rs:67-72`. */
 export type ApiErrorBody = components['schemas']['ApiErrorBody'];
 
 /**
@@ -161,7 +161,7 @@ function isEnvelope(value: unknown): value is ApiEnvelope<unknown> {
   return typeof value === 'object' && value !== null && 'data' in value;
 }
 
-/** Map a non-2xx `openapi-fetch` error to a typed {@link ApiClientError}, preserving `code`/`params`/`request_id` from the frozen envelope when present. */
+/** Map a non-2xx `openapi-fetch` error to a typed {@link ApiClientError}, preserving `code`/`details`/`request_id` from the frozen envelope when present. */
 export function toApiClientError(error: unknown, response: Response): ApiClientError {
   if (error instanceof ApiClientError) return error;
   if (isApiErrorBody(error)) {
@@ -169,8 +169,8 @@ export function toApiClientError(error: unknown, response: Response): ApiClientE
       code: error.code as ServerErrorCode,
       message: error.message,
       params:
-        typeof error.params === 'object' && error.params !== null
-          ? (error.params as Record<string, string>)
+        typeof error.details === 'object' && error.details !== null
+          ? (error.details as Record<string, string>)
           : {},
       requestId: typeof error.request_id === 'string' ? error.request_id : undefined,
       status: response.status,
@@ -284,6 +284,8 @@ export const apiClient = createApiClient();
  */
 export const PANEL_EVENT_TYPES = [
   'route.status',
+  'route.rate',
+  'route.stage_changed',
   'route.changed',
   'node.metrics',
   'diag.progress',

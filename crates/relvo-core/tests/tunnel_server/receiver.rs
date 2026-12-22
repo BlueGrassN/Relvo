@@ -113,12 +113,25 @@ fn udp_relay_tracks_coalesced_and_fragmented_frames_without_counting_headers() {
         let metrics = RuleMetrics::default();
         let mut meter = Meter::new(FrameCmd::UdpStream, Some(&metrics));
         for chunk in stream.chunks(stride) {
-            meter.accepted(chunk);
+            meter.accepted(chunk, true);
         }
         drain(&metrics, 5);
-        meter.accepted(b"ghij");
+        meter.accepted(b"ghij", true);
         drain(&metrics, 5);
     }
+}
+
+#[test]
+fn directional_tcp_meter_preserves_wire_totals() {
+    let metrics = RuleMetrics::default();
+    metrics.enable_forwarded_directions();
+    let mut meter = Meter::new(FrameCmd::TcpConnect, Some(&metrics));
+    meter.accepted(b"request", true);
+    meter.accepted(b"reply", false);
+    let delta = metrics.drain_delta();
+    assert_eq!((delta.raw_in, delta.raw_out), (7, 5));
+    assert_eq!((delta.wire_rx, delta.wire_tx), (12, 12));
+    drain(&metrics, 0);
 }
 
 #[tokio::test]
@@ -182,6 +195,11 @@ async fn udp_egress_excludes_proxy_prefix_and_oversized_drop() {
         let (n, peer) = origin.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"PPdata");
         drain(&metrics, 4);
+        write_udp_dgram(&mut client, b"second").await.unwrap();
+        let (n, again) = origin.recv_from(&mut buf).await.unwrap();
+        assert_eq!(again, peer);
+        assert_eq!(&buf[..n], b"second");
+        drain(&metrics, 6);
         origin.send_to(b"ok", peer).await.unwrap();
         let mut reply = Vec::new();
         assert_eq!(

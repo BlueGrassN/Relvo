@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use super::endpoint::{normalize_cidrs, valid_endpoint};
 use super::model::RouteInput;
-use crate::dto::enums::{CutoffMode, MatcherType, Protocol, TunnelDirection};
+use crate::dto::enums::{
+    MatcherType, OutboundProxyProto, Protocol, ProxyProtoMode, TunnelDirection,
+};
 use crate::error::{ApiError, ErrorCode};
 use crate::services::quota::{validation, with_params};
 
@@ -14,9 +16,7 @@ pub(super) fn validate_scalars(input: &mut RouteInput) -> Result<(), ApiError> {
         if bps < 0 {
             return Err(validation("multiplier_override_bps", "must be >= 0"));
         }
-        if bps == 0 {
-            // No confirm field exists in the frozen DTO: reject 0x
-            // overrides rather than silently granting free traffic.
+        if bps == 0 && !input.confirm_free_rate {
             return Err(validation(
                 "multiplier_override_bps",
                 "0x multiplier override requires confirmation",
@@ -74,45 +74,43 @@ pub(super) fn validate_scalars(input: &mut RouteInput) -> Result<(), ApiError> {
                 .to_string();
         }
     }
-    normalize_cidrs(&mut input.trusted_proxies, "trusted_proxies")?;
+    validate_proxy_modes(
+        input.protocol,
+        input.inbound_proxy_protocol,
+        input.outbound_proxy_protocol,
+        &mut input.trusted_proxies,
+    )?;
     normalize_cidrs(&mut input.guard.src_allow_cidrs, "guard.src_allow_cidrs")?;
     normalize_cidrs(&mut input.guard.src_deny_cidrs, "guard.src_deny_cidrs")?;
-    validate_proxy(input)?;
     validate_mode(input)
 }
 
-fn validate_proxy(input: &RouteInput) -> Result<(), ApiError> {
-    use crate::dto::enums::{OutboundProxyProto, ProxyProtoMode};
-    // UDP tunnel options are checked together by udp_mux_eligible.
-    if !input.hops.is_empty() && input.protocol != Protocol::Tcp {
-        return Ok(());
-    }
-    if input.inbound_proxy_protocol != ProxyProtoMode::Off && input.trusted_proxies.is_empty() {
+/// Validate a route's PROXY protocol versions and normalize its trust list.
+pub fn validate_proxy_modes(
+    protocol: Protocol,
+    inbound: ProxyProtoMode,
+    outbound: OutboundProxyProto,
+    trusted_proxies: &mut [String],
+) -> Result<(), ApiError> {
+    normalize_cidrs(trusted_proxies, "trusted_proxies")?;
+    if inbound != ProxyProtoMode::Off && trusted_proxies.is_empty() {
         return Err(validation(
             "trusted_proxies",
             "inbound PROXY protocol requires a trusted source",
         ));
     }
-    if matches!(input.protocol, Protocol::Udp | Protocol::TcpUdp)
-        && input.inbound_proxy_protocol == ProxyProtoMode::V1Only
-    {
-        return Err(validation(
-            "inbound_proxy_protocol",
-            "UDP requires PROXY protocol v2",
-        ));
-    }
-    if matches!(
-        (input.protocol, input.outbound_proxy_protocol),
-        (Protocol::Udp, OutboundProxyProto::TcpStream)
-            | (
-                Protocol::Tcp | Protocol::TcpUdp,
-                OutboundProxyProto::UdpDgram
-            )
-    ) {
-        return Err(validation(
-            "outbound_proxy_protocol",
-            "outbound PROXY protocol is incompatible with the route protocol",
-        ));
+    if protocol != Protocol::Tcp {
+        for (field, v1) in [
+            ("inbound_proxy_protocol", inbound == ProxyProtoMode::V1),
+            (
+                "outbound_proxy_protocol",
+                outbound == OutboundProxyProto::V1,
+            ),
+        ] {
+            if v1 {
+                return Err(validation(field, "PROXY protocol v1 requires TCP"));
+            }
+        }
     }
     Ok(())
 }
@@ -148,15 +146,9 @@ fn validate_mode(input: &RouteInput) -> Result<(), ApiError> {
 /// The direct UDP plan pins a literal socket address. Keep tunnel names
 /// unresolved for the final egress, and allow per-connection TCP DNS.
 pub(super) fn validate_direct_udp(input: &RouteInput) -> Result<(), ApiError> {
-    // Keep the dedicated signed UDP error for tunnels in streams::udp_mux_eligible.
+    // Keep the dedicated signed UDP error for tunnels in streams::udp_eligible.
     if !input.hops.is_empty() || input.protocol == Protocol::Tcp {
         return Ok(());
-    }
-    if input.cutoff_mode_override == Some(CutoffMode::HardCut) {
-        return Err(validation(
-            "cutoff_mode_override",
-            "hard_cut requires TCP only, use graceful_drain for UDP or TCP+UDP",
-        ));
     }
     if !matches!(input.targets.as_slice(), [target] if target.host.parse::<IpAddr>().is_ok()) {
         return Err(validation(
@@ -241,7 +233,7 @@ pub(super) fn validate_targets(input: &RouteInput) -> Result<(), ApiError> {
 
 // Count hex pairs as snapshot_db::hex_bytes decodes them, without making
 // another copy of the proof. The RV frame accepts 1..=256 decoded bytes.
-fn valid_grant_proof(proof: &str) -> bool {
+pub(super) fn valid_grant_proof(proof: &str) -> bool {
     let mut digits = 0_usize;
     for byte in proof.bytes().filter(|b| !b.is_ascii_whitespace()) {
         if !byte.is_ascii_hexdigit() || digits == 2 * 256 {
@@ -259,11 +251,11 @@ pub(super) fn validate_hops_shape(input: &RouteInput) -> Result<(), ApiError> {
             (None, Some(_)) => return Err(validation("hops.grant_id", "proof requires grant_id")),
             (Some(_), None) => return Err(validation("hops.proof", "grant_id requires proof")),
             (Some(_), Some(proof)) => {
-                // The panel uses list order, while the agent sorts on hop_index.
-                if position != 0 || hop.hop_index != 0 {
+                // A grant authorizes one receiver and cannot cover a relay chain.
+                if input.hops.len() != 1 || position != 0 || hop.hop_index != 0 {
                     return Err(validation(
                         "hops.grant_id",
-                        "grant is only allowed on the first hop (hop_index 0)",
+                        "grant requires a single hop (hop_index 0)",
                     ));
                 }
                 if !valid_grant_proof(proof.expose()) {
@@ -272,11 +264,61 @@ pub(super) fn validate_hops_shape(input: &RouteInput) -> Result<(), ApiError> {
                         "proof must encode 1..=256 bytes as hex",
                     ));
                 }
+                return Err(validation(
+                    "hops.grant_id",
+                    "grants require a separate binding",
+                ));
             }
         }
-        if !hop.endpoint.trim().is_empty() && !valid_endpoint(&hop.endpoint) {
+        if explicit_websocket(hop) {
+            if input.direction != crate::dto::enums::TunnelDirection::Forward {
+                return Err(validation(
+                    "hops.endpoint",
+                    "WebSocket paths require forward tunnels",
+                ));
+            }
+            validate_websocket(hop)?;
+        } else if !hop.endpoint.trim().is_empty() && !valid_endpoint(&hop.endpoint) {
             return Err(validation("hops.endpoint", "endpoint must be host:port"));
         }
+    }
+    Ok(())
+}
+
+pub(super) fn explicit_websocket(hop: &crate::dto::HopDto) -> bool {
+    hop.scheme == "cdn_wss" || (hop.scheme == "wss" && hop.endpoint.contains('/'))
+}
+
+pub(super) fn validate_websocket(hop: &crate::dto::HopDto) -> Result<(), ApiError> {
+    use crate::dto::enums::NodeOrigin;
+    let endpoint = relvo_core::TunnelEndpoint {
+        scheme: hop.scheme.clone(),
+        endpoint: hop.endpoint.clone(),
+        via_endpoint: (!hop.via_endpoint.is_empty()).then(|| hop.via_endpoint.clone()),
+        server_name: (!hop.server_name.is_empty()).then(|| hop.server_name.clone()),
+        pinned_spki_sha256: (!hop.pinned_spki_sha256.is_empty())
+            .then(|| hop.pinned_spki_sha256.clone()),
+        auth_credential: None,
+        pro_extensions: std::collections::HashMap::new(),
+    };
+    if hop.origin != NodeOrigin::Local
+        || hop.grant_id.is_some()
+        || hop.proof.is_some()
+        || hop.tunnel_credential.is_some()
+        || hop.endpoint.len() > 512
+        || hop.endpoint.contains('|')
+        || !hop.endpoint.bytes().all(|b| b.is_ascii_graphic())
+        || !hop.endpoint.split('/').next().is_some_and(valid_endpoint)
+        || relvo_core::tunnel_server::validate_builtin_address(&endpoint).is_err()
+        || hop
+            .pinned_spki_sha256
+            .bytes()
+            .any(|b| b.is_ascii_uppercase())
+    {
+        return Err(validation(
+            "hops.endpoint",
+            "invalid local WebSocket endpoint or identity",
+        ));
     }
     Ok(())
 }

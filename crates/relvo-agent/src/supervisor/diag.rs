@@ -11,7 +11,8 @@
 //! whose target matches the request) and runs
 //! `DiagJobs::run_reachability` for real; unknown/multi-hop-invalid
 //! targets fail closed in-band (`reachable: false` + reason), never
-//! faked. Ring-log requests are answered from the process-wide
+//! faked. Route errors come from each dispatcher's bounded memory ring.
+//! Node-wide ring-log requests are answered from the process-wide
 //! tracing ring buffer (`crate::diag::ring`, installed at main
 //! subscriber assembly) with since/level filters applied.
 
@@ -46,12 +47,13 @@ fn failed_progress(ctx: &ReplyContext, task_id: &str, message: &str) -> ControlE
             ..Default::default()
         }),
         stage_state: DiagStage::Failed as i32,
+        ..Default::default()
     }))
 }
 
 /// `DiagTaskRequest` → snapshot route for `rule_id` → spawn `run_echo`.
 /// The initiating node is both ingress and local-leg originator.
-pub(super) fn dispatch_echo(
+pub fn dispatch_echo(
     runtime: &AgentRuntime,
     sink: &Arc<DiagSink>,
     envelope: &ControlEnvelope,
@@ -59,10 +61,11 @@ pub(super) fn dispatch_echo(
 ) {
     let ctx = ReplyContext::from_envelope(envelope);
     let local = runtime.config().node_id.to_string();
-    let route = Uuid::parse_str(&req.rule_id)
-        .ok()
-        .and_then(|rule_id| runtime.route_decision(rule_id));
-    let Some(route) = route else {
+    if !req.include_hops {
+        dispatch_target(runtime, sink, &ctx, req);
+        return;
+    }
+    let Some(echo) = runtime.echo_route(req) else {
         tracing::warn!(
             task_id = %req.task_id,
             "diag echo request has no local route decision; failing closed"
@@ -77,9 +80,101 @@ pub(super) fn dispatch_echo(
     let jobs = runtime.diag_jobs(sink.clone());
     let req = req.clone();
     tokio::spawn(async move {
-        if let Err(error) = jobs.run_echo(&ctx, &req, &route, &local, &local).await {
+        if let Err(error) = jobs
+            .run_echo(&ctx, &req, &echo.route, &local, &local, |segments| {
+                echo.observe(&local, segments);
+            })
+            .await
+        {
             tracing::warn!(error = %error, task_id = %req.task_id, "diag echo job failed");
         }
+    });
+}
+
+fn dispatch_target(
+    runtime: &AgentRuntime,
+    sink: &Arc<DiagSink>,
+    ctx: &ReplyContext,
+    req: &DiagTaskRequest,
+) {
+    let request = ReachabilityProbeRequest {
+        probe_id: req.task_id.clone(),
+        host: req.target_host.clone(),
+        port: req.target_port,
+        timeout_ms: req.timeout_ms,
+    };
+    let binding = Uuid::parse_str(&req.rule_id).ok().and_then(|id| {
+        let previous = runtime.egress_predecessor(id)?;
+        let snapshot = runtime.current_snapshot()?;
+        let route = runtime.route_decision(id)?;
+        final_egress_binding(
+            &route,
+            snapshot.egress.get(&id)?,
+            runtime.config().node_id,
+            &request,
+            Some(previous),
+        )
+        .ok()
+    });
+    let Some(binding) = binding else {
+        sink(failed_progress(
+            ctx,
+            &req.task_id,
+            "target is not the installed final egress",
+        ));
+        return;
+    };
+    let sink = sink.clone();
+    let ctx = ctx.clone();
+    let local = runtime.config().node_id.to_string();
+    let state = runtime.diag_state().clone();
+    let dns = runtime.dns().clone();
+    tokio::spawn(async move {
+        let measure = async {
+            let policy = build_egress_policy(&binding).ok()?;
+            let metrics = state.metrics_for(binding.rule_id).ok()?;
+            let scope = DiagnosticScope::bind_with_gate(
+                &binding.route,
+                &binding.ingress,
+                &local,
+                &binding.verified_peer,
+                AuthenticatedLeg::Incoming(SocketAddr::from(([0; 4], 0))),
+                state.gate(),
+                &metrics,
+            )
+            .ok()?;
+            scope.reachability(&request, &policy, &dns).await.ok()
+        }
+        .await;
+        let Some(probe) = measure else {
+            sink(failed_progress(
+                &ctx,
+                &request.probe_id,
+                "final egress policy or cooldown denied",
+            ));
+            return;
+        };
+        let reachable = probe.result.reachable;
+        let segment = relvo_proto::v1::DiagSegmentResult {
+            from_node_id: local,
+            to_label: format!("{}:{}", request.host, request.port),
+            latency_ms: probe.result.latency_ms,
+            packet_loss_pct: if reachable { 0.0 } else { 100.0 },
+            reachable,
+            error_message: probe.result.error_message,
+            dns_ms: probe
+                .dns_elapsed
+                .map(|elapsed| elapsed.as_secs_f64() * 1000.0),
+            ..Default::default()
+        };
+        sink(ctx.envelope(Payload::DiagProgressEvent(DiagProgressEvent {
+            task_id: request.probe_id,
+            seq: 1,
+            completed: true,
+            stage_state: DiagStage::Completed as i32,
+            segments: vec![segment],
+            ..Default::default()
+        })));
     });
 }
 
@@ -92,18 +187,14 @@ struct FinalEgressBinding {
     verified_peer: String,
 }
 
-/// Resolve `(route, egress, ingress, verified_peer)` for a probe
-/// whose target matches the route target and whose route ends at
-/// `local`. For
-/// multi-hop final egress the ingress is the rule-id placeholder
-/// (predecessor derived from the route itself); single-hop final
-/// egress needs the true registered ingress, which the supervisor
-/// cannot read — fail closed rather than guess a verified peer.
+/// Resolve a target only from an installed, signed final egress. A local
+/// one-hop projection obtains its predecessor from the same assignment.
 fn final_egress_binding(
     route: &RouteDecision,
     egress_rule: &EgressRulePolicy,
     local: Uuid,
     req: &ReachabilityProbeRequest,
+    predecessor: Option<Uuid>,
 ) -> Result<FinalEgressBinding, &'static str> {
     let target = route
         .target
@@ -112,18 +203,20 @@ fn final_egress_binding(
     if target.host != req.host || u32::from(target.port) != req.port {
         return Err("probe target does not match snapshot route target");
     }
-    if route.hops.len() < 2 {
-        return Err("single-hop final egress ingress unknown on control channel");
+    if route.hops.len() != 1 {
+        return Err("missing local signed egress projection");
     }
     if route.hops.last().is_none_or(|hop| hop.node_id != local) {
         return Err("local node is not the final egress for this route");
     }
-    let predecessor = route.hops[route.hops.len() - 2].node_id;
+    let predecessor = predecessor
+        .filter(|id| *id != local && !id.is_nil())
+        .ok_or("unknown signed predecessor")?;
     Ok(FinalEgressBinding {
         rule_id: route.rule_id,
         route: route.clone(),
         egress_rule: egress_rule.clone(),
-        ingress: route.rule_id.to_string(),
+        ingress: predecessor.to_string(),
         verified_peer: predecessor.to_string(),
     })
 }
@@ -186,7 +279,13 @@ pub(super) fn dispatch_reachability(
             let Some(route) = runtime.route_decision(*rule_id) else {
                 continue;
             };
-            match final_egress_binding(&route, egress_rule, local, req) {
+            match final_egress_binding(
+                &route,
+                egress_rule,
+                local,
+                req,
+                runtime.egress_predecessor(*rule_id),
+            ) {
                 Ok(binding) => {
                     found = Some(binding);
                     break;
@@ -268,7 +367,58 @@ pub(super) fn dispatch_reachability(
     });
 }
 
-/// `RingLogRequest` → snapshot from the global tracing ring buffer,
+fn failure_code(message: &'static str) -> &'static str {
+    if relvo_proto::rule_failure::valid(message) {
+        return message;
+    }
+    match message {
+        "TCP forwarding failed" => "tcp",
+        "UDP tunnel first packet blocked" => "policy",
+        "UDP tunnel route failed" | "UDP tunnel requires hops" => "no_route",
+        "UDP tunnel dial failed" | "UdpMux path failed" => "transport",
+        "UDP listener stopped" | "UDP listener failed" => "listener",
+        text if text.starts_with("TCP accept failed") => "listener",
+        text if text.contains("quota")
+            || text.contains("capacity")
+            || text.contains("queue full") =>
+        {
+            "limit"
+        }
+        text if text.contains("expired") => "timeout",
+        text if text.starts_with("UDP ") || text.starts_with("UdpMux ") => "udp",
+        _ => "unknown",
+    }
+}
+
+fn rule_records(
+    registry: &crate::telemetry::RuleMetricsRegistry,
+    id: Uuid,
+    since: Option<i64>,
+    max: usize,
+) -> Vec<ring::RingLogRecord> {
+    // Never allocate or resurrect rule metrics based on a diagnostic query.
+    let Some(metrics) = registry.get(id) else {
+        return Vec::new();
+    };
+    let failures = metrics.recent_failures();
+    let mut records: Vec<_> = failures
+        .into_iter()
+        .rev()
+        .filter(|(at, _)| since.is_none_or(|from| *at >= from))
+        .take(if max == 0 { usize::MAX } else { max })
+        .map(|(timestamp_unix, label)| ring::RingLogRecord {
+            timestamp_unix,
+            route_id: Some(id),
+            level: tracing::Level::ERROR,
+            target: relvo_proto::rule_failure::TARGET.to_owned(),
+            message: failure_code(label).to_owned(),
+        })
+        .collect();
+    records.reverse();
+    records
+}
+
+/// `RingLogRequest` → a route-scoped failure ring or the node tracing ring,
 /// replied with request correlation. Node id in the snapshot is
 /// this node's snapshot identity, never the wire-requested id.
 pub(super) fn dispatch_ring_log(
@@ -287,7 +437,13 @@ pub(super) fn dispatch_ring_log(
         _ => None,
     };
     let max = usize::try_from(req.max_entries).unwrap_or(usize::MAX);
-    let records = ring::global().entries_since(req.since_unix, min_level, max);
+    let Ok(route_id) = req.route_id.as_deref().map(Uuid::parse_str).transpose() else {
+        return;
+    };
+    let records = match route_id {
+        Some(id) => rule_records(runtime.registry(), id, req.since_unix, max),
+        None => ring::global().entries_since(req.since_unix, min_level, max),
+    };
     let entries: Vec<RingLogEntry> = records
         .into_iter()
         .map(|record| {
@@ -300,6 +456,7 @@ pub(super) fn dispatch_ring_log(
             };
             RingLogEntry {
                 timestamp_unix: record.timestamp_unix,
+                route_id: record.route_id.map(|id| id.to_string()),
                 target: record.target,
                 message: record.message,
                 log_level: log_level as i32,
@@ -332,6 +489,18 @@ mod tests {
     use super::*;
     use crate::diag::jobs::dialer_for_registry;
     use crate::diag::{DiagJobs, DiagState};
+
+    #[test]
+    fn rule_ring_uses_only_enrolled_counters_and_static_reasons() {
+        let registry = crate::telemetry::RuleMetricsRegistry::default();
+        let id = Uuid::new_v4();
+        assert_eq!(rule_records(&registry, id, None, 1).len(), 0);
+        assert_eq!(registry.rule_ids().len(), 0);
+        assert_eq!(failure_code("DNS sensitive target"), "unknown");
+        assert_eq!(failure_code("UDP tunnel dial failed"), "transport");
+        assert_eq!(failure_code("UDP tunnel queue quota reached"), "limit");
+        assert_eq!(failure_code("address_in_use"), "address_in_use");
+    }
 
     fn uuid(n: u128) -> Uuid {
         Uuid::from_u128(n)
@@ -385,22 +554,25 @@ mod tests {
     }
 
     #[test]
-    fn binding_rejects_single_hop_and_non_final_egress() {
+    fn binding_requires_a_signed_predecessor_exact_target_and_final_hop() {
         let local = uuid(0x1002);
+        let previous = Some(uuid(0x1001));
         let single = route("127.0.0.1", 443, vec![local]);
+        let request = probe("127.0.0.1", 443);
+        let rule = egress_rule();
+        let bind = |r: &RouteDecision, peer| final_egress_binding(r, &rule, local, &request, peer);
+        assert!(bind(&single, None).is_err());
+        assert!(bind(&single, Some(local)).is_err());
+        assert!(bind(&single, previous).is_ok());
+        assert!(bind(&route("127.0.0.1", 443, vec![uuid(0x1004)]), previous).is_err());
         assert!(
-            final_egress_binding(&single, &egress_rule(), local, &probe("127.0.0.1", 443)).is_err()
+            bind(
+                &route("127.0.0.1", 443, vec![uuid(0x1001), local]),
+                previous
+            )
+            .is_err()
         );
-        let not_final = route("127.0.0.1", 443, vec![uuid(0x1001), uuid(0x1003)]);
-        assert!(
-            final_egress_binding(&not_final, &egress_rule(), local, &probe("127.0.0.1", 443))
-                .is_err()
-        );
-        let mismatch = route("127.0.0.1", 443, vec![uuid(0x1001), local]);
-        assert!(
-            final_egress_binding(&mismatch, &egress_rule(), local, &probe("127.0.0.1", 8443))
-                .is_err()
-        );
+        assert!(bind(&route("127.0.0.1", 444, vec![local]), previous).is_err());
     }
 
     #[tokio::test]
@@ -419,9 +591,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind((host_ip, 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let local = uuid(0x1002);
-        let route = route(&host, port, vec![uuid(0x1001), local]);
-        let binding =
-            final_egress_binding(&route, &egress_rule(), local, &probe(&host, port)).unwrap();
+        let route = route(&host, port, vec![local]);
+        let binding = final_egress_binding(
+            &route,
+            &egress_rule(),
+            local,
+            &probe(&host, port),
+            Some(uuid(0x1001)),
+        )
+        .unwrap();
         let policy = build_egress_policy(&binding).unwrap();
         let gate = Arc::new(DiagnosticGate::with_cooldown(Duration::ZERO));
         let state = Arc::new(DiagState::with_gate(gate.clone()));

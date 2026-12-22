@@ -88,8 +88,8 @@ beforeEach(() => {
 const PUBLIC_STATUS = {
   generated_at: '2026-01-01T00:00:00.000Z',
   node_counts: { total: 2, online: 1, offline: 1, drain: 0, paused_quota: 0 },
-  route_counts: { total: 3, active: 2, suspended: 1, expired_suspended: 0, quota_exceeded: 0, suspended_pro: 0 },
-  sync_counts: { total: 4, synced: 3, pending: 1, failed: 0 },
+  route_counts: { total: 3, active: 2, suspended: 1, expired_suspended: 0, quota_exceeded: 0, suspended_extension: 0 },
+  sync_counts: { received: 0, bound: 0, total: 4, synced: 3, pending: 1, failed: 0 },
   nodes: [{ name: 'edge-1', status: 'online', updated_at: '2026-01-01T00:00:00.000Z' }],
 };
 
@@ -132,7 +132,7 @@ describe('status wire calls', () => {
     wire.handler = () => envelope({});
     await deleteAnnouncement('a1');
     expect(wire.calls).toEqual([{ method: 'DELETE', url: '/api/v1/announcements/a1' }]);
-    wire.handler = () => ({ error: { code: 'UNAUTHORIZED', message: 'x', params: {}, request_id: 'r1' }, status: 401 });
+    wire.handler = () => ({ error: { code: 'UNAUTHORIZED', message: 'x', details: {}, request_id: 'r1' }, status: 401 });
     const failure = await fetchPublicStatus().catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(ApiClientError);
     expect(failure).toMatchObject({ code: 'UNAUTHORIZED', status: 401, requestId: 'r1' });
@@ -219,7 +219,7 @@ describe('batch operation receipts', () => {
   } satisfies BatchOpsRequest;
   const first = { index: 0, route_id: 'route-a', ok: true };
   const failed = { index: 1, route_id: 'route-b', ok: false };
-  const error = { code: 'FORBIDDEN', message: 'synthetic detail', params: {}, request_id: 'req-fixture' };
+  const error = { code: 'FORBIDDEN', message: 'synthetic detail', details: {}, request_id: 'req-fixture' };
   const mixed = { mode: sent.mode, op: sent.op, results: [first, { ...failed, error }] };
 
   it('validates the submitted IDs in first-seen order, even when response rows are reordered', () => {
@@ -253,7 +253,7 @@ describe('batch operation receipts', () => {
     ['nonboolean success', { ...mixed, results: [first, { ...failed, ok: 'false' }] }],
     ['different mode', { ...mixed, mode: 'atomic' }],
     ['different operation', { ...mixed, op: 'suspend' }],
-    ['malformed error', { ...mixed, results: [first, { ...failed, error: { ...error, params: { field: 42 } } }] }],
+    ['malformed error', { ...mixed, results: [first, { ...failed, error: { ...error, details: { field: 42 } } }] }],
     ['contradictory success and error', { ...mixed, results: [first, { ...failed, ok: true, error }] }],
   ] as const)('keeps %s receipts unconfirmed', (_name, payload) => {
     expect(verifyBatchReceipt(payload, sent)).toEqual({ kind: 'unknown' });

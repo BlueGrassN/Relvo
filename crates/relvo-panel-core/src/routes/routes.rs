@@ -1,5 +1,5 @@
 //! Route HTTP handlers: `/api/v1/routes` CRUD, batch,
-//! lifecycle/traffic actions, by-ref lookup, node-status query.
+//! lifecycle/traffic actions and node-status queries.
 //! Responses use the frozen `ApiResponse` envelope; errors are the
 //! frozen `ApiError` (`409` port conflict, `402` cap exceeded,
 //! `400` validation). Auth: an `AuthSubject` extension (inserted by
@@ -19,7 +19,7 @@ use crate::dto::route::{
     RouteCreateRequest, RouteExtendRequest, RouteResponse, RouteUpdateRequest, TrafficAdjustRequest,
 };
 use crate::error::ApiError;
-use crate::services::route::RouteService;
+use crate::services::route::{RouteFilter, RouteService};
 use crate::state::AppState;
 
 mod batch;
@@ -59,10 +59,12 @@ struct RouteListQuery {
     per_page: Option<u32>,
     q: Option<String>,
     sort: Option<String>,
+    protocol: Option<crate::dto::enums::Protocol>,
+    lifecycle_state: Option<crate::dto::enums::RouteLifecycleState>,
 }
 
 impl RouteListQuery {
-    fn into_parts(self) -> (Option<Uuid>, PageQuery) {
+    fn into_parts(self) -> (Option<Uuid>, PageQuery, RouteFilter) {
         (
             self.workspace_id,
             PageQuery {
@@ -71,14 +73,12 @@ impl RouteListQuery {
                 q: self.q,
                 sort: self.sort,
             },
+            RouteFilter {
+                protocol: self.protocol,
+                lifecycle_state: self.lifecycle_state,
+            },
         )
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct ByRefQuery {
-    #[serde(default)]
-    workspace_id: Option<Uuid>,
 }
 
 async fn authorize(
@@ -102,10 +102,16 @@ async fn list_routes(
     Subject(subject): Subject,
     Query(query): Query<RouteListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (workspace_id, page) = query.into_parts();
+    let (workspace_id, page, filter) = query.into_parts();
     let service = RouteService::from_state(&state);
     let (items, total) = service
-        .list_authorized(state.authorizer.as_ref(), &subject, workspace_id, &page)
+        .list_authorized(
+            state.authorizer.as_ref(),
+            &subject,
+            workspace_id,
+            &page,
+            filter,
+        )
         .await?;
     let body = PageResponse::new(
         items,
@@ -114,6 +120,30 @@ async fn list_routes(
         page.effective_per_page(),
     );
     Ok(ok(body).into_response())
+}
+
+async fn preview_create(
+    State(state): State<AppState>,
+    Subject(subject): Subject,
+    Json(body): Json<RouteCreateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let service = RouteService::from_state(&state);
+    Ok(ok(service
+        .preview_create(state.authorizer.as_ref(), &subject, &body)
+        .await?))
+}
+
+async fn preview_update(
+    State(state): State<AppState>,
+    Subject(subject): Subject,
+    Path(id): Path<Uuid>,
+    Json(body): Json<RouteUpdateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    load_authorized(&state, &subject, id, AuthAction::Update).await?;
+    let service = RouteService::from_state(&state);
+    Ok(ok(service
+        .preview_update(state.authorizer.as_ref(), &subject, id, &body)
+        .await?))
 }
 
 async fn create_route(
@@ -136,21 +166,6 @@ async fn get_route(
     let service = RouteService::from_state(&state);
     let route = service.get(id).await?;
     authorize(&state, &subject, AuthAction::Read, Some(route.workspace_id)).await?;
-    Ok(ok(route).into_response())
-}
-
-async fn get_by_ref(
-    State(state): State<AppState>,
-    Subject(subject): Subject,
-    Path(external_ref): Path<String>,
-    Query(query): Query<ByRefQuery>,
-) -> Result<impl IntoResponse, ApiError> {
-    let workspace_id = query
-        .workspace_id
-        .ok_or_else(|| ApiError::bad_request("workspace_id query parameter is required"))?;
-    authorize(&state, &subject, AuthAction::Read, Some(workspace_id)).await?;
-    let service = RouteService::from_state(&state);
-    let route = service.get_by_ref(workspace_id, &external_ref).await?;
     Ok(ok(route).into_response())
 }
 
@@ -255,12 +270,16 @@ pub fn router() -> Router<AppState> {
             axum::routing::get(list_routes).post(create_route),
         )
         .route(
-            "/api/v1/routes/batch",
-            axum::routing::post(batch::batch_routes),
+            "/api/v1/routes/preview",
+            axum::routing::post(preview_create),
         )
         .route(
-            "/api/v1/routes/by-ref/{external_ref}",
-            axum::routing::get(get_by_ref),
+            "/api/v1/routes/{id}/preview",
+            axum::routing::post(preview_update),
+        )
+        .route(
+            "/api/v1/routes/batch",
+            axum::routing::post(batch::batch_routes),
         )
         .route(
             "/api/v1/routes/{id}",

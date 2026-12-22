@@ -73,7 +73,7 @@ interface ReceiptItem {
   readonly key: string;
 }
 
-type ImportReceipt =
+export type ImportReceipt =
   | { submission: ImportSubmission; status: 'received'; items: readonly ReceiptItem[] }
   | { submission: ImportSubmission; status: 'unconfirmed'; reason: 'request' | 'response' };
 
@@ -97,7 +97,7 @@ interface ImportOperations {
 // Only keys whose copy is safe for a surfaced item receipt. Never use response params or messages.
 const ITEM_ERROR_CODES = new Set([
   'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'BAD_REQUEST', 'CONFLICT', 'RATE_LIMITED',
-  'LOOP_DETECTED', 'QUOTA_EXCEEDED', 'SSRF_BLOCKED', 'PRO_FEATURE_REQUIRED', 'INTERNAL_ERROR',
+  'LOOP_DETECTED', 'QUOTA_EXCEEDED', 'SSRF_BLOCKED', 'INTERNAL_ERROR',
 ]);
 
 function receiptItems(
@@ -270,7 +270,8 @@ export function createImportPreviewController(operations: ImportOperations) {
     publish({ preview: { ...preview, templateConfirmed: checked } });
   };
 
-  const runCommit = async () => {
+  const runCommit = async (expected = state.preview) => {
+    if (expected !== state.preview) return;
     const outcome = previewForCommit(state);
     if (!outcome) return;
     const { mode, generation } = state;

@@ -46,6 +46,8 @@ use uuid::Uuid;
 
 #[path = "security/alert_channels.rs"]
 mod alert_channels;
+#[path = "security/alert_probe.rs"]
+mod alert_probe;
 #[path = "security/registration_atomic.rs"]
 mod registration_atomic;
 
@@ -950,7 +952,7 @@ async fn fake_alert_server(expected: usize) -> (SocketAddr, Arc<std::sync::Mutex
                 .expect("sink")
                 .push(String::from_utf8_lossy(&buf).into_owned());
             let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\nconnection: close\r\n\r\n{\"ok\":true}")
                 .await;
             let _ = stream.shutdown().await;
         }
@@ -1077,7 +1079,10 @@ async fn alerts_webhook_telegram_loopback_capture_and_smtp_rejection() {
         event_id: Uuid::new_v4(),
         event_type: "quota_exceeded".to_owned(),
         actor_id: None,
-        payload: serde_json::json!({"route_id": "r-1"}),
+        payload: serde_json::json!({
+            "route_id": Uuid::new_v4(), "traffic_used_bytes": 100,
+            "traffic_limit_bytes": 100, "grant_exhausted": true,
+        }),
         occurred_at_unix: 123,
     };
     assert!(alert_event_from_panel(&panel).is_some());
@@ -1473,4 +1478,106 @@ async fn unlock_clear_side_effects_are_tier_specific() {
         .check(b, shared)
         .await
         .expect("b per-email rows gone via ip clear");
+}
+
+#[test]
+fn operational_alerts_only_forward_valid_failure_fields() {
+    use relvo_proto::v1::SyncState;
+    let node = Uuid::new_v4();
+    let route = Uuid::new_v4();
+    let mut event = PanelEvent {
+        event_id: Uuid::new_v4(),
+        event_type: "route.status".to_owned(),
+        actor_id: None,
+        payload: serde_json::json!({
+            "node_id":node, "route_id":route, "version": 42,
+            "sync_state": SyncState::Applied as i32,
+            "error_code":"SECRET", "url":"https://SECRET.invalid",
+        }),
+        occurred_at_unix: 123,
+    };
+    assert!(alert_event_from_panel(&event).is_none());
+    event.payload["sync_state"] = serde_json::json!(SyncState::Failed as i32);
+    let alert = alert_event_from_panel(&event).expect("report failure");
+    assert!(alert.message.contains(&route.to_string()));
+    assert!(alert.message.contains(&node.to_string()));
+    assert!(!alert.message.contains("SECRET"));
+    event.payload["node_id"] = serde_json::json!("SECRET");
+    assert!(alert_event_from_panel(&event).is_none());
+    event.event_type = "node_offline".to_owned();
+    assert!(alert_event_from_panel(&event).is_none());
+    event.payload["node_id"] = serde_json::json!(node);
+    let alert = alert_event_from_panel(&event).expect("offline");
+    assert!(!alert.message.contains("SECRET"));
+    event.event_type = "routes_expired".to_owned();
+    assert!(alert_event_from_panel(&event).is_none());
+    event.payload["count"] = serde_json::json!(2);
+    assert_eq!(
+        alert_event_from_panel(&event).expect("expired").message,
+        "routes_expired\ncount=2"
+    );
+}
+
+#[test]
+fn quota_alerts_only_forward_documented_identifiers_counts_and_actions() {
+    let node = Uuid::new_v4();
+    let route = Uuid::new_v4();
+    let mut event = PanelEvent {
+        event_id: Uuid::new_v4(),
+        event_type: String::new(),
+        actor_id: None,
+        payload: serde_json::json!({
+            "node_id": node, "action": "drain", "counted_quota_bytes": "18446744073709551616",
+            "monthly_traffic_limit_bytes": 5000, "unrelated": "SECRET",
+        }),
+        occurred_at_unix: 123,
+    };
+    for kind in ["node_quota_alert", "node_quota_no_new", "node_quota_fused"] {
+        event.event_type = kind.to_owned();
+        let alert = alert_event_from_panel(&event).expect("monthly alert");
+        assert!(alert.message.contains(&node.to_string()));
+        assert!(alert.message.contains("18446744073709551616"));
+        assert!(!alert.message.contains("SECRET"));
+    }
+    event.payload["counted_quota_bytes"] = serde_json::json!("SECRET");
+    assert!(alert_event_from_panel(&event).is_none());
+    event.payload = serde_json::json!({
+        "route_id": route, "traffic_used_bytes": 1000, "traffic_limit_bytes": 999,
+        "cutoff_mode": "graceful_drain", "overrun_bytes": 1, "grant_exhausted": true,
+        "traffic_alert_pct": 80, "unrelated": "SECRET",
+    });
+    for kind in ["quota_alert", "quota_exceeded", "route_reactivated"] {
+        event.event_type = kind.to_owned();
+        let alert = alert_event_from_panel(&event).expect("rule alert");
+        assert!(alert.message.contains(&route.to_string()));
+        assert!(!alert.message.contains("SECRET"));
+    }
+    event.payload["route_id"] = serde_json::json!("SECRET");
+    assert!(alert_event_from_panel(&event).is_none());
+}
+
+#[tokio::test]
+async fn settings_roll_back_when_audit_append_fails() {
+    let fx = fixture().await;
+    let admin = bootstrap_admin(&fx, "admin@example.com", &"b".repeat(48)).await;
+    let settings = SecuritySettingsService::new(fx.db.clone());
+    let original = settings.get().await.expect("default settings");
+    fx.db.execute_unprepared("CREATE TRIGGER deny_setting_event BEFORE INSERT ON security_event WHEN NEW.action = 'security.settings_updated' BEGIN SELECT RAISE(ABORT,'test'); END").await.expect("inject audit failure");
+    let patch = SecuritySettingsPatch {
+        registration_mode: Some(RegistrationMode::InviteOnly),
+        invite_ttl_hours: Some(48),
+        ..Default::default()
+    };
+    assert!(settings.update(&admin, None, &patch).await.is_err());
+    assert_eq!(settings.get().await.expect("unchanged settings"), original);
+    let row = fx
+        .db
+        .query_one_raw(Statement::from_string(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT COUNT(*) AS n FROM security_event WHERE action='registration.mode_changed'",
+        ))
+        .await
+        .expect("count mode changes")
+        .expect("row");
+    assert_eq!(row.try_get::<i64>("", "n").expect("event count"), 0);
 }

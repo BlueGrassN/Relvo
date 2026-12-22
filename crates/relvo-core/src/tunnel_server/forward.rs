@@ -21,15 +21,15 @@ use relvo_sys_io::{
     IdleWindow, PipePool, RelayDirection,
     splice::{RelayOptions, splice_bidirectional_tcp_with_options},
 };
-use relvo_transport::frame::FrameCmd;
-use relvo_transport::proxy_proto::{encode_ppv2, wrap_udp_ppv2};
+use relvo_transport::frame::{FLAG_PROXY_PROTO, FrameCmd, RvFrameHeader, proxy::Origin};
+use relvo_transport::proxy_proto::{encode_ppv1, encode_ppv2, wire_endpoints, wrap_udp_ppv2};
 use relvo_transport::registry::TransportRegistry;
 use relvo_transport::{TransportError, TunnelEndpoint, TunnelSession};
 use tokio::io::AsyncWriteExt;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-use super::grant_budget::Lease;
+use super::FlowPermit;
 use super::{EgressPolicy, EgressSocket, TunnelStream, denied};
 use crate::CoreError;
 use crate::metrics::RuleMetrics;
@@ -59,7 +59,7 @@ pub(crate) async fn dial_hop(
     target: &TunnelEndpoint,
     node: uuid::Uuid,
 ) -> Result<Arc<dyn TunnelSession>, TransportError> {
-    if matches!(target.scheme.as_str(), "tls" | "wss") {
+    if registry.supports_native_route(&target.scheme) {
         return registry.connect_hop(target, node).await;
     }
     let session = registry.connect(target).await?;
@@ -81,49 +81,52 @@ fn elapsed_millis(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Builds the outbound Proxy Protocol prefix for one egress connection.
-/// `source` is the accepted tunnel peer socket address and
-/// `destination` is the resolved+validated target candidate socket
-/// address for this attempt — both are per-connection values supplied
-/// by the caller, never by the frame or the static policy table. The
-/// mode/command selection itself comes from `policy.rule`.
-pub(crate) fn proxy_prefix(
+/// Resolve the output format independently from the sender, before DNS or dial.
+pub(super) async fn origin(
     policy: &EgressPolicy,
+    frame: &RvFrameHeader,
+    stream: &mut TunnelStream,
+) -> Result<Option<Origin>, CoreError> {
+    use OutboundProxyProto::{Off, Unspecified, V1, V2};
+    let mode = OutboundProxyProto::try_from(policy.rule.outbound_proxy_proto)
+        .map_err(|_| denied("unsupported Proxy Protocol mode"))?;
+    let flagged = frame.flags == FLAG_PROXY_PROTO;
+    match (mode, frame.cmd) {
+        (Off | Unspecified, _) if !flagged && policy.proxy.is_none() => return Ok(None),
+        (V1 | V2, FrameCmd::TcpConnect) | (V2, FrameCmd::UdpStream | FrameCmd::UdpMux) => {}
+        _ => return Err(denied("unsupported outbound mode for command")),
+    }
+    if !flagged || policy.proxy.is_none() {
+        return Err(denied("missing or unauthorized Proxy Protocol metadata"));
+    }
+    if frame.cmd == FrameCmd::UdpMux {
+        return Ok(None); // Each admitted OPEN supplies a separate address.
+    }
+    let source = super::handshake(Origin::read(stream.io())).await??;
+    if source.v2() != (mode == V2) {
+        return Err(denied("Proxy Protocol version differs from egress policy"));
+    }
+    Ok(Some(source))
+}
+
+/// The source is informational only. The destination always comes from
+/// the validated local policy, including when the two IP families differ.
+pub(super) fn proxy_prefix(
+    origin: Option<Origin>,
     cmd: FrameCmd,
-    source: SocketAddr,
     destination: SocketAddr,
 ) -> Result<Bytes, CoreError> {
-    if !uses_proxy_v2(policy, cmd)? {
+    let Some(origin) = origin else {
         return Ok(Bytes::new());
-    }
-    match cmd {
-        FrameCmd::TcpConnect => encode_ppv2(source, destination),
-        FrameCmd::UdpStream => wrap_udp_ppv2(source, destination, &[]),
+    };
+    let (source, target) = wire_endpoints(origin.client(), destination);
+    match (cmd, origin.v2()) {
+        (FrameCmd::TcpConnect, false) => encode_ppv1(source, target),
+        (FrameCmd::TcpConnect, true) => encode_ppv2(source, target),
+        (FrameCmd::UdpStream | FrameCmd::UdpMux, true) => wrap_udp_ppv2(source, target, &[]),
         _ => return Err(denied("unsupported outbound mode for command")),
     }
     .map_err(|error| denied(error.to_string()))
-}
-
-/// Resolves and validates the outbound PP mode/command selection
-/// and the local policy opt-in, without addresses. Called before
-/// DNS resolution so metadata/mode errors fail closed with their
-/// own diagnosis instead of being masked by resolution failures;
-/// `proxy_prefix` re-resolves per candidate (cheap, pure).
-pub(crate) fn uses_proxy_v2(policy: &EgressPolicy, cmd: FrameCmd) -> Result<bool, CoreError> {
-    use OutboundProxyProto::{Auto, Off, TcpStream, UdpDgram, Unspecified};
-    let mode = OutboundProxyProto::try_from(policy.rule.outbound_proxy_proto)
-        .map_err(|_| denied("unsupported Proxy Protocol mode"))?;
-    match (mode, cmd) {
-        (Off | Unspecified, _) => return Ok(false),
-        (TcpStream | Auto, FrameCmd::TcpConnect) | (UdpDgram | Auto, FrameCmd::UdpStream) => {}
-        _ => return Err(denied("unsupported outbound mode for command")),
-    }
-    if policy.proxy.is_none() {
-        return Err(denied(
-            "no metadata: egress policy does not opt into outbound Proxy Protocol",
-        ));
-    }
-    Ok(true)
 }
 
 pub(crate) async fn dial(
@@ -151,12 +154,12 @@ pub(crate) async fn dial(
 /// Optional forwarding knobs for [`forward_connected_opts`]: idle
 /// window, establishment deadline, rate buckets, and rule metrics.
 #[derive(Default)]
-pub(super) struct ForwardOpts<'a> {
-    pub(super) lease: Option<&'a Lease>,
-    pub(crate) idle_timeout: Option<Duration>,
-    pub(crate) deadline: Option<Instant>,
-    pub(crate) rate_buckets: Option<Arc<RateBuckets>>,
-    pub(crate) metrics: Option<Arc<RuleMetrics>>,
+pub struct ForwardOpts<'a> {
+    pub permit: Option<&'a dyn FlowPermit>,
+    pub idle_timeout: Option<Duration>,
+    pub deadline: Option<Instant>,
+    pub rate_buckets: Option<Arc<RateBuckets>>,
+    pub metrics: Option<Arc<RuleMetrics>>,
 }
 /// Forwards between already-connected endpoints with an optional outbound Proxy Protocol prefix.
 pub async fn forward_connected(
@@ -168,7 +171,10 @@ pub async fn forward_connected(
     forward_connected_opts(stream, socket, prefix, splice_pool, ForwardOpts::default()).await
 }
 
-pub(super) async fn forward_connected_opts(
+/// Forward payload between admitted, connected endpoints. When a permit is
+/// present, the caller owns admission and must run the entire flow (including
+/// reservation and dialing) under its expiration guard.
+pub async fn forward_connected_opts(
     stream: TunnelStream,
     socket: EgressSocket,
     prefix: Bytes,
@@ -176,7 +182,7 @@ pub(super) async fn forward_connected_opts(
     opts: ForwardOpts<'_>,
 ) -> Result<(), CoreError> {
     let ForwardOpts {
-        lease,
+        permit: lease,
         idle_timeout,
         deadline,
         rate_buckets,
@@ -204,9 +210,12 @@ pub(super) async fn forward_connected_opts(
             let meter = Meter::new(FrameCmd::TcpConnect, metrics.as_deref());
             match (src, splice_pool, lease) {
                 (TunnelStream::Raw(src), Some(pool), None) => {
-                    let record = |_: RelayDirection, n: usize| {
+                    let record = |direction: RelayDirection, n: usize| {
                         if let Some(metrics) = &metrics {
-                            metrics.add_forwarded(n as u64);
+                            metrics.record_forwarded(
+                                matches!(direction, RelayDirection::AtoB),
+                                n as u64,
+                            );
                         }
                     };
                     let options = RelayOptions {

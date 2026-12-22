@@ -152,36 +152,15 @@ impl<R: CommandRunner, P: PrivilegeProbe, I: InitProbe> ServiceManager<R, P, I> 
             return Ok(());
         }
         self.require_root()?;
-        let exists = self.runner.run(&["id".to_owned(), spec.user.clone()])?.code == Some(0);
-        if exists {
-            return Ok(());
-        }
-        let primary = vec![
-            "useradd".to_owned(),
-            "--system".to_owned(),
-            "--no-create-home".to_owned(),
-            "--shell".to_owned(),
-            "/usr/sbin/nologin".to_owned(),
-            "-U".to_owned(),
-            spec.user.clone(),
-        ];
-        if self.runner.run(&primary)?.code == Some(0) {
-            return Ok(());
-        }
-        let fallback = vec![
-            "useradd".to_owned(),
-            "-r".to_owned(),
-            "-M".to_owned(),
-            "-s".to_owned(),
-            "/sbin/nologin".to_owned(),
-            "-g".to_owned(),
-            spec.group.clone(),
-            spec.user.clone(),
-        ];
-        if self.runner.run(&fallback)?.code == Some(0) {
-            return Ok(());
-        }
-        Err(ServiceError::CommandFailed)
+        validate_spec_name(&spec.user)?;
+        validate_spec_name(&spec.group)?;
+        relvo_sys_io::service_account::ensure(
+            &spec.user,
+            &spec.group,
+            &ServiceError::Io(std::io::ErrorKind::NotFound),
+            ServiceError::CommandFailed,
+            |argv| self.runner.run(argv).map(|out| out.code),
+        )
     }
 
     /// Keep the shared parent traversable. Each service owns only its state directory.
@@ -358,6 +337,15 @@ impl<R: CommandRunner, P: PrivilegeProbe, I: InitProbe> ServiceManager<R, P, I> 
 
     /// Restart via the supervisor (root required).
     pub fn restart(&self, spec: &ServiceSpec) -> Result<(), ServiceError> {
+        self.restart_service(spec, false)
+    }
+
+    /// Called by the watchdog only after the previous executable is restored.
+    pub(crate) fn restart_restored(&self, spec: &ServiceSpec) -> Result<(), ServiceError> {
+        self.restart_service(spec, true)
+    }
+
+    fn restart_service(&self, spec: &ServiceSpec, restored: bool) -> Result<(), ServiceError> {
         validate_spec_name(&spec.name)?;
         self.require_root()?;
         let init = self.detect()?;
@@ -367,8 +355,17 @@ impl<R: CommandRunner, P: PrivilegeProbe, I: InitProbe> ServiceManager<R, P, I> 
             init,
             &self.paths,
         );
-        self.run_checked(&argv)?;
-        Ok(())
+        match self.runner.run(&argv)?.code {
+            Some(0) => Ok(()),
+            // A crashing replacement can exhaust the unit's start burst before
+            // rollback. Reset only that unit and retry the known-good file once.
+            Some(_) if restored && init == InitSystem::Systemd => {
+                self.run_checked(&["systemctl".into(), "reset-failed".into(), spec.name.clone()])?;
+                self.run_checked(&argv)?;
+                Ok(())
+            }
+            _ => Err(ServiceError::CommandFailed),
+        }
     }
 }
 
@@ -378,3 +375,11 @@ fn ignore_missing(result: std::io::Result<()>) -> std::io::Result<()> {
         other => other,
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "account_tests.rs"]
+mod account_tests;
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod recovery_tests;

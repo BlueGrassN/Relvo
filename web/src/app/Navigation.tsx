@@ -1,3 +1,4 @@
+import { useSiteName } from './siteIdentity';
 import { useState, type SyntheticEvent } from 'react';
 import {
   Circle, LayoutGrid, LogOut, ShieldCheck, UserRound, UserRoundCog, X,
@@ -111,6 +112,7 @@ export function Navigation({ items, close, compact = false }: {
   close?: () => void;
   compact?: boolean;
 }) {
+  const siteName = useSiteName();
   const { t } = useTranslation('common');
   const { me } = useSession();
   const { viewMode } = useShellContext();
@@ -130,7 +132,7 @@ export function Navigation({ items, close, compact = false }: {
       onFocus={showTip} onBlur={clearTip} onKeyDown={event => { if (event.key === 'Escape') clearTip(); }}
       onScrollCapture={clearTip} onClick={clearTip}>
       <header>
-        <Link to={homePath(me, viewMode === 'portal')} state={{ viewMode }} onClick={close} aria-label="Relvo">
+        <Link to={homePath(me, viewMode === 'portal')} state={{ viewMode }} onClick={close} aria-label={siteName}>
           <Brand compact={compact} />
         </Link>
         {close ? (

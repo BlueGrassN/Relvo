@@ -12,8 +12,7 @@ import { apiRequest, type PageResponse } from '../../api/request';
  * active-window + tenant-scoped server-side; CRUD is admin-only).
  *
  * Generated paths cover status, announcements, batch operations and
- * `/routes/export-port-table`. The shared request adapter supplies the
- * body types that the generated operations omit.
+ * `/routes/export-port-table`.
  */
 
 /** Public status poll interval (server advertises `max-age=30`). */
@@ -35,13 +34,15 @@ export interface RouteStatusCounts {
   suspended: number;
   expired_suspended: number;
   quota_exceeded: number;
-  suspended_pro: number;
+  suspended_extension: number;
 }
 
 /** Mirror of backend `SyncStatusCounts` (`dto/ops.rs`). */
 export interface SyncStatusCounts {
   total: number;
   synced: number;
+  received: number;
+  bound: number;
   pending: number;
   failed: number;
 }

@@ -260,6 +260,46 @@ mod suite {
     }
 
     #[tokio::test]
+    async fn workspace_members_can_read_but_never_issue_or_change_their_grants() {
+        let (state, ws) = setup().await;
+        let member = app(&state, "user", Some(ws));
+        let query = format!("?workspace_id={ws}");
+        let before = list(&member, &query).await;
+        let grant = &before.items[0];
+        let path = format!("/{}", grant.id);
+        assert_eq!(get(&member, &path).await.status(), StatusCode::OK);
+        let body = json!({"workspace_id":ws,"policy_id":grant.policy_id,"total_bytes":100});
+        for (suffix, payload) in [
+            (String::new(), body),
+            (format!("{path}/adjust"), json!({"delta_bytes":1})),
+            (format!("{path}/extend"), json!({"extend_days":1})),
+            (format!("{path}/reset"), json!({})),
+        ] {
+            let req = Request::post(format!("/api/v1/quota-grants{suffix}"))
+                .header("content-type", "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            assert_eq!(
+                member.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let req = Request::delete(format!("/api/v1/quota-grants{path}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            member.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let after = list(&member, &query).await;
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
+        state.db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn grants_pagination_keeps_defaults_and_query_rejections() {
         let (state, _) = setup().await;
         let admin = app(&state, "super_admin", None);

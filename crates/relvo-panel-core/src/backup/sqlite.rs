@@ -5,17 +5,18 @@ pub(crate) use open::open_existing;
 pub(super) use open::open_existing_read_only;
 
 use super::crypto::{CONTAINER_MAGIC, StagedCa, Verified, frames, take_len_prefixed};
+use super::retirement::{self, ActivatedKeys};
 use super::{
     BACKUP_FORMAT_VERSION, BackupManifest, MAX_BUNDLE_BYTES, MAX_METADATA_LEN, atomic_write_0600,
     bad, ensure_dir_0700, epoch_from_metadata, internal, read_bounded_sync, validate_passphrase,
 };
+use crate::entity::ca_store;
 use crate::error::ApiError;
 use crate::migration::Schema;
 use crate::services::auth::sha256::hex_encode;
 use crate::services::ca::storage;
 use chrono::Utc;
 use relvo_crypto::aead;
-use relvo_crypto::ca::RootCa;
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement, TransactionTrait, Value};
 use std::path::Path;
 use uuid::Uuid;
@@ -49,7 +50,10 @@ pub(crate) async fn integrity_ok(db: &DatabaseConnection) -> Result<(), ApiError
 }
 
 /// Only accept a complete database with the exact current migration set.
-pub(crate) async fn inspect_dump(path: &Path, schema: &Schema) -> Result<Vec<String>, ApiError> {
+pub(crate) async fn inspect_dump(
+    path: &Path,
+    schema: &Schema,
+) -> Result<(Vec<String>, ca_store::Model), ApiError> {
     // A dump that cannot even be opened is an unrecognized backup,
     // not a server fault (garbage/non-SQLite payloads land here).
     let db = match open_existing_read_only(path).await {
@@ -59,8 +63,7 @@ pub(crate) async fn inspect_dump(path: &Path, schema: &Schema) -> Result<Vec<Str
     };
     let result = async {
         let migrations = inspect_open(&db, schema).await?;
-        super::retirement::require_v1_restore(&db).await?;
-        Ok::<_, ApiError>(migrations)
+        Ok::<_, ApiError>((migrations, retirement::stored(&db).await?))
     }
     .await;
     let closed = db
@@ -118,7 +121,7 @@ pub(crate) async fn vacuum_into(db: &DatabaseConnection, dest: &Path) -> Result<
     Ok(())
 }
 
-fn panel_pubkey_hex(panel_der: &[u8]) -> Result<String, ApiError> {
+pub(super) fn panel_pubkey_hex(panel_der: &[u8]) -> Result<String, ApiError> {
     let seed = storage::seed_from_pkcs8_der(panel_der)?;
     let seed_hex = relvo_crypto::Zeroizing::new(hex_encode(&seed));
     let key = relvo_crypto::ed25519::private_key_from_hex(&seed_hex)
@@ -164,31 +167,12 @@ pub(super) async fn prepare_at_epoch(
     after_commit: impl FnOnce() -> Result<(), ApiError>,
 ) -> Result<(), ApiError> {
     let staged = StagedCa::parse(&read_bounded_sync(staged_ca_path, 256 * 1024)?)?;
-    epoch_from_metadata(&staged.metadata)?;
     let master = storage::load_or_create_master_key(secret_dir)?;
-    let root_der = aead::decrypt_ca_key(&master, &staged.metadata, &staged.root_rvck1)
-        .map_err(|_| ca_fail())?;
-    RootCa::from_pem(&staged.cert_pem, &root_der).map_err(|_| ca_fail())?;
-    let panel_der = aead::decrypt_ca_key(&master, &staged.metadata, &staged.panel_rvck1)
-        .map_err(|_| ca_fail())?;
-    let panel_pubkey = panel_pubkey_hex(&panel_der)?;
     let db = open_existing(staged_db).await?;
     inspect_open(&db, schema).await?;
-    super::retirement::require_v1_restore(&db).await?;
-    let aad = ca_store_aad(new_epoch);
-    let root_wrapped = aead::encrypt_ca_key(&master, &aad, &root_der)
-        .map_err(|_| internal("CA activation wrap failed"))?;
-    let panel_wrapped = aead::encrypt_ca_key(&master, &aad, &panel_der)
-        .map_err(|_| internal("CA activation wrap failed"))?;
-    apply_activation(
-        &db,
-        new_epoch,
-        &staged.cert_pem,
-        &root_wrapped,
-        &panel_wrapped,
-        &panel_pubkey,
-    )
-    .await?;
+    let row = retirement::stored(&db).await?;
+    let keys = staged.check_row(&row, &master, Some(new_epoch))?;
+    apply_activation(&db, new_epoch, keys).await?;
     after_commit()?;
     super::activate::checkpoint_fully(&db).await?;
     integrity_ok(&db).await?;
@@ -201,10 +185,7 @@ pub(super) async fn prepare_at_epoch(
 async fn apply_activation(
     db: &DatabaseConnection,
     new_epoch: &str,
-    cert_pem: &str,
-    root_wrapped: &[u8],
-    panel_wrapped: &[u8],
-    panel_pubkey: &str,
+    keys: ActivatedKeys,
 ) -> Result<(), ApiError> {
     let now = Value::ChronoDateTimeUtc(Some(Utc::now()));
     let txn = db
@@ -220,41 +201,27 @@ async fn apply_activation(
     ))
     .await
     .map_err(|_| internal("activation transaction failed"))?;
-    txn.execute_raw(Statement::from_sql_and_values(
-        DbBackend::Sqlite,
-        "INSERT INTO ca_store (id, cluster_epoch, ca_cert_pem, ca_key_wrapped_hex, \
-         panel_pubkey_hex, panel_key_wrapped_hex, crl_version, revoked_serials_json, \
-         issued_serials_json, updated_at) VALUES (1, ?, ?, ?, ?, ?, 0, '[]', '{}', ?) \
-         ON CONFLICT(id) DO UPDATE SET cluster_epoch=excluded.cluster_epoch, \
-         ca_cert_pem=excluded.ca_cert_pem, ca_key_wrapped_hex=excluded.ca_key_wrapped_hex, \
-         panel_pubkey_hex=excluded.panel_pubkey_hex, \
-         panel_key_wrapped_hex=excluded.panel_key_wrapped_hex, updated_at=excluded.updated_at",
-        vec![
-            Value::String(Some(new_epoch.to_owned())),
-            Value::String(Some(cert_pem.to_owned())),
-            Value::String(Some(hex_encode(root_wrapped))),
-            Value::String(Some(panel_pubkey.to_owned())),
-            Value::String(Some(hex_encode(panel_wrapped))),
-            now,
-        ],
-    ))
-    .await
-    .map_err(|_| internal("activation transaction failed"))?;
+    let changed = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE ca_store SET cluster_epoch=?, ca_key_wrapped_hex=?, \
+         panel_key_wrapped_hex=?, retiring_root_pem=?, updated_at=? WHERE id=1",
+            vec![
+                Value::String(Some(new_epoch.to_owned())),
+                Value::String(Some(keys.root)),
+                Value::String(Some(keys.panel)),
+                Value::String(keys.retiring),
+                now,
+            ],
+        ))
+        .await
+        .map_err(|_| internal("activation transaction failed"))?;
+    if changed.rows_affected() != 1 {
+        return Err(ca_fail());
+    }
     txn.commit()
         .await
         .map_err(|_| internal("activation transaction failed"))
-}
-fn restore_and_check_root(
-    master: &[u8; 32],
-    pass: &[u8],
-    meta: &[u8],
-    rvca: &[u8],
-    cert: &str,
-) -> Result<Vec<u8>, ApiError> {
-    let rvck1 = aead::restore_ca_key(master, pass, meta, rvca).map_err(|_| ca_fail())?;
-    let der = aead::decrypt_ca_key(master, meta, &rvck1).map_err(|_| ca_fail())?;
-    RootCa::from_pem(cert, &der).map_err(|_| ca_fail())?;
-    Ok(rvck1)
 }
 /// Decrypt + CA-verify + temp-file sqlite inspection. Writes one
 /// uuid temp dump in `staging_dir`, always removes it, and touches
@@ -278,7 +245,7 @@ pub(crate) async fn verify_bundle(
     let epoch = epoch_from_metadata(&metadata)?;
     let plaintext = aead::decrypt_backup(passphrase, &metadata, &bytes[pos..])
         .map_err(|_| bad("backup decryption failed"))?;
-    let f = frames(&plaintext, CONTAINER_MAGIC, 5)?;
+    let f = frames(&plaintext, CONTAINER_MAGIC, 6)?;
     let manifest: BackupManifest =
         serde_json::from_slice(f[0]).map_err(|_| bad("invalid backup manifest"))?;
     let sqlite = f[1].to_vec();
@@ -291,27 +258,42 @@ pub(crate) async fn verify_bundle(
     let cert_pem = std::str::from_utf8(f[4])
         .map_err(|_| bad("invalid backup CA certificate"))?
         .to_owned();
-    let root_rvck1 = restore_and_check_root(target_master, passphrase, &metadata, f[2], &cert_pem)?;
-    let panel_rvck1 =
-        aead::restore_ca_key(target_master, passphrase, &metadata, f[3]).map_err(|_| ca_fail())?;
-    aead::decrypt_ca_key(target_master, &metadata, &panel_rvck1).map_err(|_| ca_fail())?;
+    let restore = |frame: &[u8]| {
+        aead::restore_ca_key(target_master, passphrase, &metadata, frame).map_err(|_| ca_fail())
+    };
+    let ca = StagedCa {
+        root_rvck1: restore(f[2])?,
+        panel_rvck1: restore(f[3])?,
+        retiring_rvck1: if f[5].is_empty() {
+            Vec::new()
+        } else {
+            restore(f[5])?
+        },
+        metadata,
+        cert_pem,
+    };
     ensure_dir_0700(staging_dir)?;
     let work = super::temporary::PrivateWorkDir::new(staging_dir, "verify")?;
     let tmp = work.database();
-    let inspected = match atomic_write_0600(&tmp, &sqlite) {
-        Ok(()) => inspect_dump(&tmp, schema).await,
-        Err(e) => Err(e),
-    };
-    work.finish()?;
-    if manifest.migrations != inspected? {
+    atomic_write_0600(&tmp, &sqlite)?;
+    let (migrations, row) = inspect_dump(&tmp, schema).await?;
+    if manifest.migrations != migrations {
         return Err(bad("backup manifest mismatch"));
     }
+    ca.check_row(&row, target_master, None)?;
+    super::destinations::rewrap(
+        &tmp,
+        target_master,
+        passphrase,
+        &manifest.cluster_epoch,
+        super::destinations::Direction::Restore,
+    )
+    .await?;
+    let sqlite = super::read_bounded_async(&tmp, super::MAX_BACKUP_PLAINTEXT).await?;
+    work.finish()?;
     Ok(Verified {
         manifest,
-        metadata,
         sqlite,
-        root_rvck1,
-        panel_rvck1,
-        cert_pem,
+        ca,
     })
 }

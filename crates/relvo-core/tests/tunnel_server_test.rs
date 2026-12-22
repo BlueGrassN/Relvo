@@ -17,8 +17,8 @@ use relvo_core::{
 use relvo_proto::v1::{DnsPolicy, EgressRulePolicy, OutboundProxyProto, RouteLifecycleState};
 use relvo_sys_io::PipePool;
 use relvo_transport::frame::{
-    FLAG_HAS_GRANT, FLAG_PROXY_PROTO, FrameCmd, GrantAuth, MAX_UDP_DGRAM_LEN, NextHopSpec,
-    RvFrameHeader, read_header, read_udp_dgram, write_header, write_udp_dgram,
+    FLAG_HAS_GRANT, FLAG_PROXY_PROTO, FrameCmd, GrantAuth, MAX_UDP_DGRAM_LEN, RvFrameHeader,
+    read_header, read_udp_dgram, write_header, write_udp_dgram,
 };
 use relvo_transport::proxy_proto::{
     encode_ppv1, encode_ppv2, unwrap_udp_ppv2_endpoints, wrap_udp_ppv2,
@@ -37,64 +37,32 @@ const DEADLINE: Duration = Duration::from_secs(3);
 const RULE: Uuid = Uuid::from_u128(42);
 
 include!("tunnel_server/policy.rs");
+include!("tunnel_server/private_relay.rs");
 include!("tunnel_server/grant_policy.rs");
 include!("tunnel_server/forwarding.rs");
 
 #[tokio::test]
 async fn relay_meters_wire_bytes_when_copy_fails_mid_stream() {
     use relvo_core::metrics::RuleMetrics;
-    use socket2::SockRef;
-
     timeout(DEADLINE, async {
-        let next = TcpListener::bind(LOOPBACK).await.unwrap();
-        let hop = NextHopSpec {
-            next_node_id: Uuid::nil(),
-            scheme_code: 1,
-            endpoint: next.local_addr().unwrap().to_string(),
-            via_endpoint: None,
-        };
+        let mut fixture = PrivateRelay::new().await;
         let metrics = Arc::new(RuleMetrics::default());
         let resolver: Arc<dyn Fn(Uuid) -> Arc<RuleMetrics> + Send + Sync> = Arc::new({
             let metrics = metrics.clone();
             move |_| metrics.clone()
         });
-        let mut transports = TransportRegistry::new();
-        transports.register(Arc::new(RawTransportModule));
-        let server = TunnelServerModule::new(
-            transports,
-            DnsResolver::new().unwrap(),
-            Arc::new(Policy {
-                relay: Some(approved_hop(&hop)),
-                ..Default::default()
-            }),
-            None,
-        )
-        .with_metrics_for(Some(resolver));
-        let listener = server.listen(&listener_config()).await.unwrap();
-        let addr = registered_addr(&listener);
-        let handler = tokio::spawn(async move { server.accept(&listener).await });
-        let mut frame = header("127.0.0.1:443");
-        frame.hop_ttl = 2;
-        frame.remaining_hops.push(hop);
-        let mut client = TcpStream::connect(addr).await.unwrap();
-        write_header(&mut client, &frame).await.unwrap();
+        fixture.server = fixture.server.with_metrics_for(Some(resolver));
+        let (mut client, mut downstream, handler) = fixture.connect("127.0.0.1:443").await;
         client.write_all(b"request-bytes").await.unwrap();
-
-        let (mut downstream, _) = next.accept().await.unwrap();
-        let forwarded = read_header(&mut downstream).await.unwrap();
-        assert_eq!(forwarded.cmd, FrameCmd::TcpConnect);
         let mut request = [0u8; 13];
         downstream.read_exact(&mut request).await.unwrap();
         assert_eq!(&request, b"request-bytes");
 
         assert_eq!(metrics.wire_totals(), (13, 13));
-        // A reset must not re-credit data or count pending reads.
-        SockRef::from(&downstream)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
+        // A TLS stream dropped without close_notify is a failed copy.
         drop(downstream);
 
-        let error = handler.await.unwrap().unwrap().await.unwrap().unwrap_err();
+        let error = handler.await.unwrap().unwrap_err();
         assert!(matches!(error, CoreError::Io(_)), "{error:?}");
         let delta = metrics.drain_delta();
         assert_eq!((delta.wire_rx, delta.wire_tx), (13, 13));

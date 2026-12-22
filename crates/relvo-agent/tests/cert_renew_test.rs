@@ -49,6 +49,8 @@ fn test_config(state_dir: PathBuf, max_offline_secs: Option<u64>) -> AgentConfig
         },
         control_proxy: None,
         max_offline_secs,
+        websockets: relvo_agent::config::WebSockets::default(),
+        source_audit: None,
         tunnel_listens: Vec::new(),
         agent_version: None,
     }
@@ -225,3 +227,6 @@ fn effective_grace_translation_none_until_expiry_some_verbatim() {
     assert_eq!(capped.effective_grace_secs(cert_expires, now), 30);
     assert_eq!(capped.effective_grace_secs(now - 5, now), 30);
 }
+
+#[path = "cert_renew/live.rs"]
+mod live;

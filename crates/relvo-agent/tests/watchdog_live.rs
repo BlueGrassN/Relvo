@@ -70,6 +70,11 @@ struct Restore;
 
 impl RestartHook for Restore {
     fn restart(&self) -> Result<(), String> {
+        if env::var_os("RELVO_FIXTURE_DISCONNECTED").is_some() {
+            // PID 1 owns the candidate. Wait for it to release its listener
+            // once the old executable has been restored, as a manager would.
+            install::wait_file("candidate.stopped");
+        }
         let agent = run_agent().spawn().map_err(|err| err.to_string())?;
         fs::write("restored.pid", agent.id().to_string()).map_err(|err| err.to_string())?;
         // The isolated PID namespace's init process waits on this child.

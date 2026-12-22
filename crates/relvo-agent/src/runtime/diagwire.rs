@@ -1,6 +1,8 @@
 //! Session-bound diagnostic commands and signed transfers.
 
 mod control;
+mod echo;
+mod listener;
 mod session;
 pub(super) mod transfer;
 

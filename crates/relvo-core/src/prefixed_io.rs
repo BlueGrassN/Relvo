@@ -20,6 +20,14 @@ pub struct PrefixedStream<S> {
 }
 
 impl<S> PrefixedStream<S> {
+    pub(crate) fn with_prefix(inner: S, prefix: Bytes) -> Self {
+        Self {
+            inner,
+            prefix,
+            eof: false,
+        }
+    }
+
     pub(crate) fn prefix_is_empty(&self) -> bool {
         self.prefix.is_empty()
     }

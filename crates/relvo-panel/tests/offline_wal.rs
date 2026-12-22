@@ -39,7 +39,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
-const PERIOD: i64 = 1_700_000_000;
 const EPOCH: &str = "epoch-w4e17";
 
 fn now_unix() -> i64 {
@@ -129,12 +128,37 @@ fn signed_chain_full(
     role: TunnelRole,
 ) -> FullSnapshot {
     let mut assigned = chain.clone();
+    assigned.tunnel_direction = relvo_proto::v1::TunnelDirection::Forward.into();
+    let remaining = match role {
+        TunnelRole::Ingress => {
+            assigned.hops.truncate(1);
+            2
+        }
+        TunnelRole::Relay => 1,
+        TunnelRole::Egress => {
+            assigned.hops.remove(0);
+            assigned.hops[0].hop_index = 0;
+            0
+        }
+        TunnelRole::Unspecified => panic!("missing recipient"),
+    };
+    for h in &mut assigned.hops {
+        h.origin = relvo_proto::v1::NodeOrigin::Local.into();
+    }
+    assigned.pro_extensions.insert(
+        relvo_proto::stage::CAPABILITY.into(),
+        relvo_proto::stage::Stage {
+            plan: Uuid::parse_str(&chain.rule_id).unwrap().into_bytes(),
+            remaining,
+        }
+        .encode(),
+    );
     let relay = &chain.hops[0].node_id;
     let exit = &chain.hops[1].node_id;
     let (recipient_node_id, hop_index, predecessor_node_ids) = match role {
         TunnelRole::Ingress => (ingress.to_string(), None, vec![]),
         TunnelRole::Relay => (relay.clone(), Some(0), vec![ingress.to_string()]),
-        TunnelRole::Egress => (exit.clone(), Some(1), vec![relay.clone()]),
+        TunnelRole::Egress => (exit.clone(), Some(0), vec![relay.clone()]),
         TunnelRole::Unspecified => panic!("an explicit tunnel role is required"),
     };
     assigned.tunnel_assignment = Some(TunnelAssignment {
@@ -146,7 +170,10 @@ fn signed_chain_full(
     let mut full = FullSnapshot {
         cluster_epoch: EPOCH.to_owned(),
         config_version: assigned.version,
-        required_extensions: vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into()],
+        required_extensions: vec![
+            SIGNED_TUNNEL_ROLE_CAPABILITY.into(),
+            relvo_proto::stage::CAPABILITY.into(),
+        ],
         egress_policies: if role == TunnelRole::Egress {
             vec![EgressRulePolicy {
                 rule_id: assigned.rule_id.clone(),
@@ -432,6 +459,7 @@ fn wal_totals(batches: &[relvo_proto::v1::TrafficBatchReport]) -> (u64, u64, u64
 #[tokio::test]
 async fn wal_compaction_replay_and_restart_backfill_zero_deviation() {
     let dir = temp_dir("e2e17wal");
+    let period = now_unix().div_euclid(3600) * 3600 - 7200;
     let dir_path = dir.path.clone();
     let (ws, policy, group) = (uid(91), uid(92), uid(93));
     let (n_in, n_relay, n_egress, route) = (uid(94), uid(95), uid(96), uid(97));
@@ -559,7 +587,7 @@ async fn wal_compaction_replay_and_restart_backfill_zero_deviation() {
         // user_id (`billing/types.rs::from_proto`).
         user_id: uid(17_100).to_string(),
         leg_role: i32::from(leg),
-        period_hour_unix: PERIOD,
+        period_hour_unix: period,
         raw_in,
         raw_out,
         wire_rx: rx,
@@ -596,7 +624,7 @@ async fn wal_compaction_replay_and_restart_backfill_zero_deviation() {
         // other nodes each have disjoint hours and can compact losslessly.
         let step = if *node == n_in { 1 } else { 3600 };
         for (idx, (raw_in, raw_out, rx, tx)) in batches.iter().enumerate() {
-            let at = PERIOD + i64::try_from(idx).unwrap() * step;
+            let at = period + i64::try_from(idx).unwrap() * step;
             let mut delta = item(*leg, *raw_in, *raw_out, *rx, *tx);
             delta.period_hour_unix = at;
             wal.append_batch(&node.to_string(), vec![delta], at)
@@ -619,30 +647,19 @@ async fn wal_compaction_replay_and_restart_backfill_zero_deviation() {
         let original = wal.pending();
         let before = wal_totals(&original);
         let next = wal.next_seq_id();
-        let outcome = wal.compact(PERIOD + 7200).expect("wal compact");
+        let outcome = wal.compact(period + 7200).expect("wal compact");
         let retained = wal.pending();
+        assert_eq!(wal.next_seq_id(), next);
+        assert_eq!(
+            retained, original,
+            "preserve every original sample and receipt"
+        );
         if node == n_in {
-            assert_eq!(outcome.merged_batches, 0);
-            assert_eq!(outcome.new_seq_id, None);
-            assert_eq!(wal.next_seq_id(), next);
-            assert_eq!(
-                retained, original,
-                "preserve every ingress billing boundary"
-            );
+            assert_eq!(outcome.packed_slots, 0);
+            assert_eq!(wal.pending_count(), original.len());
         } else {
-            assert_eq!(outcome.merged_batches, original.len());
-            assert_eq!(outcome.merged_items, original.len());
-            assert_eq!(outcome.new_seq_id, Some(next));
-            assert_eq!(retained.len(), 1, "disjoint hours can compact");
-            assert_eq!(retained[0].seq_id, next);
-            assert_eq!(
-                retained[0].items,
-                original
-                    .into_iter()
-                    .flat_map(|r| r.items)
-                    .collect::<Vec<_>>(),
-                "each sample keeps its time and counters"
-            );
+            assert_eq!(outcome.packed_slots, original.len() - 1);
+            assert_eq!(wal.pending_count(), 1, "disjoint hours can compact");
         }
         assert_eq!(
             wal_totals(&retained),
@@ -684,26 +701,49 @@ async fn wal_compaction_replay_and_restart_backfill_zero_deviation() {
             "reconnect auth for {node}: {}",
             result.reason
         );
+        // Archive handoff requires the active, revision-checked connection.
+        // This fresh session has neither a cached generation nor a CRL.
+        agent
+            .send_envelope(&WsAgent::envelope(Payload::ResumeCheck(
+                relvo_proto::v1::ResumeCheck {
+                    protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+                    cluster_epoch: result.cluster_epoch,
+                    ..Default::default()
+                },
+            )))
+            .await;
+        assert!(matches!(
+            agent.recv_envelope(Duration::from_secs(5)).await.payload,
+            Some(Payload::FullSnapshot(_))
+        ));
+        assert!(matches!(
+            agent.recv_envelope(Duration::from_secs(5)).await.payload,
+            Some(Payload::CrlUpdate(_))
+        ));
         let pending = wal.pending();
-        assert_eq!(pending.len(), if *node == n_in { 3 } else { 1 });
-        for batch in pending {
-            assert!(wal.mark_sent(batch.seq_id).expect("mark before handoff"));
-            // Lose the first ACK. Both the three original sequences and
-            // each compacted pair must settle exactly once on retransmit.
+        assert_eq!(pending.len(), if *node == n_in { 3 } else { 2 });
+        let group = if *node == n_in { 1 } else { 2 };
+        for batch in pending.chunks(group) {
+            let seq = batch[0].seq_id;
+            assert!(wal.mark_sent(seq).expect("mark before handoff"));
+            let payload = if *node == n_in {
+                Payload::TrafficBatchReport(batch[0].clone())
+            } else {
+                Payload::TrafficPageFrame(relvo_proto::v1::TrafficPageFrame::pack(batch).unwrap())
+            };
+            // Lose the first ACK. Every original report must settle exactly once.
             for retry in [false, true] {
                 agent
-                    .send_envelope(&WsAgent::envelope(Payload::TrafficBatchReport(
-                        batch.clone(),
-                    )))
+                    .send_envelope(&WsAgent::envelope(payload.clone()))
                     .await;
                 let reply = agent.recv_envelope(Duration::from_secs(5)).await;
                 let Some(Payload::TrafficBatchAck(ack)) = reply.payload else {
                     panic!("expected TrafficBatchAck, got {:?}", reply.payload);
                 };
-                assert_eq!(ack.seq_id, batch.seq_id);
+                assert_eq!(ack.seq_id, seq);
                 assert_eq!(
                     usize::try_from(ack.accepted_items).unwrap(),
-                    batch.items.len()
+                    batch.iter().map(|r| r.items.len()).sum::<usize>()
                 );
                 if retry {
                     assert!(wal.ack(&ack).expect("wal ack"));
@@ -752,7 +792,7 @@ async fn wal_compaction_replay_and_restart_backfill_zero_deviation() {
         counted, expected_counted,
         "backfill node counted deviation = 0"
     );
-    for (node, expected) in [(n_in, 3), (n_relay, 1), (n_egress, 1)] {
+    for (node, expected) in [(n_in, 3), (n_relay, 2), (n_egress, 2)] {
         let receipts = query_i64(
             &db,
             "SELECT COUNT(*) AS v FROM traffic_batch WHERE node_id = ?",

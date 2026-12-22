@@ -1,9 +1,36 @@
 {
   "title": "Diagnostics",
+  "listener": {
+    "entry": "Ingress node",
+    "none": "No synchronized ingress was found",
+    "hint": "The signed neighbour also checks the ingress port.",
+    "loading": "Checking the ingress port…",
+    "failed": "No verified ingress result. Check that the rule has synchronized.",
+    "bound": "Local port is listening",
+    "unbound": "Local port is not listening",
+    "reachable": "Reachable from the adjacent node · {{ms}} ms",
+    "blocked": "Unreachable from the adjacent node",
+    "filter": "Check the public ingress address, security group and firewall rules."
+  },
   "tcping": {
     "start": "Test rule connection"
   },
   "throughput": {
+    "scope": "Measurement scope",
+    "whole": "End-to-end path",
+    "edge": "Adjacent hop",
+    "fullPath": "Only complete paths with every node synchronized on the same rule appear. The test runs from ingress to exit through the tunnels, without contacting the service target.",
+    "destination": "Receiver or signed rule",
+    "signed": "Signed rule {{id}}",
+    "via": "This hop uses a third-party relay and supports only TCP measurements.",
+    "protocol": "Test traffic",
+    "streams": "Parallel streams",
+    "limit": "Maximum total bytes",
+    "rate": "Bandwidth limit (bit/s, optional)",
+    "limits": "Use 1,024–268,435,456 bytes and, if specified, 8,192–10,000,000,000 bit/s.",
+    "volume": "{{bytes}} bytes transferred",
+    "packets": "{{sent}} packets sent · {{received}} received",
+    "quality": "{{loss}}% loss · {{jitter}} ms jitter",
     "start": "Start speed test",
     "running": "Measuring…",
     "available": "Only online neighbours with synchronized rules are shown.",
@@ -16,7 +43,7 @@
     "loading": "Checking available connections…",
     "loadError": "Could not load nodes and rules. Refresh and try again.",
     "noPath": "No connections available to test",
-    "prepare": "Create a forwarding rule with a TLS or WSS tunnel. Wait for adjacent nodes to come online and sync the rule.",
+    "prepare": "Create a forwarding rule with a TLS, WSS or CDN-WSS tunnel. Wait for adjacent nodes to come online and sync the rule.",
     "rules": "View forwarding rules",
     "stale": "This connection has changed. Refresh and select the nodes again.",
     "confirmed": "Calculated from confirmed payload bytes and actual elapsed time.",
@@ -25,6 +52,7 @@
     "incomplete": "No complete receipt was returned. Check both connections and the tunnel listener before retrying."
   },
   "matrix": {
+    "links": "Node latency heatmap",
     "segments": "Hop Latency Matrix"
   },
   "reachability": {
@@ -69,7 +97,8 @@
     "reachable": "Reachable",
     "unreachable": "Unreachable",
     "resolvedIp": "Resolved IP",
-    "throughputMbps": "Acknowledged throughput (Mbps)",
+    "throughputMbps": "Throughput (Mbps)",
+    "step": "Segment {{n}}",
     "hopIndex": "Hop",
     "from": "From node",
     "to": "Target",
@@ -87,7 +116,7 @@
     "waiting": "Waiting for the agent…"
   },
   "guard": {
-    "adminOnlyNote": "One stream, up to 1 MiB. The test stops at the size or time limit and uses no traffic quota. Each node can run one test at a time.",
+    "adminOnlyNote": "Up to 8 TCP streams or one UDP stream, 256 MiB in total. The test stops at the size or time limit and uses no traffic quota. Each node can run one test at a time.",
     "reachabilityFromNode": "The selected node connects to the specified host and port."
   },
   "validation": {
@@ -128,7 +157,7 @@
   "loss": "{{rate}}% loss",
   "hint": {
     "segment": "Select a node and rule to measure latency and packet loss along the path.",
-    "throughput": "Choose the sender and receiver. The tunnel address and protocol are filled in automatically. The result appears after receipt confirmation.",
+    "throughput": "Choose the sender and receiver. The tunnel address and protocol are filled in automatically. The live gauge updates as samples arrive.",
     "reachability": "Check whether the selected node can connect to this host and port.",
     "ruleUnavailable": "Cannot load rules. Copy the rule ID from rule details.",
     "noRules": "No rules yet. Choose Host to check a host and port."

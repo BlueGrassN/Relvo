@@ -21,6 +21,7 @@ const report: RestoreDryRunReport = {
     app_version: 'fixture-version',
   },
   ca_verified: true,
+  requires_offline_import: false,
 };
 
 async function renderBackup(
@@ -50,7 +51,16 @@ function stageButton(markup: string): string {
   return markup.match(/<button\b[^>]*>[^<]*<\/button>/)?.[0] ?? '';
 }
 
-describe('SQLite backup restore decision', () => {
+describe('backup restore decision', () => {
+  it.each(['en', 'zh'] as const)('directs external databases to offline import in %s', async (language) => {
+    const markup = await renderBackup(language, {
+      report: { ...report, requires_offline_import: true },
+      confirmed: true,
+    });
+    expect(markup).toContain(copy[language].restore.offlineImport);
+    expect(markup).not.toContain('type="checkbox"');
+    expect(stageButton(markup)).toBe('');
+  });
   it('does not offer staging without an archive preflight report', async () => {
     const markup = await renderBackup('zh', { report: null });
     expect(markup).toContain(zh.scope.body);

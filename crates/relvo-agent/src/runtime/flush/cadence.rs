@@ -18,6 +18,7 @@ pub(crate) struct Cadence {
     last_send: Option<(u64, Instant)>,
     rules: Arc<[Uuid]>,
     urgent_until: Option<Instant>,
+    remaining_bytes: Option<u64>,
 }
 
 impl Cadence {
@@ -38,6 +39,7 @@ impl Cadence {
         if self.last_send.is_none_or(|(seq, _)| seq != ack.seq_id) {
             return;
         }
+        self.remaining_bytes = ack.remaining_bytes;
         self.rules = ack
             .accelerated_rule_ids
             .iter()
@@ -56,7 +58,10 @@ impl Cadence {
             return None;
         }
         let due = self.urgent_until.is_some_and(|until| now < until) || elapsed >= ONLINE_INTERVAL;
-        Some((self.rules.clone(), if due { 1 } else { ONLINE_BYTES }))
+        let threshold = self
+            .remaining_bytes
+            .map_or(ONLINE_BYTES, |n| (n / 4).clamp(1, ONLINE_BYTES));
+        Some((self.rules.clone(), if due { 1 } else { threshold }))
     }
 }
 
@@ -74,6 +79,8 @@ mod tests {
             accepted_items: 1,
             accelerated_rule_ids: vec![Uuid::from_u128(1).to_string()],
             quota_near_limit: false,
+            remaining_bytes: None,
+            cumulative_accounting: false,
         };
         // A replay on a fresh runtime or an ACK for an earlier send cannot
         // change the selection.
@@ -85,6 +92,10 @@ mod tests {
         ack.seq_id = 2;
         cadence.acknowledge(&ack, start);
         assert_eq!(cadence.probe(at(4)).unwrap().1, 32 * 1024 * 1024);
+        ack.remaining_bytes = Some(1024);
+        cadence.acknowledge(&ack, at(2));
+        assert_eq!(cadence.probe(at(2)).unwrap().1, 256);
+        ack.remaining_bytes = None;
         assert_eq!(cadence.probe(at(5)).unwrap().1, 1);
         assert!(cadence.probe(at(30)).is_none());
         cadence.reset_feedback();

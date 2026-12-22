@@ -197,6 +197,8 @@ fn source_policy_accepts_single_ips_and_rejects_invalid_policy() {
     assert_eq!(policy.check("192.0.2.2".parse().unwrap()), Ok(()));
     let denied = "192.0.2.7".parse().unwrap();
     assert_eq!(policy.check(denied), Err(GuardError::SourceDenied(denied)));
+    let error = policy.check(denied).unwrap_err();
+    assert!(!format!("{error} {error:?}").contains("192.0.2.7"));
     for invalid in ["192.0.2.1/33", "::ffff:192.0.2.2/129", "example.invalid"] {
         assert!(matches!(
             SourceIpPolicy::parse(&[invalid], &[]),

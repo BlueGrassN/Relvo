@@ -136,7 +136,7 @@ pub fn canonical_request(
 ) -> String {
     format!(
         "PUT\n{canonical_uri}\n\nhost:{host}\nx-amz-content-sha256:{payload_hash}\n\
-         x-amz-date:{amz_date}\nhost;x-amz-content-sha256;x-amz-date\n{payload_hash}"
+         x-amz-date:{amz_date}\n\nhost;x-amz-content-sha256;x-amz-date\n{payload_hash}"
     )
 }
 /// `SigV4` authorization header for fixed inputs. Pure (the date is

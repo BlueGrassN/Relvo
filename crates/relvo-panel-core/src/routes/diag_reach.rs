@@ -3,12 +3,15 @@
 //! Merge [`router`] into the panel router. Like `routes/nodes.rs`,
 //! it uses full `/api/v1/...` paths.
 //!
-//! ```ignore
-//! .merge(relvo_panel_core::routes::diag_reach::router(
-//!     std::sync::Arc::new(
-//!         relvo_panel_core::routes::diag_reach::HubDiagDispatcher::new(hub),
-//!     ),
-//! ))
+//! ```
+//! use std::sync::Arc;
+//! use axum::Router;
+//! use relvo_panel_core::{hub::Hub, routes::diag_reach, state::AppState};
+//!
+//! fn with_reachability(panel: Router<AppState>, hub: Arc<Hub>) -> Router<AppState> {
+//!     let dispatcher = diag_reach::HubDiagDispatcher::new(hub);
+//!     panel.merge(diag_reach::router(Arc::new(dispatcher)))
+//! }
 //! ```
 //!
 //! `POST /api/v1/nodes/{node_id}/diag-reachability` — the frozen DTO
@@ -355,7 +358,7 @@ pub fn router(dispatcher: Arc<dyn DiagDispatcher>) -> Router<AppState> {
         .layer(Extension(dispatcher))
 }
 
-async fn probe_reachability(
+pub async fn probe_reachability(
     State(state): State<AppState>,
     AuthSubjectExtractor(subject): AuthSubjectExtractor,
     Path(node_id): Path<Uuid>,

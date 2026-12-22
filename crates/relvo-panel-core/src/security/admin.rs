@@ -2,8 +2,8 @@
 //!
 //! A candidate must carry the site admin role or scope **and** still have
 //! site authority under the installed policy. Read authorization checks
-//! current authority even while a Pro license is read-only; existing route
-//! and handler write guards enforce the license for mutations.
+//! current authority even in read-only mode. Mutations also require
+//! permission from the route and handler write guards.
 //!
 //! Existing super-admin sessions lack a `sessions.admin` scope.
 //! Requiring it would lock those administrators out.

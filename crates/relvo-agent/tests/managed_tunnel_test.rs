@@ -117,7 +117,12 @@ listen_addr = "{wss}"
     }
 
     fn spawn(&self) -> Process {
+        self.spawn_with_flags(&[])
+    }
+
+    fn spawn_with_flags(&self, flags: &[&str]) -> Process {
         let child = Command::new(env!("CARGO_BIN_EXE_relvo-agent"))
+            .args(flags)
             .arg("--config")
             .arg(self.root.join("agent.toml"))
             .env("TOKIO_WORKER_THREADS", "2")
@@ -231,4 +236,57 @@ fn listeners_are_optional_and_invalid_settings_fail_closed() {
     ] {
         assert!(AgentConfig::from_toml_str(&format!("{base}{bad}")).is_err());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires scripts/test-loopback-netns.sh agent-memory"]
+fn low_memory_agent_idle_rss() {
+    assert_eq!(
+        fs::read_link("/proc/self/ns/net").unwrap().as_os_str(),
+        std::env::var_os("RELVO_TEST_NETNS").expect("isolated loopback namespace")
+    );
+    let reservation = [reserve(), reserve()];
+    let tls = reservation[0].local_addr().unwrap();
+    let wss = reservation[1].local_addr().unwrap();
+    let fixture = Fixture::new(tls, wss);
+    drop(reservation);
+    let mut process = fixture.spawn_with_flags(&["--low-memory"]);
+    let started = std::time::Instant::now();
+    // Check readiness without a data connection or a real control endpoint.
+    let listeners_ready = || {
+        let table = fs::read_to_string("/proc/net/tcp").unwrap();
+        [tls, wss].into_iter().all(|addr| {
+            let local = format!("0100007F:{:04X}", addr.port());
+            table.lines().any(|row| {
+                let mut parts = row.split_ascii_whitespace();
+                parts.nth(1) == Some(&*local) && parts.nth(1) == Some("0A")
+            })
+        })
+    };
+    while !listeners_ready() {
+        assert!(process.0.try_wait().unwrap().is_none(), "{}", fixture.log());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "listener timeout"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut samples = [0_u64; 5];
+    for sample in &mut samples {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(process.0.try_wait().unwrap().is_none(), "{}", fixture.log());
+        let status = fs::read_to_string(format!("/proc/{}/status", process.0.id())).unwrap();
+        *sample = status
+            .lines()
+            .find_map(|row| row.strip_prefix("VmRSS:"))
+            .unwrap()
+            .split_ascii_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+    }
+    eprintln!("Agent --low-memory idle VmRSS KiB, TLS+WSS listeners active: {samples:?}");
+    assert!(samples.iter().all(|n| *n > 0 && *n <= 15 * 1024));
 }

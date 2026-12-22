@@ -49,6 +49,7 @@ impl BucketState {
 /// A shared byte-rate limiter. Use one bucket for each independently paced direction.
 #[derive(Debug)]
 pub struct AtomicTokenBucket {
+    overlay: Option<(Arc<dyn crate::guard::FlowPolicy>, bool)>,
     state: Mutex<BucketState>,
     // Updated under the state lock, so concurrent rate changes publish in order.
     // Unlimited relays can skip the lock and never create a refundable debit.
@@ -151,6 +152,7 @@ impl AtomicTokenBucket {
     pub fn new(bytes_per_sec: u64, burst_bytes: usize) -> Self {
         let burst_bytes = burst_bytes.clamp(MIN_BURST_BYTES, MAX_BURST_BYTES);
         Self {
+            overlay: None,
             state: Mutex::new(BucketState {
                 bytes_per_sec,
                 burst_bytes,
@@ -167,6 +169,27 @@ impl AtomicTokenBucket {
 
     pub(crate) fn is_unlimited(&self) -> bool {
         self.unlimited.load(Ordering::Acquire)
+            && self
+                .overlay
+                .as_ref()
+                .is_none_or(|(policy, upload)| policy.unlimited(*upload))
+    }
+
+    pub(crate) fn with_policy(
+        mut self,
+        policy: Arc<dyn crate::guard::FlowPolicy>,
+        upload: bool,
+    ) -> Self {
+        self.overlay = Some((policy, upload));
+        self
+    }
+
+    pub(crate) fn uses(&self, policy: Option<&Arc<dyn crate::guard::FlowPolicy>>) -> bool {
+        match (&self.overlay, policy) {
+            (Some((old, _)), Some(next)) => Arc::ptr_eq(old, next),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Maximum block size a connection can prefetch in a single debit.
@@ -227,6 +250,15 @@ impl AtomicTokenBucket {
     /// the queue head. Used to refund unused relay reservations promptly so a
     /// slow or downgraded direction cannot starve sibling connections.
     pub fn refund(&self, bytes: usize) {
+        if bytes > 0
+            && let Some((policy, upload)) = &self.overlay
+        {
+            policy.refund(*upload, bytes);
+        }
+        self.refund_local(bytes);
+    }
+
+    fn refund_local(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
@@ -281,6 +313,29 @@ impl AtomicTokenBucket {
     }
 
     async fn acquire_block(&self, request: usize, minimum: usize) -> usize {
+        struct Pending<'a>(&'a AtomicTokenBucket, usize);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                self.0.refund_local(self.1);
+            }
+        }
+        let local = self.acquire_local(request, minimum).await;
+        let Some((policy, upload)) = &self.overlay else {
+            return local;
+        };
+        // The first reservation is refundable while the second limiter waits.
+        // A cancelled copy must not starve other flows sharing the rule.
+        let mut pending = Pending(self, local);
+        let granted = policy.debit(*upload, local, minimum == request).await;
+        assert!(
+            granted > 0 && granted <= local,
+            "invalid overlay token grant"
+        );
+        pending.1 -= granted;
+        granted
+    }
+
+    async fn acquire_local(&self, request: usize, minimum: usize) -> usize {
         let (minimum, limit) = loop {
             let observed = self.load_active(Instant::now);
             let limit = request.min(observed.burst_bytes);

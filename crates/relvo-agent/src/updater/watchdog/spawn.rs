@@ -174,8 +174,8 @@ impl SelfReexecSpawner {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn for_system_service(state: PathBuf) -> Self {
-        let mut launcher = Self::new(InitSystem::Systemd).requiring_snapshot(true);
+    pub(crate) fn for_system_service(state: PathBuf, init: InitSystem) -> Self {
+        let mut launcher = Self::new(init).requiring_snapshot(true);
         launcher.service_state = Some(state);
         launcher
     }

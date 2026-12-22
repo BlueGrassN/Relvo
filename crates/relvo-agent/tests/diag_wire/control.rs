@@ -32,7 +32,9 @@ fn sample() -> (Snapshot, ControlEnvelope, DiagThroughputPermit) {
         issued_at_unix: now,
         expires_at_unix: now + HANDSHAKE_SECS + 1,
         duration_secs: 1,
-        payload_bytes: PAYLOAD_BYTES,
+        payload_bytes: relvo_proto::diag::DEFAULT_PAYLOAD_BYTES,
+        streams: 2,
+        protocol: "tcp".into(),
         operation: DiagOperation::Prepare as i32,
         session_id: Uuid::new_v4().as_bytes().to_vec(),
         ..Default::default()
@@ -89,7 +91,16 @@ fn mismatched_generation_expiry_and_excess_cost_fail_even_with_valid_signatures(
     invalid.cluster_epoch = "other".into();
     assert!(check(&invalid).is_err());
     invalid = p.clone();
-    invalid.payload_bytes += 1;
+    invalid.streams = 9;
+    assert!(check(&invalid).is_err());
+    invalid = p.clone();
+    invalid.protocol = "udp".into();
+    assert!(check(&invalid).is_err());
+    invalid = p.clone();
+    invalid.bandwidth_bps = 1;
+    assert!(check(&invalid).is_err());
+    invalid = p.clone();
+    invalid.payload_bytes = relvo_proto::diag::MAX_PAYLOAD_BYTES + 1;
     assert!(check(&invalid).is_err());
     invalid = p.clone();
     invalid.expires_at_unix += 1;
@@ -98,4 +109,20 @@ fn mismatched_generation_expiry_and_excess_cost_fail_even_with_valid_signatures(
     invalid.issued_at_unix -= 60;
     invalid.expires_at_unix -= 60;
     assert!(check(&invalid).is_err());
+}
+
+#[test]
+fn signed_listener_and_upload_limits_are_disjoint() {
+    let (_, _, mut permit) = sample();
+    assert!(valid_limits(&permit));
+    permit.listener_ip = "198.18.0.1".into();
+    assert!(!valid_limits(&permit));
+    permit.operation = DiagOperation::Listener.into();
+    assert!(!valid_limits(&permit));
+    permit.payload_bytes = 0;
+    permit.streams = 1;
+    permit.duration_secs = 2;
+    assert!(valid_limits(&permit));
+    permit.next_node_id = Uuid::new_v4().to_string();
+    assert!(!valid_limits(&permit));
 }

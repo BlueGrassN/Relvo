@@ -1,10 +1,11 @@
-//! Opt-in RV UDP multiplexing. Frames never carry a client or target address.
+//! Opt-in RV UDP multiplexing. Only a flagged OPEN carries an origin.
 //! A truncated or malformed frame is fatal to the entire stream.
 
 use super::MAX_UDP_DGRAM_LEN;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+const HEADER: usize = 11;
 const READY: &[u8; 5] = b"RVUM\x01";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,8 +58,17 @@ pub async fn write<W: AsyncWrite + Unpin + ?Sized>(
     id: u64,
     payload: &[u8],
 ) -> io::Result<()> {
+    let mut wire = Vec::new();
+    append(&mut wire, op, id, payload)?;
+    w.write_all(&wire).await?;
+    w.flush().await
+}
+
+/// Append one complete, validated frame. A caller may flush several frames
+/// together on one authenticated stream without changing the wire format.
+pub fn append(wire: &mut Vec<u8>, op: Op, id: u64, payload: &[u8]) -> io::Result<()> {
     validate(op, id, payload.len())?;
-    let mut wire = Vec::with_capacity(11 + payload.len());
+    wire.reserve(HEADER + payload.len());
     wire.push(op as u8);
     wire.extend_from_slice(&id.to_be_bytes());
     wire.extend_from_slice(
@@ -67,18 +77,26 @@ pub async fn write<W: AsyncWrite + Unpin + ?Sized>(
             .to_be_bytes(),
     );
     wire.extend_from_slice(payload);
-    w.write_all(&wire).await?;
-    w.flush().await
+    Ok(())
+}
+
+/// Read-ahead hint only. Call `read` on the original bytes for all frame
+/// validation, including the opcode, id and payload limit.
+#[must_use]
+pub fn has_buffered_frame(data: &[u8]) -> bool {
+    data.len() >= HEADER
+        && data.len() >= HEADER + usize::from(u16::from_be_bytes([data[9], data[10]]))
 }
 
 /// A clean EOF is possible only before the first byte. The caller imposes
 /// idle and frame completion deadlines and never resumes a cancelled read.
 pub async fn read<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> io::Result<Option<Packet>> {
-    let mut first = [0];
-    if r.read(&mut first).await? == 0 {
+    let mut header = [0; HEADER];
+    let n = r.read(&mut header).await?;
+    if n == 0 {
         return Ok(None);
     }
-    let op = match first[0] {
+    let op = match header[0] {
         1 => Op::Open,
         2 => Op::Data,
         3 => Op::Reply,
@@ -86,8 +104,13 @@ pub async fn read<R: AsyncRead + Unpin + ?Sized>(r: &mut R) -> io::Result<Option
         _ => return Err(invalid("unsupported UdpMux opcode")),
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let id = r.read_u64().await?;
-        let len = usize::from(r.read_u16().await?);
+        if n < HEADER {
+            r.read_exact(&mut header[n..]).await?;
+        }
+        let mut identity = [0; 8];
+        identity.copy_from_slice(&header[1..9]);
+        let id = u64::from_be_bytes(identity);
+        let len = usize::from(u16::from_be_bytes([header[9], header[10]]));
         validate(op, id, len)?;
         let mut payload = vec![0; len];
         r.read_exact(&mut payload).await?;

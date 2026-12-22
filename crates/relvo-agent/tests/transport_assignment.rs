@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use relvo_agent::config::AgentConfig;
+use relvo_agent::config::{AgentConfig, ListenerCarrier, register_listener_schemes};
 use relvo_agent::snapshot::canonical::{delta_snapshot_hash, full_snapshot_hash};
 use relvo_agent::snapshot::verify::{
     SnapshotVerifyError, VerifyOptions, verify_delta, verify_full,
@@ -40,7 +40,7 @@ fn rule(scheme: &str) -> RuleSpec {
 
 #[test]
 fn extension_is_only_one_local_certificate_tcp_hop() {
-    for scheme in ["quic", "striped_mux"] {
+    for scheme in ["fixture_udp", "fixture_tcp"] {
         let check = |rule: &RuleSpec| validate_tunnel_assignment(rule, &INGRESS.to_string());
         assert_eq!(check(&rule(scheme)), Ok(TunnelRole::Ingress));
         for alter in [
@@ -108,7 +108,7 @@ fn signed(
 fn both_snapshot_kinds_require_the_assignment_marker_and_exact_registered_capability() {
     let key = generate_keypair().unwrap();
     let public = key.verifying_key();
-    for scheme in ["quic", "striped_mux"] {
+    for scheme in ["fixture_udp", "fixture_tcp"] {
         let enabled = VerifyOptions {
             known_extensions: [scheme.to_owned()].into(),
             ..Default::default()
@@ -149,28 +149,17 @@ fn both_snapshot_kinds_require_the_assignment_marker_and_exact_registered_capabi
 }
 
 #[test]
-fn weighted_ingress_requires_support_and_covers_both_choices_in_signed_snapshots() {
-    use relvo_proto::{
-        Message,
-        weighted::{WEIGHTED_TLS, WeightedTls},
-    };
+fn signed_ingress_policy_requires_an_explicit_capability() {
+    const KEY: &str = "relvo.test-policy.v1";
     let key = generate_keypair().unwrap();
     let public = key.verifying_key();
     let mut spec = rule("tls");
-    let alternate = Uuid::from_u128(3);
-    let mut choice = WeightedTls {
-        primary_weight: 100,
-        alternate_weight: 300,
-        alternate_node_id: alternate.to_string(),
-        alternate_server_name: node_dns_name(*alternate.as_bytes()),
-        alternate_endpoint: "alternate.example:8443".into(),
-    };
-    spec.hops[0].pro_extensions = [(WEIGHTED_TLS.into(), choice.encode_to_vec())].into();
+    spec.hops[0].pro_extensions = [(KEY.into(), vec![1, 2, 3])].into();
     let enabled = VerifyOptions {
-        known_extensions: [WEIGHTED_TLS.to_owned()].into(),
+        known_extensions: [KEY.to_owned()].into(),
         ..Default::default()
     };
-    let required = vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into(), WEIGHTED_TLS.into()];
+    let required = vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into(), KEY.into()];
     let (mut full, mut delta) = signed(&key, spec.clone(), required.clone());
     verify_full(&full, &public, &enabled, 100).unwrap();
     verify_delta(&delta, &public, &enabled, 100).unwrap();
@@ -180,7 +169,7 @@ fn weighted_ingress_requires_support_and_covers_both_choices_in_signed_snapshots
         verify_delta(&delta, &public, &legacy, 100),
     ] {
         assert!(
-            matches!(rejected, Err(SnapshotVerifyError::UnknownRequiredExtension(ref k)) if k == WEIGHTED_TLS)
+            matches!(rejected, Err(SnapshotVerifyError::UnknownRequiredExtension(ref k)) if k == KEY)
         );
     }
     let mut missing = spec.clone();
@@ -196,8 +185,7 @@ fn weighted_ingress_requires_support_and_covers_both_choices_in_signed_snapshots
         assert!(verify_full(&full, &public, &enabled, 100).is_err());
         assert!(verify_delta(&delta, &public, &enabled, 100).is_err());
     }
-    choice.alternate_weight = 1;
-    spec.hops[0].pro_extensions = [(WEIGHTED_TLS.into(), choice.encode_to_vec())].into();
+    spec.hops[0].pro_extensions.insert(KEY.into(), vec![4]);
     full.rules[0] = spec.clone();
     delta.ops[0].op = Some(Op::Rule(spec));
     assert!(verify_full(&full, &public, &enabled, 100).is_err());
@@ -215,16 +203,63 @@ fn operator_config_distinguishes_udp_carriers_from_tcp_listeners() {
             listen(second)
         ))
     };
+    assert!(config("fixture_udp", "fixture_tcp").is_err());
+    assert!(register_listener_schemes(&[("raw", ListenerCarrier::Tcp)]).is_err());
+    register_listener_schemes(&[
+        ("fixture_udp", ListenerCarrier::Udp),
+        ("fixture_tcp", ListenerCarrier::Tcp),
+    ])
+    .unwrap();
     assert_eq!(
-        config("quic", "striped_mux").unwrap().tunnel_listens.len(),
+        config("fixture_udp", "fixture_tcp")
+            .unwrap()
+            .tunnel_listens
+            .len(),
         2
     );
     for (first, second) in [
-        ("quic", "quic"),
-        ("tls", "striped_mux"),
-        ("quic", "raw"),
-        ("quic", "unknown"),
+        ("fixture_udp", "fixture_udp"),
+        ("tls", "fixture_tcp"),
+        ("fixture_udp", "raw"),
+        ("fixture_udp", "unknown"),
     ] {
         assert!(config(first, second).is_err());
+    }
+}
+
+#[test]
+fn native_plans_are_built_in_and_cannot_be_omitted_or_injected_at_hop_level() {
+    use relvo_proto::stage::{CAPABILITY, Stage};
+    let key = generate_keypair().unwrap();
+    let public = key.verifying_key();
+    let builtin = VerifyOptions::default();
+    let mut native = rule("tls");
+    native.tunnel_direction = relvo_proto::v1::TunnelDirection::Forward.into();
+    native.hops[0].pro_extensions.clear();
+    let stage = Stage {
+        plan: [1; 16],
+        remaining: 1,
+    }
+    .encode();
+    let mut valid = native.clone();
+    valid
+        .pro_extensions
+        .insert(CAPABILITY.into(), stage.clone());
+    let required = vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into(), CAPABILITY.into()];
+    let (full, delta) = signed(&key, valid.clone(), required.clone());
+    verify_full(&full, &public, &builtin, 100).unwrap();
+    verify_delta(&delta, &public, &builtin, 100).unwrap();
+    let mut injected = valid.clone();
+    injected.hops[0]
+        .pro_extensions
+        .insert(CAPABILITY.into(), stage);
+    for (invalid, extensions) in [
+        (valid, vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into()]),
+        (native, required.clone()),
+        (injected, required),
+    ] {
+        let (full, delta) = signed(&key, invalid, extensions);
+        assert!(verify_full(&full, &public, &builtin, 100).is_err());
+        assert!(verify_delta(&delta, &public, &builtin, 100).is_err());
     }
 }

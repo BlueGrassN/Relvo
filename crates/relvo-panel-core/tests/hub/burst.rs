@@ -170,10 +170,7 @@ impl Fixture {
     }
 
     async fn check(&self, synced: usize, version: u64) {
-        let rows = route_node_status::Entity::find()
-            .all(&self.db)
-            .await
-            .unwrap();
+        let rows = route_node_status::current().all(&self.db).await.unwrap();
         let acknowledged: HashSet<_> = rows
             .iter()
             .filter(|r| {
@@ -185,6 +182,20 @@ impl Fixture {
             .map(|r| r.route_id)
             .collect();
         assert_eq!(acknowledged.len(), synced);
+    }
+
+    async fn check_pending(&self, delivered: usize, version: u64) {
+        let rows = route_node_status::current().all(&self.db).await.unwrap();
+        assert!(rows.iter().all(|r| r.node_id == self.node
+            && r.state == "pending"
+            && r.last_error.is_empty()
+            && r.actual_listen_port.is_none()));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| u64::try_from(r.applied_version) == Ok(version))
+                .count(),
+            delivered
+        );
     }
 
     async fn finish(self, mut ws: Socket) {
@@ -221,6 +232,58 @@ async fn report(ws: &mut Socket, node: Uuid, rules: &[RuleSpec]) {
 }
 
 #[tokio::test]
+async fn reconnect_304_cannot_claim_a_port_before_the_new_session_binds() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let f = Fixture::new().await;
+        f.create(2).await;
+        let mut first = f.connect().await;
+        let full = f.full(resume(&mut first, 0, &[]).await, 2);
+        report(&mut first, f.node, &full.rules).await;
+        assert!(matches!(
+            resume(&mut first, full.config_version, &full.snapshot_hash).await,
+            Payload::UpToDate(_)
+        ));
+        f.check(2, full.config_version).await;
+        // Replacement without waiting for a clean disconnect.
+        let mut next = f.connect().await;
+        f.check_pending(2, full.config_version).await;
+        assert!(matches!(
+            resume(&mut next, full.config_version, &full.snapshot_hash).await,
+            Payload::UpToDate(_)
+        ));
+        f.check_pending(2, full.config_version).await;
+        drop(first);
+        report(&mut next, f.node, &full.rules[1..]).await;
+        let mut failed = status(f.node, &full.rules[0]);
+        failed.sync_state = SyncState::Failed.into();
+        failed.actual_listen_port = 0;
+        write(&mut next, Payload::RouteStatusReport(failed)).await;
+        f.full(
+            resume(&mut next, full.config_version, &full.snapshot_hash).await,
+            2,
+        );
+        f.check(1, full.config_version).await;
+        let read = || {
+            route_node_status::Entity::find_by_id((
+                Uuid::parse_str(&full.rules[0].rule_id).unwrap(),
+                f.node,
+            ))
+        };
+        let row = read().one(&f.db).await.unwrap().unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.actual_listen_port, None);
+        relvo_panel_core::hub::db::DbRouteStatusSink::reset_on_startup(&f.db)
+            .await
+            .unwrap();
+        f.check(0, full.config_version).await;
+        assert_eq!(read().one(&f.db).await.unwrap().unwrap().state, "failed");
+        f.finish(next).await;
+    })
+    .await
+    .expect("listener confirmation deadline");
+}
+
+#[tokio::test]
 async fn online_batch_reconnect_requires_actual_missing_reports_and_preserves_failures() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let f = Fixture::new().await;
@@ -232,7 +295,7 @@ async fn online_batch_reconnect_requires_actual_missing_reports_and_preserves_fa
         report(&mut ws, f.node, &full.rules[..33]).await;
         ws.close(None).await.unwrap();
         wait_until(|| !f.hub.is_connected(f.node), "closed partial WS").await;
-        f.check(33, full.config_version).await;
+        f.check_pending(33, full.config_version).await;
 
         let mut ws = f.connect().await;
         let replay = f.full(
@@ -240,7 +303,7 @@ async fn online_batch_reconnect_requires_actual_missing_reports_and_preserves_fa
             64,
         );
         assert_eq!(replay.snapshot_hash, full.snapshot_hash);
-        f.check(33, full.config_version).await;
+        f.check_pending(33, full.config_version).await;
         report(&mut ws, f.node, &replay.rules).await;
         let mut failed = status(f.node, &replay.rules[63]);
         failed.sync_state = SyncState::Failed.into();
@@ -404,6 +467,7 @@ async fn failed_transaction_forces_reconnect_and_stale_results_cannot_undo_recov
         report(&mut ws, f.node, &replay.rules).await;
         let mut old = status(f.node, &replay.rules[0]);
         old.sync_state = SyncState::Failed.into();
+        old.actual_listen_port = 0;
         old.version -= 1;
         write(&mut ws, Payload::RouteStatusReport(old)).await;
         assert!(matches!(
@@ -435,7 +499,7 @@ async fn previous_success_cannot_hide_an_uncommitted_same_generation_failure() {
         failed.actual_listen_port = 0;
         write(&mut ws, Payload::RouteStatusReport(failed.clone())).await;
         let (mut ws, replay) = reconnect_on_close(&f, ws, &full).await;
-        f.check(1, full.config_version).await;
+        f.check_pending(1, full.config_version).await;
         // Neither a requested checkpoint nor the replay itself clears
         // the outstanding write.
         f.full(resume(&mut ws, 0, &[]).await, 1);
@@ -459,3 +523,9 @@ async fn previous_success_cannot_hide_an_uncommitted_same_generation_failure() {
     .await
     .expect("same-version retry deadline");
 }
+
+#[path = "burst/restart.rs"]
+mod restart;
+
+#[path = "burst/buffer.rs"]
+mod buffer;

@@ -16,6 +16,8 @@ pub mod validate;
 mod crud;
 mod invalidation;
 mod membership;
+mod placement;
+pub mod sources;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,6 +33,7 @@ pub use validate::{validate_bps, validate_member_weight};
 #[derive(Clone)]
 pub struct NodeGroupService {
     pub db: DatabaseConnection,
+    streams: crate::state::AssignedStreams,
     event_bus: Option<Arc<dyn EventBus>>,
     pub cluster_config_version: Option<Arc<AtomicU64>>,
 }
@@ -40,6 +43,7 @@ impl NodeGroupService {
     pub fn new(db: DatabaseConnection) -> Self {
         Self {
             db,
+            streams: crate::state::AssignedStreams::default(),
             event_bus: None,
             cluster_config_version: None,
         }
@@ -49,6 +53,7 @@ impl NodeGroupService {
     pub fn from_state(state: &AppState) -> Self {
         Self {
             db: state.db.clone(),
+            streams: state.assigned_streams,
             event_bus: Some(state.event_bus.clone()),
             cluster_config_version: Some(state.config_version.clone()),
         }

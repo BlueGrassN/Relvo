@@ -280,7 +280,7 @@ async fn spent_grant_suspends_unreported_udp_and_mixed_rules_before_the_sweep() 
             rule.lifecycle_state,
             i32::from(RouteLifecycleState::SuspendedQuota)
         );
-        assert_eq!(rule.cutoff_mode, i32::from(CutoffMode::Unspecified));
+        assert_eq!(rule.cutoff_mode, i32::from(CutoffMode::ForceTerminate));
         assert_eq!(rule.targets.len(), 0);
         assert!(
             delta
@@ -309,7 +309,7 @@ async fn spent_grant_suspends_unreported_udp_and_mixed_rules_before_the_sweep() 
 }
 
 #[tokio::test]
-async fn manual_pause_node_drain_and_udp_do_not_inherit_a_tcp_hard_cut() {
+async fn node_drain_keeps_sessions_but_manual_pause_and_udp_exhaustion_revoke_independently() {
     let f = Fixture::new().await;
     let tcp = f.create(json!({})).await;
     let udp = f
@@ -330,15 +330,28 @@ async fn manual_pause_node_drain_and_udp_do_not_inherit_a_tcp_hard_cut() {
         .suspend(tcp, None)
         .await
         .unwrap();
+    // The manual pause must already have withdrawn the TCP authority
+    // before any UDP usage is charged. The unrelated UDP listener stays up.
+    let paused = f.view(f.entry).await;
+    assert_eq!(paused.rules.len(), 2);
+    for rule in &paused.rules {
+        if rule.rule_id == tcp.to_string() {
+            assert_eq!(rule.lifecycle_state(), RouteLifecycleState::SuspendedQuota);
+            assert_eq!(rule.cutoff_mode(), CutoffMode::ForceTerminate);
+            assert!(rule.targets.is_empty() && rule.guard.is_none());
+        } else {
+            assert_eq!(rule.rule_id, udp.to_string());
+            assert_eq!(rule.lifecycle_state(), RouteLifecycleState::Active);
+            assert_eq!(rule.cutoff_mode(), CutoffMode::Unspecified);
+        }
+    }
     f.bill(udp).await;
     let view = f.view(f.entry).await;
     assert_eq!(view.rules.len(), 2);
     for rule in &view.rules {
-        assert_eq!(
-            rule.lifecycle_state,
-            i32::from(RouteLifecycleState::SuspendedQuota)
-        );
-        assert_eq!(rule.cutoff_mode, i32::from(CutoffMode::Unspecified));
+        assert_eq!(rule.lifecycle_state(), RouteLifecycleState::SuspendedQuota);
+        assert_eq!(rule.cutoff_mode(), CutoffMode::ForceTerminate);
+        assert!(rule.targets.is_empty() && rule.guard.is_none());
     }
     f.close().await;
 }
@@ -388,3 +401,6 @@ async fn expired_grants_no_longer_supply_graceful_cutoff() {
     assert_suspended(&f.view(f.entry).await, id, CutoffMode::ForceTerminate);
     f.close().await;
 }
+
+#[path = "quota_continuation.rs"]
+mod continuation;

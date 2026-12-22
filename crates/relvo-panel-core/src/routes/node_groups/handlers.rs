@@ -8,10 +8,11 @@ use uuid::Uuid;
 
 use crate::dto::{
     ApiResponse, NodeGroupCreateRequest, NodeGroupMemberDto, NodeGroupMembersRequest,
-    NodeGroupResponse, NodeGroupUpdateRequest, PageQuery, PageResponse,
+    NodeGroupPortsQuery, NodeGroupPortsResponse, NodeGroupResponse, NodeGroupUpdateRequest,
+    PageQuery, PageResponse,
 };
 use crate::error::ApiError;
-use crate::services::node_group::NodeGroupService;
+use crate::services::node_group::{NodeGroupService, sources::GroupSources};
 use crate::state::AppState;
 use crate::traits::{AuthAction, AuthResource, AuthSubject};
 
@@ -60,6 +61,25 @@ pub async fn get_group(
 ) -> Result<Json<ApiResponse<NodeGroupResponse>>, ApiError> {
     authorize(&state, subject.as_ref(), AuthAction::Read).await?;
     let data = service(&state).get_group(id).await?;
+    Ok(Json(ApiResponse::new(data)))
+}
+
+pub async fn group_ports(
+    State(state): State<AppState>,
+    subject: Option<Extension<AuthSubject>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<NodeGroupPortsQuery>,
+) -> Result<Json<ApiResponse<NodeGroupPortsResponse>>, ApiError> {
+    let Extension(subject) =
+        subject.ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    for resource in [AuthResource::NodeGroup, AuthResource::Node] {
+        state
+            .authorizer
+            .authorize(&subject, AuthAction::Read, resource, None)
+            .await?;
+    }
+    let nodes = crate::services::node::NodeService::from_state(&state);
+    let data = crate::services::route::ports::group_ports(&nodes, id, query).await?;
     Ok(Json(ApiResponse::new(data)))
 }
 
@@ -124,4 +144,27 @@ pub async fn remove_member(
     authorize(&state, subject.as_ref(), AuthAction::Update).await?;
     service(&state).remove_member(group_id, node_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A policy can contain administrative network addresses. Limit both reads
+/// and writes to operators who can update this node group.
+pub async fn get_sources(
+    State(state): State<AppState>,
+    subject: Option<Extension<AuthSubject>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ApiResponse<GroupSources>>, ApiError> {
+    authorize(&state, subject.as_ref(), AuthAction::Update).await?;
+    Ok(Json(ApiResponse::new(service(&state).sources(id).await?)))
+}
+
+pub async fn set_sources(
+    State(state): State<AppState>,
+    subject: Option<Extension<AuthSubject>>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<GroupSources>,
+) -> Result<Json<ApiResponse<GroupSources>>, ApiError> {
+    authorize(&state, subject.as_ref(), AuthAction::Update).await?;
+    Ok(Json(ApiResponse::new(
+        service(&state).set_sources(id, body).await?,
+    )))
 }

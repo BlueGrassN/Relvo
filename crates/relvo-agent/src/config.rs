@@ -14,7 +14,11 @@
 //! file; it never mutates process env.
 
 pub(crate) mod tunnel;
-pub use tunnel::{TunnelListenConfig, TunnelListenScheme};
+mod websockets;
+pub use tunnel::{
+    ListenerCarrier, TunnelListenConfig, TunnelListenScheme, register_listener_schemes,
+};
+pub use websockets::WebSockets;
 
 use std::fmt;
 use std::fs::File;
@@ -31,7 +35,7 @@ use crate::proxy_dial::{Endpoint, ProxyDialError, parse_spki_pin};
 /// larger is a misconfiguration, never streamed into memory whole).
 pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 /// Upper bound on endpoints/pins lists (fail closed on absurd input).
-pub const MAX_ENDPOINTS: usize = 64;
+pub const MAX_ENDPOINTS: usize = relvo_proto::MAX_CONTROL_ENDPOINTS;
 /// Upper bound on the enroll token file read by callers via this crate.
 pub const MAX_TOKEN_BYTES: u64 = 8 * 1024;
 
@@ -218,10 +222,9 @@ pub struct AgentConfig {
     /// Offline cap for control-plane loss (canonical semantics,
     /// agent-wide): `None` = forwarding continues indefinitely
     /// from the last verified snapshot AND mTLS offline grace
-    /// runs until the local certificate's expiry (supervisor
-    /// translates via [`Self::effective_grace_secs`] on the
-    /// disconnect transition — the panel value never reaches the
-    /// agent on the wire, this TOML key is the sole source).
+    /// runs until the local certificate's expiry. The link observer
+    /// fixes that deadline when the control connection drops. This
+    /// TOML key is the sole source of the cap.
     /// `Some(cap)` = cap both: grace is `cap` seconds verbatim
     /// and the supervisor force-flushes traffic per tick once
     /// exceeded (listeners are not torn down; see supervisor).
@@ -233,6 +236,11 @@ pub struct AgentConfig {
     /// Explicit operator-owned mTLS sockets; empty preserves direct-only installations.
     #[serde(default)]
     pub tunnel_listens: Vec<TunnelListenConfig>,
+    #[serde(default)]
+    pub websockets: WebSockets,
+    /// No recording or local reader unless explicitly configured by the operator.
+    #[serde(default)]
+    pub source_audit: Option<crate::source_audit::Settings>,
 }
 
 impl AgentConfig {
@@ -265,6 +273,10 @@ impl AgentConfig {
     /// Fail-closed validation of every field.
     pub fn validate(&self) -> Result<(), ConfigError> {
         tunnel::validate(&self.tunnel_listens)?;
+        self.websockets.validate(&self.tunnel_listens)?;
+        if let Some(audit) = &self.source_audit {
+            audit.validate()?;
+        }
         if self.agent_endpoints.len() > MAX_ENDPOINTS || self.panel_spki_pins.len() > MAX_ENDPOINTS
         {
             return Err(ConfigError::InvalidField("agent_endpoints/panel_spki_pins"));
@@ -315,14 +327,13 @@ impl AgentConfig {
             .unwrap_or(env!("CARGO_PKG_VERSION"))
     }
 
-    /// Canonical offline-grace translation for
-    /// `MtlsPeerPolicy::set_control_plane_state` (single source;
-    /// delegates to `relvo_crypto::crl::effective_offline_grace_secs`).
+    /// Compute the configured allowance using the same translation
+    /// as the live link observer (`relvo_crypto::crl::effective_offline_grace_secs`).
     ///
     /// `Some(cap)` returns `cap` verbatim. `None` returns the
     /// seconds from `disconnected_at_unix` (pass the disconnect
     /// instant — at the transition `now == disconnected_at`; the
-    /// supervisor computes once and caches) until
+    /// observer computes once and caches) until
     /// `cert_expires_at_unix`, clamped ≥ 0: indefinite forwarding
     /// with grace until cert expiry. Result is in grace-seconds
     /// (≥ 0); convert with `u64::try_from(..).unwrap_or(0)`.

@@ -1,3 +1,4 @@
+import { useSiteName } from '../../app/siteIdentity';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowDownLeft, ArrowRight, ArrowUpRight, ChartNoAxesColumn, ChevronDown, LayoutGrid,
@@ -22,6 +23,7 @@ function Clock() {
 }
 
 export function GridFrame({ children, page, nav, go, open, dark, toggleTheme, zh, userName }: DesignFrameProps) {
+  const siteName = useSiteName();
   const { t } = useTranslation('settings');
   const home = nav.find(([key]) => key === 'home') ?? nav[0];
   const settings = nav.find(([key]) => key === 'settings');
@@ -31,8 +33,8 @@ export function GridFrame({ children, page, nav, go, open, dark, toggleTheme, zh
     <div className="gridapp rv-shell" data-dark={dark}>
       <header className="rg-header">
         <div className="rg-wrap rg-menu">
-          <button type="button" className="rg-brand" onClick={() => home && go(home[0])} aria-label="Relvo">
-            <Brand compact inverse={dark} className="studio-mark" />Relvo
+          <button type="button" className="rg-brand" onClick={() => home && go(home[0])} aria-label={siteName}>
+            <Brand compact inverse={dark} className="studio-mark" /><span className="rv-sitename">{siteName}</span>
           </button>
           <nav id="rv-sidebar" aria-label={t('common:nav.menu')} className="rg-nav">
             {nav.filter(([key]) => key !== 'settings').map(([key, label]) => (

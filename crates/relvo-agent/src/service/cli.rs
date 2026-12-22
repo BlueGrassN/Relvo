@@ -1,7 +1,7 @@
 //! Agent service and updater commands shared by both executable entry points.
 
 #[cfg(target_os = "linux")]
-mod upgrade;
+pub(crate) mod upgrade;
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
@@ -9,8 +9,8 @@ use std::process::ExitCode;
 
 use super::render::{InitSystem, ServiceSpec};
 use super::{
-    InitProbe, PathSet, ProcPrivilegeProbe, ProdCommandRunner, ProdInitProbe, ServiceManager,
-    ServiceStatus,
+    CommandRunner, InitProbe, PathSet, ProcPrivilegeProbe, ProdCommandRunner, ProdInitProbe,
+    ServiceManager, ServiceStatus,
 };
 use crate::updater::RestartHook;
 use crate::updater::watchdog::{WatchdogOutcome, run_watchdog_command, watchdog_paths_from_args};
@@ -34,6 +34,11 @@ pub enum ServiceCmd {
     },
     #[cfg(target_os = "linux")]
     WatchUpgrade(Vec<String>),
+    #[cfg(target_os = "linux")]
+    AuthorizeUpgrade {
+        config: PathBuf,
+        task: PathBuf,
+    },
 }
 
 impl ServiceCmd {
@@ -66,6 +71,19 @@ impl ServiceCmd {
                 })
             }
             #[cfg(target_os = "linux")]
+            [action, a, config, b, task]
+                if action == "authorize-upgrade"
+                    && a == "--config"
+                    && b == "--task"
+                    && Path::new(config).is_absolute()
+                    && Path::new(task).is_absolute() =>
+            {
+                Some(Self::AuthorizeUpgrade {
+                    config: config.into(),
+                    task: task.into(),
+                })
+            }
+            #[cfg(target_os = "linux")]
             [action, tail @ ..] if action == "watch-upgrade" && tail.len() == 8 => {
                 Some(Self::WatchUpgrade(tail.to_vec()))
             }
@@ -75,25 +93,26 @@ impl ServiceCmd {
 }
 
 /// Production service manager (FHS paths for the detected init).
-fn prod_service_manager()
--> Option<ServiceManager<ProdCommandRunner, ProcPrivilegeProbe, ProdInitProbe>> {
+fn prod_service_manager<R: CommandRunner>(
+    runner: R,
+) -> Option<ServiceManager<R, ProcPrivilegeProbe, ProdInitProbe>> {
     let init = ProdInitProbe.detect()?;
     Some(ServiceManager::new(
-        ProdCommandRunner,
+        runner,
         ProcPrivilegeProbe,
         ProdInitProbe,
         PathSet::for_init(Path::new("/"), init),
     ))
 }
 
-/// Restart hook for watchdog rollback: `ServiceManager::restart`
-/// over the production seams (euid gate inside the manager).
+/// Only the watchdog may retry a rejected restart after restoring the old file.
 struct ServiceRestartHook(ServiceSpec);
 
 impl RestartHook for ServiceRestartHook {
     fn restart(&self) -> Result<(), String> {
-        let manager = prod_service_manager().ok_or("init system not detected")?;
-        manager.restart(&self.0).map_err(|e| e.to_string())
+        let manager = prod_service_manager(super::control::RecoveryRunner::new())
+            .ok_or("init system not detected")?;
+        manager.restart_restored(&self.0).map_err(|e| e.to_string())
     }
 }
 
@@ -164,7 +183,7 @@ fn status_name(status: ServiceStatus) -> &'static str {
 }
 
 pub fn run_service_mode(cmd: ServiceCmd) -> ExitCode {
-    let Some(manager) = prod_service_manager() else {
+    let Some(manager) = prod_service_manager(ProdCommandRunner) else {
         eprintln!("error: init system not detected");
         return ExitCode::from(1);
     };
@@ -182,6 +201,16 @@ pub fn run_service_mode(cmd: ServiceCmd) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
+        #[cfg(target_os = "linux")]
+        ServiceCmd::AuthorizeUpgrade { config, task } => {
+            return match upgrade::authorized::authorize(&config, &task) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("authorized service upgrade failed: {message}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         #[cfg(target_os = "linux")]
         ServiceCmd::WatchUpgrade(args) => {
             let Some((state, tail)) = args.split_first() else {

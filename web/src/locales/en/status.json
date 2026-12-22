@@ -19,9 +19,11 @@
     "routesSuspended": "Suspended",
     "routesExpiredSuspended": "Expired (suspended)",
     "routesQuotaExceeded": "Quota exceeded",
-    "routesSuspendedPro": "Suspended (Pro feature)",
+    "routesUnavailable": "Unavailable in this edition",
     "syncTotal": "Total sync records",
-    "syncSynced": "Synced",
+    "syncSynced": "Applied",
+    "syncReceived": "Received",
+    "syncBound": "Bound",
     "syncPending": "Pending",
     "syncFailed": "Failed",
     "noRecords": "No records"
@@ -101,7 +103,17 @@
     "windowInvalid": "Expires at must be after publish at."
   },
   "batch": {
+    "preview": {
+      "ready": "Preview only. {{accepted}} of {{total}} rules are ready. Only these rules will be submitted. The panel checks them again when saving.",
+      "blocked": "No changes submitted. {{accepted}} of {{total}} rules passed. Resolve the conflicts before continuing.",
+      "before": "Current",
+      "after": "Proposed",
+      "affected": "Affected nodes · {{count}}",
+      "skipped": "Skipped at preview",
+      "unverified": "The preview is incomplete or belongs to another selection. Review the rules again."
+    },
     "title": "Batch operations",
+    "selectionLimit": "Select up to {{max}} routes at a time. The previous selection has been kept.",
     "selectedCount": "{{count}} route(s) selected",
     "clearSelection": "Clear selection",
     "modeLabel": "Batch mode",
@@ -134,8 +146,12 @@
       "allowPrivateLan": "Allow private LAN targets",
       "privateLanWarning": "Allows forwarding to private LAN addresses — only enable for trusted targets.",
       "ingressGroup": "Ingress group",
-      "pinnedNode": "Pinned ingress node (empty = keep current)",
+      "pinnedNode": "Pinned ingress node (empty clears the pin)",
       "egressNode": "Egress node",
+      "egressGroup": "Filter by exit group (optional)",
+      "noMembers": "No members available. Check group membership and node status.",
+      "egressEndpoint": "Override exit endpoint (optional)",
+      "egressHint": "Leave blank to use the registered listener for each protocol. A manual endpoint applies to every selected forward rule. CDN-WSS requires one. WSS accepts a path.",
       "tags": "Tags (comma or newline separated; empty clears all tags)",
       "bandwidthUp": "Upload limit (bps)",
       "bandwidthDown": "Download limit (bps)",
@@ -145,11 +161,15 @@
       "sortOrder": "Sort order",
       "moveUp": "Move up",
       "moveDown": "Move down",
-      "dragHint": "Drag to reorder, or use the move buttons and sort-order inputs."
+      "grip": "Reorder {{label}}",
+      "position": "Position {{position}} of {{count}}",
+      "cancelMove": "Reordering cancelled",
+      "dragHint": "Drag a handle or press Space or Enter to pick up a rule. Use arrow keys to move, Space or Enter to drop, or Escape to cancel."
     },
     "validation": {
       "hostRequired": "Target host is required.",
       "portInvalid": "Target port must be an integer between 1 and 65535.",
+      "pinRequired": "Choose a current member of this ingress group.",
       "groupRequired": "Select an ingress group.",
       "nodeRequired": "Select an egress node.",
       "rateInvalid": "Rate limit must be a non-negative integer (bps).",

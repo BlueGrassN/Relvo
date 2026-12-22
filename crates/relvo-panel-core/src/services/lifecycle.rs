@@ -13,6 +13,7 @@
 //! service only records `lifecycle_state` and emits the seam event
 //! carrying the effective cutoff mode.
 
+mod notices;
 pub mod period;
 pub mod reactivate;
 pub(crate) mod rollover;
@@ -39,6 +40,7 @@ pub struct LifecycleService {
     db: DatabaseConnection,
     event_bus: Option<Arc<dyn EventBus>>,
     gate: Option<Arc<dyn crate::services::route::RouteActivationGate>>,
+    flow: Option<Arc<dyn crate::hub::flow::FlowCoordinator>>,
     rule_cache: Option<Arc<DashMap<Uuid, RuleBillingMeta>>>,
 }
 
@@ -49,6 +51,7 @@ impl LifecycleService {
             db: state.db.clone(),
             event_bus: Some(state.event_bus.clone()),
             gate: state.route_activation_gate.clone(),
+            flow: state.flow_coordinator.clone(),
             rule_cache: Some(state.rule_billing_cache.clone()),
         }
     }
@@ -59,6 +62,7 @@ impl LifecycleService {
             db,
             event_bus: None,
             gate: None,
+            flow: None,
             rule_cache: None,
         }
     }
@@ -69,6 +73,7 @@ impl LifecycleService {
             db,
             event_bus,
             gate: None,
+            flow: None,
             rule_cache: None,
         }
     }
@@ -102,8 +107,23 @@ impl LifecycleService {
         let (report, mut events) = loop {
             let txn = self.db.begin().await?;
             let mut events = Vec::new();
-            match sweep::sweep_db(&txn, now, &mut events, self.gate.as_deref()).await {
+            match sweep::sweep_db(
+                &txn,
+                now,
+                &mut events,
+                self.gate.as_deref(),
+                self.flow.as_deref(),
+            )
+            .await
+            {
                 Ok(report) => {
+                    if let Some(bus) = &self.event_bus {
+                        for event in &events {
+                            bus.stage(&txn, event).await?;
+                        }
+                        events.extend(notices::collect(&txn, now).await?);
+                        events.extend(bus.due_notices(&txn, now).await?);
+                    }
                     txn.commit().await?;
                     break (report, events);
                 }
@@ -130,6 +150,11 @@ impl LifecycleService {
             cache.retain(|route_id, _| live.contains(route_id));
         }
         if report.routes_expired > 0 {
+            events.push(sweep::panel_event(
+                "routes_expired",
+                serde_json::json!({"count": report.routes_expired}),
+                now,
+            ));
             // Expiry changes signed receive authorities, even without an
             // administrator writing the route or a connected ingress.
             events.push(sweep::panel_event(

@@ -3,6 +3,7 @@ import { buildCreatePayload, emptyRouteForm } from '../routeForm';
 import type { NodeGroupResponse, NodeResponse, RouteResponse } from '../routesApi';
 import { certificateName } from '../paths/selection';
 import { clientAddress, reuseDraft } from './routing';
+import { canToggleRule, isPathWithheld, ruleManagement } from '../routeAccess';
 
 const workspace = '11111111-1111-4111-8111-111111111111';
 const group: NodeGroupResponse = {
@@ -30,10 +31,35 @@ const managed: RouteResponse = { ...direct, hops: [{
 }] };
 
 describe('reuse an authorized rule path', () => {
+  it('recognizes only a pair of explicit empty arrays and blocks reuse regardless of lifecycle', () => {
+    expect(isPathWithheld({})).toBe(false);
+    expect(isPathWithheld({ targets: [] })).toBe(false);
+    expect(isPathWithheld({ hops: [] })).toBe(false);
+    expect(isPathWithheld(direct)).toBe(false);
+    expect(isPathWithheld(managed)).toBe(false);
+    for (const lifecycle_state of ['suspended', 'suspended_extension', 'active'] as const) {
+      const row = { ...direct, lifecycle_state, hops: [], targets: [] };
+      expect(isPathWithheld(row)).toBe(true);
+      expect(reuseDraft(row, workspace, inventory)).toBeNull();
+    }
+  });
   it('offers active direct paths and valid managed tunnels independently of the local catalog', () => {
     expect(reuseDraft(direct, workspace, inventory)).toEqual({ reuseRoute: direct });
     expect(reuseDraft(managed, workspace, inventory)?.startPath?.path.legs).toMatchObject([{ nodeId: exit.id }]);
     expect(reuseDraft({ ...managed, protocol: 'udp' }, workspace, inventory)?.startPath?.path.legs).toMatchObject([{ nodeId: exit.id }]);
+  });
+  it('respects server management when a path remains visible', () => {
+    expect(ruleManagement(direct)).toBeUndefined();
+    expect(ruleManagement({ ...direct, management: null })).toBeUndefined();
+    expect(canToggleRule(direct)).toBe(true);
+    for (const management of ['managed', 'released', 'unavailable'] as const) {
+      const item = { ...direct, management };
+      expect(ruleManagement(item)).toBe(management);
+      expect(canToggleRule(item)).toBe(management === 'unavailable');
+      expect(canToggleRule({ ...item, lifecycle_state: 'suspended' })).toBe(false);
+      expect(reuseDraft(item, workspace, inventory)).toBeNull();
+    }
+    expect(ruleManagement({ hops: [], targets: [] })).toBe('managed');
   });
   it('rejects foreign workspaces, incompatible modes and stale inventory instead of downgrading to direct', () => {
     expect(reuseDraft(direct, 'other', inventory)).toBeNull();

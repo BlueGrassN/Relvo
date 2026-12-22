@@ -14,13 +14,20 @@ export type Probe = { id: string; result: ReachabilityProbeResultDto | null };
 export function applyProgress(run: Run, event: DiagProgressEventDto): Run {
   if (run.progress.completed) {
     // A terminal stream event can beat the matching HTTP receipt, which
-    // includes extra timings. Keep the first result and fill only missing RTTs.
+    // includes extra timings. Keep the first result and fill only missing timings.
     if (event.task_id !== run.progress.taskId || event.seq !== run.progress.maxSeq || !event.completed) return run;
+    if (!run.progress.segments.length && event.segments.length) {
+      return { ...run, progress: { ...run.progress, segments: event.segments }, matrix: upsertMatrix(run.matrix, event.segments) };
+    }
     const segments = run.progress.segments.map(segment => {
-      if (segment.handshake_rtt_ms != null) return segment;
       const timing = event.segments.find(other => other.hop_index === segment.hop_index
-        && other.from_node_id === segment.from_node_id && other.to_label === segment.to_label)?.handshake_rtt_ms;
-      return timing == null ? segment : { ...segment, handshake_rtt_ms: timing };
+        && other.from_node_id === segment.from_node_id && other.to_label === segment.to_label);
+      if (!timing) return segment;
+      const handshake = segment.handshake_rtt_ms == null && timing.handshake_rtt_ms != null;
+      const dns = segment.dns_ms == null && timing.dns_ms != null;
+      return !handshake && !dns ? segment : { ...segment,
+        ...(handshake && { handshake_rtt_ms: timing.handshake_rtt_ms }),
+        ...(dns && { dns_ms: timing.dns_ms }) };
     });
     if (segments.every((item, i) => item === run.progress.segments[i])) return run;
     return { ...run, progress: { ...run.progress, segments }, matrix: upsertMatrix(run.matrix, segments) };

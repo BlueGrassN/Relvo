@@ -35,22 +35,12 @@ fn default_weight() -> i32 {
     100
 }
 
-/// Node creation body, blueprint §5 `NODE` (server-managed `status`,
-/// `config_version` and `min_retained_seq_id` are not settable here).
-///
-/// `origin` / `peer_grant_id` are accepted for shape completeness but
-/// the service MUST server-assign/override them on community create:
-/// a locally created node is always `origin = local` with no peer
-/// grant. `peer` origin nodes arrive via the M4 federation flow, never
-/// via this endpoint.
+/// Creates a local node. The server assigns its origin, status and
+/// configuration version.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeCreateRequest {
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<NodeOrigin>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_grant_id: Option<Uuid>,
     #[serde(default)]
     pub port_pool_spec: String,
     #[serde(default)]
@@ -181,6 +171,9 @@ pub struct NodeDrainRequest {}
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeGroupCreateRequest {
+    /// Required when this request explicitly sets the multiplier to zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_free_rate: bool,
     pub name: String,
     pub role: NodeGroupRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -198,6 +191,9 @@ pub struct NodeGroupCreateRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NodeGroupUpdateRequest {
+    /// Required when this request explicitly sets the multiplier to zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_free_rate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,9 +308,6 @@ impl fmt::Debug for EnrollRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollResponse {
-    /// Optional signed, node-scoped grant. Renewed on the mTLS control link.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_grant: Option<String>,
     pub node_id: Uuid,
     pub cert_pem: String,
     pub ca_bundle_pem: String,
@@ -374,11 +367,18 @@ mod tests {
 
     #[test]
     fn node_create_rejects_unknown_fields() {
-        let mut bad: serde_json::Value = serde_json::from_str(&node_create_json()).expect("valid");
-        bad.as_object_mut()
-            .expect("obj")
-            .insert("min_retained_seq_id".into(), serde_json::json!(7));
-        assert!(serde_json::from_value::<NodeCreateRequest>(bad).is_err());
+        for (field, value) in [
+            ("min_retained_seq_id", serde_json::json!(7)),
+            ("origin", serde_json::json!("peer")),
+            ("peer_grant_id", serde_json::json!(Uuid::new_v4())),
+        ] {
+            let mut bad: Value = serde_json::from_str(&node_create_json()).expect("valid");
+            bad[field] = value;
+            assert!(
+                serde_json::from_value::<NodeCreateRequest>(bad).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

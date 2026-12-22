@@ -103,37 +103,102 @@ impl SessionStore {
     }
 
     pub async fn create(&self, subject: &AuthSubject) -> Result<CreatedSession, ApiError> {
-        self.prepare_slot(subject).await?;
-        self.insert(&self.db, subject).await
+        let tx = crate::services::quota::begin_immediate(&self.db).await?;
+        let evicted = Self::prepare_slot(&tx, subject).await?;
+        let session = self.insert(&tx, subject).await?;
+        tx.commit().await?;
+        self.notify_evictions(evicted);
+        Ok(session)
     }
 
     /// Serialize issuance with password changes. A login that verified the
     /// previous hash must never mint a session after the revocation commits.
     pub(super) async fn create_for_login(
         &self,
-        subject: &AuthSubject,
+        subject: &mut AuthSubject,
         verified_hash: &str,
+        client_ip: std::net::IpAddr,
+        presented_token: Option<&str>,
+        policy: Option<&dyn super::LoginPolicy>,
     ) -> Result<CreatedSession, ApiError> {
-        self.prepare_slot(subject).await?;
         let txn = crate::services::quota::begin_immediate(&self.db).await?;
         let mut query =
             user::Entity::find_by_id(subject.user_id).filter(user::Column::Role.eq(&subject.role));
         if txn.get_database_backend() == DbBackend::Postgres {
             query = query.lock_shared();
         }
-        let account = query.one(&txn).await?;
-        if account.is_none_or(|row| row.password_hash != verified_hash) {
-            return Err(ApiError::unauthorized("Invalid email or password"));
+        let account = query
+            .one(&txn)
+            .await?
+            .filter(|row| row.password_hash == verified_hash)
+            .ok_or_else(|| ApiError::unauthorized("Invalid email or password"))?;
+        if let Some(policy) = policy {
+            policy.check(&txn, subject, &account, client_ip).await?;
+            if subject.user_id != account.id || subject.role != account.role {
+                return Err(ApiError::unauthorized("Account changed"));
+            }
         }
+        // Only an admitted login may replace a session or use a slot.
+        let previous = presented_token.map(|value| sha256_hex(value.as_bytes()));
+        if let Some(ref digest) = previous {
+            session::Entity::delete_many()
+                .filter(session::Column::TokenHash.eq(digest.clone()))
+                .exec(&txn)
+                .await?;
+        }
+        let evicted = Self::prepare_slot(&txn, subject).await?;
         let session = self.insert(&txn, subject).await?;
         txn.commit().await?;
+        if let Some(digest) = previous {
+            let _ = self.revocations.send(live::Revocation::TokenHash(digest));
+        }
+        self.notify_evictions(evicted);
         Ok(session)
     }
 
-    async fn prepare_slot(&self, subject: &AuthSubject) -> Result<(), ApiError> {
-        self.prune_expired().await?;
-        self.evict_for_user(subject.user_id).await?;
-        self.evict_global().await
+    fn notify_evictions(&self, ids: Vec<Uuid>) {
+        for id in ids {
+            let _ = self.revocations.send(live::Revocation::Session(id));
+        }
+    }
+
+    async fn prepare_slot(
+        tx: &sea_orm::DatabaseTransaction,
+        subject: &AuthSubject,
+    ) -> Result<Vec<Uuid>, ApiError> {
+        session::Entity::delete_many()
+            .filter(session::Column::ExpiresAt.lte(Utc::now()))
+            .exec(tx)
+            .await?;
+        let mut evicted = Vec::new();
+        for (query, limit, batch) in [
+            (
+                session::Entity::find().filter(session::Column::UserId.eq(subject.user_id)),
+                MAX_SESSIONS_PER_USER,
+                MAX_SESSIONS_PER_USER,
+            ),
+            (session::Entity::find(), MAX_SESSIONS_GLOBAL, 1024),
+        ] {
+            let count = query.clone().count(tx).await?;
+            if count >= limit {
+                let ids = query
+                    .select_only()
+                    .column(session::Column::Id)
+                    .order_by_asc(session::Column::CreatedAt)
+                    .limit((count - limit + 1).min(batch))
+                    .into_tuple::<Uuid>()
+                    .all(tx)
+                    .await?;
+                if !ids.is_empty() {
+                    session::Entity::delete_many()
+                        .filter(session::Column::Id.is_in(ids.iter().copied()))
+                        .exec(tx)
+                        .await?;
+                    evicted.extend(ids);
+                }
+            }
+        }
+        Ok(evicted)
     }
 
     async fn insert(
@@ -235,7 +300,9 @@ impl SessionStore {
         Ok(res.rows_affected)
     }
 
-    pub(super) fn notify_revoked_user(&self, user_id: Uuid) {
+    /// Terminate live streams after committing a transaction that deleted all
+    /// of the user's login sessions.
+    pub fn notify_revoked_user(&self, user_id: Uuid) {
         let _ = self.revocations.send(live::Revocation::User(user_id));
     }
 
@@ -247,52 +314,6 @@ impl SessionStore {
             != 0
         {
             let _ = self.revocations.send(live::Revocation::Session(id));
-        }
-        Ok(())
-    }
-
-    async fn prune_expired(&self) -> Result<(), ApiError> {
-        let _ = session::Entity::delete_many()
-            .filter(session::Column::ExpiresAt.lte(Utc::now()))
-            .exec(&self.db)
-            .await?;
-        Ok(())
-    }
-
-    async fn evict_for_user(&self, user_id: Uuid) -> Result<(), ApiError> {
-        let count = session::Entity::find()
-            .filter(session::Column::UserId.eq(user_id))
-            .count(&self.db)
-            .await?;
-        if count < MAX_SESSIONS_PER_USER {
-            return Ok(());
-        }
-        let excess = count - MAX_SESSIONS_PER_USER + 1;
-        let oldest = session::Entity::find()
-            .filter(session::Column::UserId.eq(user_id))
-            .order_by_asc(session::Column::CreatedAt)
-            .limit(excess.min(MAX_SESSIONS_PER_USER))
-            .all(&self.db)
-            .await?;
-        for row in oldest {
-            self.delete_by_id(row.id).await?;
-        }
-        Ok(())
-    }
-
-    async fn evict_global(&self) -> Result<(), ApiError> {
-        let count = session::Entity::find().count(&self.db).await?;
-        if count < MAX_SESSIONS_GLOBAL {
-            return Ok(());
-        }
-        let excess = count - MAX_SESSIONS_GLOBAL + 1;
-        let oldest = session::Entity::find()
-            .order_by_asc(session::Column::CreatedAt)
-            .limit(excess.min(1024))
-            .all(&self.db)
-            .await?;
-        for row in oldest {
-            self.delete_by_id(row.id).await?;
         }
         Ok(())
     }

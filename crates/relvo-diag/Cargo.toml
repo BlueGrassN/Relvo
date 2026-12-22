@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+ring = { workspace = true }
 relvo-core = { workspace = true }
 relvo-proto = { workspace = true }
 relvo-transport = { workspace = true }

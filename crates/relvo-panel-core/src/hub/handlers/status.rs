@@ -1,10 +1,7 @@
-//! Drain only immediately available, consecutive, distinct route reports.
-//! Preserve FIFO across non-status messages and repeated keys, including
-//! a tunnel recovery arriving immediately behind a failed bind.
+//! Commit consecutive route status reports before publishing events.
 
-use std::collections::HashSet;
+pub(in crate::hub) mod buffer;
 
-use prost::Message as _;
 use relvo_proto::v1::{
     ControlEnvelope, RouteNodeStatusReport, SyncState, control_envelope::Payload,
 };
@@ -15,11 +12,6 @@ use super::{Hub, error_detail, node_binding_ok, publish, queue, reply_envelope};
 use crate::error::ApiError;
 use crate::hub::seams::{RouteStatusUpsert, StatusResult};
 
-const MAX_BATCH: usize = 32;
-// Avoid retaining an entire queue of maximum-size messages while writing
-// one batch. Allow a single large frame to make progress on its own.
-const MAX_BATCH_BYTES: usize = 256 * 1024;
-
 fn row(
     node_id: Uuid,
     route_id: Uuid,
@@ -28,6 +20,8 @@ fn row(
 ) -> RouteStatusUpsert {
     let state = match SyncState::try_from(report.sync_state) {
         Ok(SyncState::Applied) => "synced",
+        Ok(SyncState::Bound) => "bound",
+        Ok(SyncState::Received) => "received",
         Ok(SyncState::Failed) => "failed",
         _ => "pending",
     };
@@ -47,50 +41,34 @@ fn row(
         state: state.to_owned(),
         last_error,
         applied_version: version,
+        actual_listen_port: (matches!(state, "synced" | "bound") && report.error.is_none())
+            .then(|| {
+                u16::try_from(report.actual_listen_port)
+                    .ok()
+                    .and_then(std::num::NonZeroU16::new)
+            })
+            .flatten(),
     }
 }
 
-fn route_id(envelope: &ControlEnvelope) -> Option<Uuid> {
-    let Some(Payload::RouteStatusReport(report)) = &envelope.payload else {
-        return None;
-    };
-    Uuid::parse_str(&report.rule_id).ok()
-}
+type Validated = Result<(Uuid, i64), (&'static str, &'static str)>;
 
-pub(in crate::hub) async fn handle(
-    hub: &Hub,
-    node: Uuid,
-    outbound: &mpsc::Sender<ControlEnvelope>,
-    first: ControlEnvelope,
-    inbound: &mut mpsc::Receiver<ControlEnvelope>,
-    deferred: &mut Option<ControlEnvelope>,
-) -> bool {
-    let mut seen: HashSet<_> = route_id(&first).into_iter().collect();
-    let limit = hub.limits.inbound_per_node.clamp(1, MAX_BATCH);
-    let mut bytes = first.encoded_len();
-    let mut batch = vec![first];
-    while batch.len() < limit && bytes < MAX_BATCH_BYTES {
-        let Ok(next) = inbound.try_recv() else { break };
-        bytes = bytes.saturating_add(next.encoded_len());
-        if bytes > MAX_BATCH_BYTES || !route_id(&next).is_some_and(|id| seen.insert(id)) {
-            *deferred = Some(next);
-            break;
-        }
-        batch.push(next);
-    }
-    persist(hub, node, outbound, &batch).await
-}
-
-fn validate(
-    node: Uuid,
-    report: &RouteNodeStatusReport,
-) -> Result<(Uuid, i64), (&'static str, &'static str)> {
+fn validate(node: Uuid, report: &RouteNodeStatusReport) -> Validated {
     if !node_binding_ok(&report.node_id, node) {
         tracing::warn!(%node, "route status node binding mismatch");
         return Err((
             "node_mismatch",
             "report node_id does not match authenticated node",
         ));
+    }
+    match SyncState::try_from(report.sync_state) {
+        Ok(SyncState::Applied | SyncState::Bound) if report.error.is_none() => {}
+        Ok(SyncState::Received) if report.error.is_none() && report.actual_listen_port == 0 => {}
+        Ok(SyncState::Pending | SyncState::Failed) if report.actual_listen_port == 0 => {}
+        _ => return Err(("invalid_status", "inconsistent route status")),
+    }
+    if report.actual_listen_port > u32::from(u16::MAX) {
+        return Err(("invalid_port", "invalid reported listener port"));
     }
     let id = Uuid::parse_str(&report.rule_id)
         .map_err(|_| ("invalid_rule_id", "rule_id is not a valid UUID"))?;
@@ -103,7 +81,7 @@ async fn persist(
     hub: &Hub,
     node: Uuid,
     outbound: &mpsc::Sender<ControlEnvelope>,
-    batch: &[ControlEnvelope],
+    batch: &mut [buffer::Message],
 ) -> bool {
     let fail = |envelope: &ControlEnvelope, code: &str, message: &str| {
         queue(
@@ -115,11 +93,15 @@ async fn persist(
     };
     let mut rows = Vec::with_capacity(batch.len());
     let mut replies = Vec::with_capacity(batch.len());
-    for envelope in batch {
+    for item in batch {
+        let envelope = &item.envelope;
         let Some(Payload::RouteStatusReport(report)) = &envelope.payload else {
             return false;
         };
-        let (id, version) = match validate(node, report) {
+        let Some(validated) = item.validated else {
+            return false;
+        };
+        let (id, version) = match validated {
             Ok(valid) => valid,
             Err((code, message)) => {
                 if !fail(envelope, code, message) {
@@ -128,9 +110,7 @@ async fn persist(
                 continue;
             }
         };
-        // Capture before any await, including the lock. A speculative
-        // report cannot wait for a matching port allocation to appear.
-        let confirmation = hub.port_report(node, id, outbound, report);
+        let confirmation = item.confirmation.take();
         rows.push(row(node, id, report, version));
         replies.push((envelope, report, confirmation));
     }
@@ -196,6 +176,58 @@ async fn persist(
     keep_open
 }
 
+// Never commit an acknowledgement for a withheld rule, or a successful
+// bind at a port other than the one actually sent to this session.
+async fn store_current(
+    hub: &Hub,
+    prepared: &crate::hub::stages::Prepared,
+    rows: &[RouteStatusUpsert],
+) -> Result<Vec<StatusResult>, ApiError> {
+    let mut rejected = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(result) = prepared.reject(row) {
+            rejected.push((i, result));
+        }
+    }
+    let filtered;
+    let accepted = if rejected.is_empty() {
+        rows
+    } else {
+        filtered = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !rejected.iter().any(|(j, _)| j == i))
+            .map(|(_, row)| row.clone())
+            .collect::<Vec<_>>();
+        &filtered
+    };
+    let mut results = if let Some(first) = accepted.first() {
+        let node = first.node_id;
+        let confirmation = hub.sent.get(&node).and_then(|sent| {
+            (!sent.confirmed
+                && accepted.iter().any(RouteStatusUpsert::confirms_view)
+                && sent.retry_status.iter().all(|id| {
+                    accepted
+                        .iter()
+                        .any(|row| row.route_id == *id && row.confirms_view())
+                }))
+            .then(|| sent.snapshot.confirmation(node, &sent.expected_hash))
+        });
+        hub.statuses
+            .upsert_bound(hub.snapshots.as_ref(), accepted, confirmation)
+            .await?
+    } else {
+        Vec::new()
+    };
+    if results.len() != accepted.len() {
+        return Err(ApiError::internal("incomplete route status sink response"));
+    }
+    for (index, result) in rejected {
+        results.insert(index, result);
+    }
+    Ok(results)
+}
+
 // Serialize replacement sessions and signed view changes with this small
 // transaction. Release the lock before error replies and event publication.
 async fn commit(
@@ -205,37 +237,57 @@ async fn commit(
     rows: &[RouteStatusUpsert],
 ) -> Option<Result<Vec<StatusResult>, ApiError>> {
     let lock = hub.push_lock(node);
-    let _guard = lock.lock().await;
-    if !hub.slot(node).is_some_and(|s| s.tx.same_channel(outbound)) {
-        return None;
-    }
-    let mut results = hub
-        .statuses
-        .upsert_bound(hub.snapshots.as_ref(), rows)
-        .await;
-    if results
-        .as_ref()
-        .is_ok_and(|values| values.len() != rows.len())
-    {
-        results = Err(ApiError::internal("incomplete route status sink response"));
-    }
+    let guard = lock.lock().await;
+    let slot = hub.slot(node).filter(|s| s.tx.same_channel(outbound))?;
+    let results = store_current(hub, &slot.prepared, rows).await;
+    let mut changed = Vec::new();
+    let mut require_replay = None;
     if let Some(mut sent) = hub.sent.get_mut(&node) {
         for (index, row) in rows.iter().enumerate() {
             match results.as_ref().ok().and_then(|values| values.get(index)) {
                 Some(StatusResult::Stored) => {
+                    if row.confirms_view()
+                        && u64::try_from(row.applied_version) == Ok(sent.snapshot.config_version)
+                    {
+                        sent.confirmed = true;
+                    }
                     sent.retry_status.remove(&row.route_id);
+                    if slot.prepared.report(&sent.snapshot, row) {
+                        changed.push(row.route_id);
+                    }
                 }
                 None | Some(StatusResult::Failed(_)) => {
                     // Bound retries by the signed generation even if a peer
                     // supplies arbitrary rule IDs during a database outage.
                     let id = row.route_id.to_string();
-                    if sent.snapshot.rules.iter().any(|rule| rule.rule_id == id) {
+                    if u64::try_from(row.applied_version) == Ok(sent.snapshot.config_version)
+                        && sent.snapshot.rules.iter().any(|rule| rule.rule_id == id)
+                    {
                         sent.retry_status.insert(row.route_id);
+                        require_replay = Some(sent.snapshot.config_version);
                     }
                 }
                 Some(StatusResult::Unbound | StatusResult::Superseded) => {}
             }
         }
+        if require_replay.is_some() || !sent.retry_status.is_empty() {
+            sent.confirmed = false;
+        }
+    }
+    if let Some(version) = require_replay
+        && let Err(error) = hub.statuses.require_replay(node, version).await
+    {
+        tracing::warn!(%node, version, %error, "unable to invalidate the stored view confirmation");
+    }
+    drop(guard);
+    for id in changed {
+        publish(
+            hub,
+            "route.stage_changed",
+            Some(node),
+            serde_json::json!({"route_id": id}),
+        )
+        .await;
     }
     Some(results)
 }

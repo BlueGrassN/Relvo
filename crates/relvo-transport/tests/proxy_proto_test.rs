@@ -104,6 +104,8 @@ async fn test_ppv2_roundtrip_with_tlv_and_leftover() {
 async fn test_untrusted_peer_rejected_and_v4_mapped_trusted() {
     let header = b"PROXY TCP4 127.0.0.1 127.0.0.2 1234 443\r\n";
     let outsider: SocketAddr = "192.0.2.1:12345".parse().unwrap();
+    let error = ProxyProtoError::UntrustedPeer(outsider.ip());
+    assert!(!format!("{error} {error:?}").contains("192.0.2.1"));
     for mode in [
         ProxyProtoMode::AutoAccept,
         ProxyProtoMode::V1Only,
@@ -617,6 +619,44 @@ fn test_udp_ppv2_endpoint_pair_fallback_and_validation() {
     ));
 }
 
+#[test]
+fn trust_tracks_the_physical_address_family_and_exact_prefix() {
+    let peers = [
+        "192.0.2.1",
+        "::ffff:192.0.2.1",
+        "192.0.2.2",
+        "::ffff:192.0.2.2",
+        "2001:db8::1",
+        "2001:db8::2",
+    ];
+    for (network, allowed) in [
+        ("192.0.2.1/32", [true, true, false, false, false, false]),
+        (
+            "::ffff:192.0.2.1/128",
+            [true, true, false, false, false, false],
+        ),
+        ("192.0.2.0/24", [true, true, true, true, false, false]),
+        (
+            "::ffff:192.0.2.0/120",
+            [true, true, true, true, false, false],
+        ),
+        ("::ffff:0:0/96", [true, true, true, true, false, false]),
+        ("0.0.0.0/0", [true, true, true, true, false, false]),
+        ("::fffe:0:0/95", [false; 6]),
+        ("::/0", [false, false, false, false, true, true]),
+        ("2001:db8::1/128", [false, false, false, false, true, false]),
+    ] {
+        let trusted = [network.parse().unwrap()];
+        for (peer, expected) in peers.into_iter().zip(allowed) {
+            assert_eq!(
+                is_trusted_proxy(peer.parse().unwrap(), &trusted),
+                expected,
+                "{network} on {peer}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_trusted_mapped_cidr_and_canonical_decoded_source() {
     let mapped_net: IpNet = "::ffff:10.0.0.0/104".parse().unwrap();
@@ -637,7 +677,7 @@ async fn test_trusted_mapped_cidr_and_canonical_decoded_source() {
         "2001:db8::1".parse().unwrap(),
         &[mapped_net]
     ));
-    assert!(is_trusted_proxy(
+    assert!(!is_trusted_proxy(
         "192.0.2.1".parse().unwrap(),
         &["::/0".parse().unwrap()]
     ));

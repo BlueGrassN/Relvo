@@ -49,7 +49,6 @@ export function draftIssue(path: NamedPath, inventory: PathInventory) {
       !used.has(n.id) && hasIngressAddress(n) && (released.length > 1 || released[0].id !== n.id))) {
       return 'pinFirst';
     }
-    if (leg.transport === 'weighted_tls') return 'weightedHint';
     if (leg.nodeId) return issue;
     return index === path.legs.length - 1 ? 'needExit' : 'needRelay';
   }

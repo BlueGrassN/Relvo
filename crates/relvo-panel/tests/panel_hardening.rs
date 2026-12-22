@@ -6,10 +6,8 @@
 //! session force-kick (401 on the very next request).
 //!
 //! Lockout / force-kick run against the real `relvo-panel`
-//! binary (see `common`). The SPA-inside-secret assertions run
-//! against the binary's real `build_router` assembly
-//! (`src/router.rs` + its `crate::` module tree, included here
-//! the same way `restore_activation.rs` includes `assemble.rs`)
+//! binary (see `common`). The SPA-inside-secret assertions use the
+//! panel library's production router and server directly,
 //! served on a leased loopback port with filesystem-injected
 //! SPA assets — the pre-web-build embed tree carries no
 //! `index.html` by design, so the binary alone cannot prove
@@ -18,21 +16,7 @@
 
 mod common;
 
-#[path = "../src/acme.rs"]
-mod acme;
-#[path = "../src/assemble.rs"]
-mod assemble;
-#[path = "../src/assets.rs"]
-mod assets;
-#[path = "../src/config.rs"]
-mod config;
-#[path = "../src/pkg_cache.rs"]
-mod pkg_cache;
-#[path = "../src/router.rs"]
-mod router;
-#[path = "../src/server.rs"]
-mod server;
-
+use relvo_panel::{acme, assemble, assets, pkg_cache, router, server};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

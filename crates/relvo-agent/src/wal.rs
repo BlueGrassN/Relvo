@@ -2,12 +2,12 @@
 //!
 //! Append-only length-framed file with a per-record SHA-256 tag; seq ids
 //! are allocated monotonically and never reused (persisted watermark);
-//! panel ACK deletes the batch (partial ACKs retain it for dedup-safe
-//! resend); batches unconfirmed for >10 minutes are compacted in place
-//! only for disjoint (rule, leg, hour) keys and never after handoff to the
-//! sink, since merging a possibly-received batch under a new seq would
-//! double-count at the panel. Crash replay restores pending batches and
-//! sent marks; an incomplete torn tail is truncated, a complete corrupt
+//! complete panel ACKs retire delivery units. For a prolonged outage,
+//! streams share an hourly dictionary. Packed columns retain the exact
+//! time, byte counters, direction, item order and original sequence of
+//! every report. Short disjoint, unsent runs may be joined if safe.
+//! Nothing handed off may be regrouped. Crash replay restores pending
+//! reports and sent marks; only an incomplete tail is truncated. A corrupt
 //! frame refuses the open. See [`format`] for the exact layout.
 
 pub mod format;

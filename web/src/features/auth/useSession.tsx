@@ -82,7 +82,7 @@ export function deriveSessionStatus(input: {
  *   state, not a transient failure to hammer).
  * - `GET /capabilities` runs only after authentication succeeds
  *   (unless the host passes `capabilitiesOverride`, which wins
- *   verbatim — web-pro/tests embed; `main.tsx` passes nothing).
+ *   verbatim — used by embedded applications and tests; `main.tsx` passes nothing).
  *   Fetch error/absence yields `[]` so capability-gated plugin UI
  *   hides (fail-closed, never a lock — see `app/plugins.ts`).
  * - Logout clears the query cache regardless of outcome: the httpOnly

@@ -53,7 +53,7 @@ pub const MAX_IMPORT_ITEMS: usize = 2048;
 pub const UNSUPPORTED_FORMAT_CODE: &str = "IMPORT_UNSUPPORTED_FORMAT";
 
 /// Format selector. Support is restricted to the documented subsets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportFormat {
     Flux,
@@ -263,7 +263,7 @@ impl From<UnsupportedFormatImport> for ImportParseError {
 
 /// One non-fatal finding. `code`/`field` are stable names only; messages
 /// are fixed strings and never contain source values.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ImportWarning {
     pub code: String,
     pub field: String,
@@ -272,7 +272,7 @@ pub struct ImportWarning {
 
 /// Per-item preview row. Accepted rows correlate by order with
 /// [`ImportOutcome::items`]; rejected rows exist only here.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ImportItemReport {
     pub index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,7 +285,7 @@ pub struct ImportItemReport {
 }
 
 /// Preview/persistence report for one parsed document.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ImportReport {
     pub format: ImportFormat,
     pub total: usize,

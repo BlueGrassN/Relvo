@@ -52,6 +52,8 @@ pub use enroll::{ENROLL_TOKEN_TTL_SECS, hash_enroll_token};
 #[derive(Clone)]
 pub struct NodeService {
     pub db: DatabaseConnection,
+    streams: crate::state::AssignedStreams,
+    event_bus: Option<Arc<dyn crate::traits::EventBus>>,
     /// Panel domain used to build install commands; may be empty.
     pub panel_domain: String,
     /// Secret base path prepended to the install script URL so
@@ -72,10 +74,12 @@ impl NodeService {
     pub fn new(db: DatabaseConnection, panel_domain: impl Into<String>) -> Self {
         Self {
             db,
+            streams: crate::state::AssignedStreams::default(),
             panel_domain: panel_domain.into(),
             secret_base_path: String::new(),
             cluster_config_version: None,
             registry: None,
+            event_bus: None,
         }
     }
 
@@ -83,17 +87,20 @@ impl NodeService {
     pub fn from_state(state: &AppState) -> Self {
         Self {
             db: state.db.clone(),
+            streams: state.assigned_streams,
             panel_domain: state.panel_domain.clone(),
             secret_base_path: state.secret_base_path.clone(),
             cluster_config_version: Some(state.config_version.clone()),
             registry: Some(state.hub_registry.clone()),
+            event_bus: Some(state.event_bus.clone()),
         }
     }
 
     /// Presence is an observation of this process's authenticated sessions.
     /// Peer nodes and administrative or billing-owned states retain their
     /// authoritative stored values, including unknown values for sanitization.
-    pub(crate) fn observed_status<'a>(&self, id: Uuid, origin: &str, status: &'a str) -> &'a str {
+    #[must_use]
+    pub fn observed_status<'a>(&self, id: Uuid, origin: &str, status: &'a str) -> &'a str {
         let Some(registry) = &self.registry else {
             return status;
         };
@@ -107,7 +114,7 @@ impl NodeService {
         }
     }
 
-    pub(crate) fn bump_cluster(&self) {
+    pub fn bump_cluster(&self) {
         if let Some(version) = &self.cluster_config_version {
             version.fetch_add(1, Ordering::SeqCst);
         }

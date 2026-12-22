@@ -15,7 +15,12 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-const ACTIVE: Uuid = Uuid::from_u128(2);
+#[path = "return_capacity.rs"]
+mod return_capacity;
+#[path = "returned_origin.rs"]
+mod returned_origin;
+
+const ACTIVE: Uuid = super::route::RULE;
 const WITHHELD: Uuid = Uuid::from_u128(1);
 const WAIT: Duration = Duration::from_secs(3);
 
@@ -33,15 +38,23 @@ struct Ingress {
 impl Ingress {
     async fn new(exit: u8) -> Self {
         let registry = certificates();
+        Self::with_registries(registry(0), registry(exit)).await
+    }
+
+    async fn with_registries(registry: TransportRegistry, client: TransportRegistry) -> Self {
         let pool = ReversePool::default();
-        let server = TunnelServerModule::new(
-            registry(0),
-            DnsResolver::new().unwrap(),
-            Arc::new(Deny),
-            None,
-        )
-        .with_concurrency_limit(1)
-        .with_reverse_paths(pool.clone(), [(ACTIVE, node(1))].into(), HashMap::new());
+        let server =
+            TunnelServerModule::new(registry, DnsResolver::new().unwrap(), Arc::new(Deny), None)
+                .with_concurrency_limit(1)
+                .with_reverse_paths(
+                    pool.clone(),
+                    [(
+                        ACTIVE,
+                        relvo_transport::reverse::ReturnPeer::new(node(1), "tls"),
+                    )]
+                    .into(),
+                    HashMap::new(),
+                );
         let listener = server
             .listen(&ListenerConfig {
                 scheme: "tls".into(),
@@ -68,7 +81,7 @@ impl Ingress {
             server,
             listener,
             endpoint,
-            client: registry(exit),
+            client,
         }
     }
 
@@ -97,7 +110,7 @@ impl Ingress {
                 "example.org:443"
             }
             .into(),
-            remaining_hops: vec![],
+            plan: None,
             grant: None,
         };
         write_header(&mut stream, &header).await.unwrap();
@@ -107,11 +120,82 @@ impl Ingress {
 }
 
 #[tokio::test]
+async fn a_signed_revocation_withdraws_idle_tls_only_before_handoff() {
+    use relvo_crypto::{
+        ca::{MtlsPeerPolicy, RootCa},
+        crl::{CrlSnapshot, CrlVerifier, certificate_serial_hex},
+        ed25519::generate_keypair,
+    };
+    use relvo_transport::{tls::TlsTransportModule, wss::WssTransportModule};
+
+    let now = std::time::SystemTime::now().into();
+    let root = RootCa::generate("return registration test", now).unwrap();
+    let panel = generate_keypair().unwrap();
+    let crl = Arc::new(CrlVerifier::new(panel.verifying_key()));
+    let publish = |version, serials: &[String]| {
+        crl.update(&CrlSnapshot::sign(&panel, version, now.timestamp(), serials).unwrap())
+            .unwrap();
+    };
+    publish(1, &[]);
+    let policy = MtlsPeerPolicy::new(crl.clone());
+    let make = |id| {
+        let cert = root
+            .issue_node(node(id).into_bytes(), &[&name(id)], &[], now)
+            .unwrap();
+        let serial = certificate_serial_hex(cert.certificate_der().as_ref()).unwrap();
+        let tls = TlsTransportModule::new(&policy, &root.certificate_pem(), &cert).unwrap();
+        let wss = WssTransportModule::new(tls.clone(), "/").unwrap();
+        let mut registry = TransportRegistry::new();
+        registry.register_private(tls, wss);
+        (registry, serial)
+    };
+    let (entry, entry_serial) = make(0);
+    let (exit, exit_serial) = make(1);
+    let ingress = Ingress::with_registries(entry, exit).await;
+    timeout(WAIT, async {
+        let key = relvo_transport::reverse::ReturnPeer::new(node(1), "tls");
+        let ((mut remote, exit_session), opened) = ingress.send(Some(ACTIVE)).await;
+        let (mut stream, entry_session) = ingress.pool.take(key.clone(), ACTIVE).await;
+        opened.await.unwrap().unwrap();
+        let (_idle, parked) = ingress.send(Some(ACTIVE)).await;
+        // A second ordinary frame passing the sole permit proves that the
+        // preceding registration has completed its mutual TLS handshake.
+        let (_client, ordinary) = ingress.send(None).await;
+        assert!(matches!(
+            ordinary.await.unwrap(),
+            Err(CoreError::RouteNotFound(ACTIVE))
+        ));
+        publish(2, std::slice::from_ref(&exit_serial));
+        tokio::select! {
+            result=parked => assert!(matches!(result.unwrap(), Err(CoreError::PolicyDenied(_)))),
+            _=ingress.pool.take(key, ACTIVE) => panic!("revoked exit received a new flow"),
+        }
+        assert!(!entry_session.return_valid().await);
+        assert!(exit_session.return_valid().await);
+        publish(3, &[exit_serial, entry_serial]);
+        assert!(!exit_session.return_valid().await);
+        stream.write_all(b"live").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut data = [0; 4];
+        remote.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"live");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn withheld_registration_rule_does_not_block_an_active_rule() {
     timeout(WAIT, async {
         let ingress = Ingress::new(1).await;
         let ((mut exit, _session), task) = ingress.send(Some(WITHHELD)).await;
-        let (mut stream, session) = ingress.pool.take(node(1), ACTIVE).await;
+        let (mut stream, session) = ingress
+            .pool
+            .take(
+                relvo_transport::reverse::ReturnPeer::new(node(1), "tls"),
+                ACTIVE,
+            )
+            .await;
         task.await.unwrap().unwrap();
         assert_eq!(session.peer_node_id(), Some(node(1)));
         stream.write_all(b"ok").await.unwrap();
@@ -137,7 +221,7 @@ async fn registration_still_requires_an_assigned_peer_and_each_use_an_assigned_r
         let ingress = Ingress::new(1).await;
         let (_client, task) = ingress.send(Some(ACTIVE)).await;
         tokio::select! {
-            _ = ingress.pool.take(node(1), WITHHELD) => panic!("withheld rule received a socket"),
+            _ = ingress.pool.take(relvo_transport::reverse::ReturnPeer::new(node(1),"tls"), WITHHELD) => panic!("withheld rule received a socket"),
             result = task => assert!(matches!(result.unwrap(), Err(CoreError::PolicyDenied(_)))),
         }
     })
@@ -156,7 +240,13 @@ async fn parked_connection_leaves_the_only_forward_permit_available() {
             ordinary.await.unwrap(),
             Err(CoreError::RouteNotFound(ACTIVE))
         ));
-        let _connection = ingress.pool.take(node(1), ACTIVE).await;
+        let _connection = ingress
+            .pool
+            .take(
+                relvo_transport::reverse::ReturnPeer::new(node(1), "tls"),
+                ACTIVE,
+            )
+            .await;
         parked.await.unwrap().unwrap();
     })
     .await

@@ -9,7 +9,8 @@ import { usePanelEvents } from './PanelEvents';
 import { ShellDialog } from './ShellDialog';
 import type { RelvoNavItem } from './plugins';
 
-const eventLabels: Record<PanelEventType, string> = {
+const eventLabels: Record<PanelEventType, string | null> = {
+  'route.rate': null, 'route.stage_changed': 'routeStatus',
   'route.status': 'routeStatus', 'route.changed': 'routeChanged', route_reactivated: 'routeRestored',
   'node.metrics': 'metrics', 'diag.progress': 'diagnostics', 'reachability.result': 'reachability',
   'ringlog.snapshot': 'snapshot', 'upgrade.status': 'upgrade', 'quota.grant_changed': 'grant',
@@ -42,7 +43,9 @@ export function useSessionActivity(items: RelvoNavItem[]) {
       });
     };
     const stopEvents = subscribe(event => {
-      if (Object.hasOwn(eventLabels, event.type)) record(eventLabels[event.type as PanelEventType]);
+      if (!Object.hasOwn(eventLabels, event.type)) return;
+      const label = eventLabels[event.type as PanelEventType];
+      if (label) record(label);
     });
     const stopActions = client.getMutationCache().subscribe(event => {
       if (event.type === 'added' && page) actionPages.current.set(event.mutation, page);

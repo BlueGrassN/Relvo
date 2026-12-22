@@ -48,8 +48,8 @@ describe('alignBuckets', () => {
       'day',
     );
     expect(points).toEqual([
-      { bucket: '2026-06-10T00:00:00Z', billed: 15, wire: 12, nicCounted: 20 },
-      { bucket: '2026-06-11T00:00:00Z', billed: 7, wire: 6, nicCounted: null },
+      { bucket: '2026-06-10T00:00:00Z', billed: 15, wire: 12, forwardRx: 1, forwardTx: 2, nicCounted: 20 },
+      { bucket: '2026-06-11T00:00:00Z', billed: 7, wire: 6, forwardRx: null, forwardTx: null, nicCounted: null },
     ]);
   });
 
@@ -60,21 +60,28 @@ describe('alignBuckets', () => {
       'day',
     );
     expect(points).toEqual([
-      { bucket: '2026-06-09T16:00:00Z', billed: null, wire: null, nicCounted: 99 },
-      { bucket: '2026-06-10T00:00:00Z', billed: 10, wire: 8, nicCounted: null },
+      { bucket: '2026-06-09T16:00:00Z', billed: null, wire: null, forwardRx: 1, forwardTx: 2, nicCounted: 99 },
+      { bucket: '2026-06-10T00:00:00Z', billed: 10, wire: 8, forwardRx: null, forwardTx: null, nicCounted: null },
     ]);
   });
 
-  it('minute view suppresses the NIC series (no server node minute buckets)', () => {
+  it('excludes node rows from a different bucket size', () => {
     const points = alignBuckets(
       [routeRow({ bucket_type: 'minute', bucket_start: '2026-06-10T00:00:00Z', billed_bytes: 3 })],
       [nodeRow('2026-06-10T00:00:00Z', 50)],
       'minute',
     );
     expect(points).toEqual([
-      { bucket: '2026-06-10T00:00:00Z', billed: 3, wire: 0, nicCounted: null },
+      { bucket: '2026-06-10T00:00:00Z', billed: 3, wire: 0, forwardRx: null, forwardTx: null, nicCounted: null },
     ]);
     expect(alignBuckets([], [nodeRow('2026-06-10T00:00:00Z', 50)], 'minute')).toEqual([]);
+  });
+
+  it('retains per-hop receive, transmit and counted quota as distinct minute totals', () => {
+    const bucket = '2026-06-10T00:00:00Z';
+    const row = { ...nodeRow(bucket, 3), bucket_type: 'minute' as const };
+    expect(alignBuckets([], [row, { ...row, node_id: 'n2', nic_rx_bytes: 0 }], 'minute'))
+      .toEqual([{ bucket, billed: null, wire: null, forwardRx: 1, forwardTx: 4, nicCounted: 6 }]);
   });
 
   it('returns [] for no rows', () => {

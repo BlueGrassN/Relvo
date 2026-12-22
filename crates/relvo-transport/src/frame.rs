@@ -1,5 +1,6 @@
-//! Unified Relvo RV v1 handshake and UDP-over-stream framing.
+//! Relvo RV handshake and UDP-over-stream framing.
 
+pub mod proxy;
 pub mod udp_mux;
 
 use thiserror::Error;
@@ -7,9 +8,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 pub const MAGIC: [u8; 2] = *b"RV";
-pub const VERSION_V1: u8 = 0x01;
+/// Sole wire format. There is no list of sender-selected destinations.
+pub const VERSION: u8 = 2;
 pub const DEFAULT_HOP_TTL: u8 = 8;
-pub const MAX_REMAINING_HOPS: usize = 7;
 pub const MAX_TARGET_LEN: usize = 512;
 pub const MAX_GRANT_PROOF_LEN: usize = 256;
 pub const MAX_UDP_DGRAM_LEN: usize = 65_507;
@@ -17,7 +18,7 @@ pub const FLAG_PROXY_PROTO: u8 = 0x01;
 pub const FLAG_REVERSE_DIR: u8 = 0x02;
 pub const FLAG_HAS_GRANT: u8 = 0x04;
 
-const FIXED_PREFIX_LEN: usize = 23;
+const FIXED_PREFIX_LEN: usize = 38;
 const KNOWN_FLAGS: u8 = FLAG_PROXY_PROTO | FLAG_REVERSE_DIR | FLAG_HAS_GRANT;
 
 #[repr(u8)]
@@ -51,15 +52,6 @@ impl FrameCmd {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NextHopSpec {
-    pub next_node_id: Uuid,
-    pub scheme_code: u8,
-    pub endpoint: String,
-    /// A zero-length wire field decodes as None.
-    pub via_endpoint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantAuth {
     pub grant_id: Uuid,
     pub proof: Vec<u8>,
@@ -71,13 +63,16 @@ pub struct RvFrameHeader {
     pub hop_ttl: u8,
     pub rule_id: Uuid,
     pub cmd: FrameCmd,
-    pub remaining_hops: Vec<NextHopSpec>,
+    /// Zero on the wire for operations without a forwarding plan.
+    pub plan: Option<[u8; 16]>,
     pub target: String,
     pub grant: Option<GrantAuth>,
 }
 
 #[derive(Debug, Error)]
 pub enum FrameError {
+    #[error("invalid local route header")]
+    InvalidRouteStage,
     #[error("invalid magic bytes: {0:?}")]
     InvalidMagic([u8; 2]),
     #[error("unsupported version: {0}")]
@@ -86,12 +81,8 @@ pub enum FrameError {
     InvalidFlags(u8),
     #[error("hop ttl exhausted (must be >= 1)")]
     HopTtlExhausted,
-    #[error("too many remaining hops: {0}")]
-    TooManyHops(usize),
     #[error("unknown command: {0:#04x}")]
     UnknownCommand(u8),
-    #[error("unassigned hop scheme code: {0:#04x}")]
-    InvalidSchemeCode(u8),
     #[error("invalid endpoint or target length: {0}")]
     InvalidAddrLen(usize),
     #[error("address is not valid utf-8")]
@@ -116,11 +107,23 @@ fn validate_flags_and_ttl(flags: u8, hop_ttl: u8) -> Result<(), FrameError> {
     Ok(())
 }
 
-fn validate_scheme_code(code: u8) -> Result<(), FrameError> {
-    if matches!(code, 0x01..=0x04 | 0x10..=0xff) {
-        return Ok(());
+fn validate_plan(
+    plan: Option<[u8; 16]>,
+    flags: u8,
+    cmd: FrameCmd,
+    ttl: u8,
+) -> Result<(), FrameError> {
+    // Only the first TCP edge of a two-hop plan can carry a scoped
+    // authorization. Dispatch authenticates and consumes it before relay.
+    let allowed = match (flags, cmd) {
+        (0 | FLAG_PROXY_PROTO, FrameCmd::TcpConnect | FrameCmd::UdpMux) => true,
+        (FLAG_HAS_GRANT, FrameCmd::TcpConnect) => ttl == 2,
+        _ => false,
+    };
+    if plan.is_some_and(|tag| tag == [0; 16] || !allowed) {
+        return Err(FrameError::InvalidRouteStage);
     }
-    Err(FrameError::InvalidSchemeCode(code))
+    Ok(())
 }
 
 fn addr_len(len: usize, min: usize) -> Result<u16, FrameError> {
@@ -159,41 +162,24 @@ async fn read_addr<R: AsyncRead + Unpin>(reader: &mut R, min: usize) -> Result<S
     Ok(text.to_owned())
 }
 
-/// Validates and writes a complete RV v1 header.
+/// Validate the complete header before writing any bytes.
 pub async fn write_header<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &RvFrameHeader,
 ) -> Result<(), FrameError> {
     validate_flags_and_ttl(frame.flags, frame.hop_ttl)?;
-    let count = frame.remaining_hops.len();
-    if count > MAX_REMAINING_HOPS {
-        return Err(FrameError::TooManyHops(count));
-    }
-    let hop_count = u8::try_from(count).map_err(|_| FrameError::TooManyHops(count))?;
+    validate_plan(frame.plan, frame.flags, frame.cmd, frame.hop_ttl)?;
     if (frame.flags & FLAG_HAS_GRANT != 0) != frame.grant.is_some() {
         return Err(FrameError::GrantFlagMismatch);
     }
 
-    for hop in &frame.remaining_hops {
-        validate_scheme_code(hop.scheme_code)?;
-    }
-
-    let mut wire = Vec::with_capacity(FIXED_PREFIX_LEN);
+    let mut wire =
+        Vec::with_capacity(FIXED_PREFIX_LEN + 2 + frame.target.len().min(MAX_TARGET_LEN));
     wire.extend_from_slice(&MAGIC);
-    wire.extend_from_slice(&[VERSION_V1, frame.flags, frame.hop_ttl]);
+    wire.extend_from_slice(&[VERSION, frame.flags, frame.hop_ttl]);
     wire.extend_from_slice(frame.rule_id.as_bytes());
-    wire.extend_from_slice(&[frame.cmd as u8, hop_count]);
-    for hop in &frame.remaining_hops {
-        let via = hop.via_endpoint.as_deref().unwrap_or_default();
-        wire.extend_from_slice(hop.next_node_id.as_bytes());
-        wire.push(hop.scheme_code);
-        append_field(
-            &mut wire,
-            addr_len(hop.endpoint.len(), 1)?,
-            hop.endpoint.as_bytes(),
-        );
-        append_field(&mut wire, addr_len(via.len(), 0)?, via.as_bytes());
-    }
+    wire.push(frame.cmd as u8);
+    wire.extend_from_slice(&frame.plan.unwrap_or_default());
     append_field(
         &mut wire,
         addr_len(frame.target.len(), frame.cmd.target_min_len())?,
@@ -208,49 +194,24 @@ pub async fn write_header<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Reads one RV v1 header, leaving the stream positioned at the following payload.
+/// Read only the handshake, preserving the first byte of application data.
 pub async fn read_header<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<RvFrameHeader, FrameError> {
-    let prefix: [u8; FIXED_PREFIX_LEN] = read_array(reader).await?;
-    let [
-        first,
-        second,
-        version,
-        flags,
-        hop_ttl,
-        rule_id @ ..,
-        cmd,
-        count,
-    ] = prefix;
-    let magic = [first, second];
+    let [a, b, version, flags, hop_ttl] = read_array(reader).await?;
+    let magic = [a, b];
     if magic != MAGIC {
         return Err(FrameError::InvalidMagic(magic));
     }
-    if version != VERSION_V1 {
+    if version != VERSION {
         return Err(FrameError::UnsupportedVersion(version));
     }
     validate_flags_and_ttl(flags, hop_ttl)?;
-    let cmd = FrameCmd::from_wire(cmd)?;
-    let count = usize::from(count);
-    if count > MAX_REMAINING_HOPS {
-        return Err(FrameError::TooManyHops(count));
-    }
-
-    let mut remaining_hops = Vec::with_capacity(count);
-    for _ in 0..count {
-        let next_node_id = Uuid::from_bytes(read_array(reader).await?);
-        let scheme_code = reader.read_u8().await?;
-        validate_scheme_code(scheme_code)?;
-        let endpoint = read_addr(reader, 1).await?;
-        let via = read_addr(reader, 0).await?;
-        remaining_hops.push(NextHopSpec {
-            next_node_id,
-            scheme_code,
-            endpoint,
-            via_endpoint: (!via.is_empty()).then_some(via),
-        });
-    }
+    let rule_id = Uuid::from_bytes(read_array(reader).await?);
+    let cmd = FrameCmd::from_wire(reader.read_u8().await?)?;
+    let tag = read_array(reader).await?;
+    let plan = (tag != [0; 16]).then_some(tag);
+    validate_plan(plan, flags, cmd, hop_ttl)?;
     let target = read_addr(reader, cmd.target_min_len()).await?;
     let grant = if flags & FLAG_HAS_GRANT != 0 {
         let grant_id = Uuid::from_bytes(read_array(reader).await?);
@@ -265,9 +226,9 @@ pub async fn read_header<R: AsyncRead + Unpin>(
     Ok(RvFrameHeader {
         flags,
         hop_ttl,
-        rule_id: Uuid::from_bytes(rule_id),
+        rule_id,
         cmd,
-        remaining_hops,
+        plan,
         target,
         grant,
     })

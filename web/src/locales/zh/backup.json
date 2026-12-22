@@ -2,8 +2,8 @@
   "title": "备份与恢复",
   "backToSettings": "返回系统设置",
   "scope": {
-    "title": "SQLite 备份",
-    "body": "支持 SQLite 数据库，暂不支持 PostgreSQL。"
+    "title": "加密备份",
+    "body": "请将备份文件和口令分开保存。恢复前先校验归档，再按目标数据库的提示操作。"
   },
   "export": {
     "encrypted": "下载加密备份",
@@ -28,8 +28,9 @@
     "noFile": "尚未选择备份文件。",
     "doNotClose": "校验期间请留在此页。确认恢复后，数据会在面板下次重启时替换。",
     "epochWarning": "下次重启面板时，恢复才会生效。集群版本（cluster_epoch）会更新，节点重连时将全量同步。",
-    "preflightScope": "这里只检查备份的解密结果、完整性和格式。备份之后吊销的节点证书和独立的 Pro 签名授权需要另行核对。",
-    "isolationWarning": "重启前，先阻止节点连接目标面板。恢复后，按最新记录核对已吊销的节点证书。Pro 用户还需验证签名授权，授权不在备份内。全部核对后再允许节点连接。",
+    "preflightScope": "这里只检查备份的解密结果、完整性和格式。备份之后吊销的节点证书需要另行核对。",
+    "offlineImport": "当前数据库需要离线恢复。请停止目标面板，按照部署文档将归档导入独立空库。",
+    "isolationWarning": "重启前，先阻止节点连接目标面板。恢复后，按最新记录核对已吊销的节点证书，确认无误后再允许节点连接。",
     "confirmCheckbox": "我了解恢复将在重启时生效并触发全量同步。我会在完成核对后再让节点连接。",
     "lastStageReceipt": "本页最近一次暂存确认",
     "stagedFile": "提交的文件",
@@ -145,9 +146,8 @@
     "QUOTA_EXCEEDED": "配额已用尽。",
     "SSRF_BLOCKED": "目标被 SSRF 策略拦截。",
     "VALIDATION_FAILED": "校验失败：{{field}}。",
-    "PRO_FEATURE_REQUIRED": "当前账号无权执行此备份操作。",
     "INTERNAL_ERROR": "服务器内部错误。",
-    "UNAVAILABLE": "此面板上的备份操作不可用，请确认已配置 SQLite 加密备份。",
+    "UNAVAILABLE": "此面板上的备份操作不可用，请确认已配置加密备份。",
     "NETWORK_ERROR": "网络错误。",
     "UNKNOWN_ERROR": "未知错误。"
   },
@@ -157,5 +157,15 @@
     "export": "下载备份",
     "schedule": "定时备份",
     "restore": "恢复备份"
+  },
+  "lastRun": {
+    "title": "本次启动后最近一次定时备份",
+    "empty": "暂无结果。可重新加载查看最新状态。",
+    "completed": "本地备份已保存。",
+    "config_failed": "无法读取定时备份配置，请检查设置和存储。",
+    "export_failed": "本地导出失败，请检查数据库和备份目录。本次未推送到异地。",
+    "delivery_failed": "本地备份已保存。请检查推送失败的目标并重试。",
+    "failed": "推送失败的目标为 {{sinks}}",
+    "pushed": "已推送到 {{sinks}}"
   }
 }

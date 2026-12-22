@@ -9,17 +9,15 @@ use uuid::Uuid;
 use super::endpoint::{ingress_endpoint_of, node_groups};
 use super::model::{RouteInput, expanded_ports};
 use super::ports::{
-    ExistingRoute, IngressScope, candidate_nodes, check_route, load_existing, reservation,
-    resolve_for_nodes, workspace_usage,
+    ExistingRoute, IngressScope, candidate_nodes, check_route, lookup::Lookup, reservation,
+    resolve_interval, workspace_usage,
 };
 use super::scalars::{validate_hops_shape, validate_scalars, validate_targets};
-use super::{Capabilities, direct, streams};
+use super::{Capabilities, direct, extension::PathStage, load_existing, streams};
 use crate::dto::enums::{NodeGroupRole, NodeOrigin, Protocol};
 use crate::entity::{node, node_group, node_group_member, route, workspace};
 use crate::error::{ApiError, ErrorCode};
-use crate::services::loop_check::{
-    DEFAULT_HOP_TTL, HopEdge, LoopError, check_route_hops_with_ingress,
-};
+use crate::services::loop_check::{HopEdge, LoopError, check_bounded_path};
 use crate::services::quota::{QuotaService, conflict, map_db, not_found, validation, with_params};
 
 pub struct Prepared {
@@ -80,6 +78,7 @@ fn check_loops(
     candidates: &[node::Model],
     pinned: bool,
     edges: &[HopEdge],
+    limit: u8,
 ) -> Result<(), ApiError> {
     if edges.is_empty() {
         return Ok(());
@@ -94,11 +93,12 @@ fn check_loops(
                 "ingress endpoint cannot be resolved for pinned node",
             )
         })?;
-        return check_route_hops_with_ingress(
+        return check_bounded_path(
             Some(model.id),
             Some(endpoint.as_str()),
             edges,
-            DEFAULT_HOP_TTL,
+            limit,
+            usize::from(limit),
         )
         .map_err(map_loop_error);
     }
@@ -110,8 +110,14 @@ fn check_loops(
         if endpoint.is_some() {
             any_endpoint = true;
         }
-        check_route_hops_with_ingress(Some(model.id), endpoint.as_deref(), edges, DEFAULT_HOP_TTL)
-            .map_err(map_loop_error)?;
+        check_bounded_path(
+            Some(model.id),
+            endpoint.as_deref(),
+            edges,
+            limit,
+            usize::from(limit),
+        )
+        .map_err(map_loop_error)?;
     }
     if !any_endpoint {
         return Err(validation(
@@ -159,7 +165,7 @@ async fn resolve_ingress<C: ConnectionTrait>(
         ));
     }
 
-    // For direct failover this group is also the outbound placement.
+    // For a direct route this group is also the outbound placement.
     // Cover DNS names too, since resolution only happens on the node.
     if input.targets.len() > 1
         && input.targets.iter().any(|target| target.allow_private_lan)
@@ -262,7 +268,7 @@ async fn check_external_ref<C: ConnectionTrait>(
     Ok(())
 }
 
-async fn admission_workspace<C: ConnectionTrait>(
+pub async fn admission_workspace<C: ConnectionTrait>(
     conn: &C,
     id: Uuid,
 ) -> Result<workspace::Model, ApiError> {
@@ -300,72 +306,180 @@ pub(crate) async fn prepare_with_capabilities<C: ConnectionTrait>(
     exclude_id: Option<Uuid>,
     capabilities: &Capabilities,
 ) -> Result<Prepared, ApiError> {
-    prepare_listener(conn, input, existing, exclude_id, capabilities, None).await
+    prepare_listener(
+        conn,
+        input,
+        Source::Snapshot(existing),
+        exclude_id,
+        capabilities,
+    )
+    .await
 }
 
 async fn normalize_route<C: ConnectionTrait>(
     conn: &C,
     input: &mut RouteInput,
     capabilities: &Capabilities,
-) -> Result<bool, ApiError> {
+) -> Result<(bool, Vec<PathStage>), ApiError> {
     if input.hops.iter().any(|hop| hop.origin == NodeOrigin::Peer) {
         return Err(validation("hops", "peer routes require a separate binding"));
     }
     validate_scalars(input)?;
     if input.targets.len() > 1 {
-        direct::normalize(input, capabilities.selector.as_deref())?;
+        let validate = capabilities
+            .streams
+            .targets
+            .filter(|_| capabilities.selector.is_some())
+            .ok_or_else(|| {
+                validation("targets", "multiple targets require a registered selector")
+            })?;
+        validate(input)?;
+        direct::normalize(input)?;
     } else {
         validate_targets(input)?;
     }
-    let weighted = super::weighted::requested(input);
-    if weighted {
-        let enabled = capabilities.streams.weighted_tls && capabilities.selector.is_some();
-        super::weighted::authorize(conn, input, enabled).await?;
+    let policy = capabilities.streams.policy_for(input);
+    if policy.is_none() && input.hops.iter().any(|h| h.selection.is_some()) {
+        return Err(validation("hops.selection", "unregistered path provider"));
     }
+    let mut stages = Vec::new();
+    input.shared_egress_group = if let Some(policy) = policy {
+        if capabilities.selector.is_none() {
+            return Err(validation("hops", "missing path selector"));
+        }
+        super::extension::lock_groups(
+            conn,
+            input.hops.iter().filter_map(crate::dto::HopDto::group_id),
+        )
+        .await?;
+        let plan = policy.authorize(conn, input).await?;
+        stages = plan.stages;
+        plan.shared_egress_group
+    } else {
+        None
+    };
     let assigned = streams::normalize(input, capabilities.streams)?;
     validate_hops_shape(input)?;
-    Ok(assigned || weighted)
+    Ok((assigned || policy.is_some(), stages))
+}
+
+fn check_path(
+    input: &RouteInput,
+    candidates: &[node::Model],
+    path_limit: u8,
+) -> Result<(), ApiError> {
+    // Loop check seeded per ingress candidate (pinned node, else
+    // every ingress-group member) with DB-resolved endpoints.
+    // Return sockets deliberately dial the ingress itself. bind() has
+    // checked distinct enrolled node IDs and the sole allowed endpoint.
+    let edges = if input.direction == crate::dto::enums::TunnelDirection::Reverse {
+        Vec::new()
+    } else {
+        hop_edges(input)
+    };
+    let pinned = input.pinned_ingress_node_id.is_some();
+    if input.shared_egress_group.is_some() {
+        // Alternative destinations are not consecutive forwarding stages.
+        for edge in &edges {
+            check_loops(candidates, pinned, std::slice::from_ref(edge), path_limit)?;
+        }
+    } else {
+        check_loops(candidates, pinned, &edges, path_limit)?;
+    }
+    Ok(())
+}
+
+/// A selected member can only vary the current edge. Validate each
+/// substitute against all fixed and preferred edges. The provider also
+/// enforces disjoint candidate identities and endpoints across all edges.
+fn check_additional_members(
+    input: &RouteInput,
+    ingress: &[node::Model],
+    limit: u8,
+    stages: &[PathStage],
+) -> Result<(), ApiError> {
+    if stages.is_empty() {
+        return Ok(());
+    }
+    let mut path = hop_edges(input);
+    if stages.len() != path.len() {
+        return Err(validation("hops", "invalid provider edge count"));
+    }
+    for (index, stage) in stages.iter().enumerate() {
+        let preferred = path[index].clone();
+        for member in stage.members.iter().skip(1) {
+            path[index] = HopEdge {
+                node_id: member.node_id,
+                scheme: member.scheme.clone(),
+                endpoint: member.endpoint.clone(),
+                via_endpoint: (!member.via_endpoint.is_empty())
+                    .then(|| member.via_endpoint.clone()),
+            };
+            check_loops(
+                ingress,
+                input.pinned_ingress_node_id.is_some(),
+                &path,
+                limit,
+            )?;
+        }
+        path[index] = preferred;
+    }
+    Ok(())
+}
+
+fn unsigned_udp_error() -> ApiError {
+    with_params(
+        ErrorCode::ValidationFailed,
+        relvo_proto::SIGNED_TUNNEL_UDP_UNAVAILABLE,
+        [
+            ("field".to_owned(), "protocol".to_owned()),
+            (
+                "reason_code".to_owned(),
+                "signed_tunnel_udp_unavailable".to_owned(),
+            ),
+        ],
+    )
+}
+
+pub(super) enum Source<'a> {
+    Current,
+    Batch(&'a mut super::batch::listeners::Listeners),
+    Snapshot(&'a [ExistingRoute]),
 }
 
 pub(super) async fn prepare_listener<C: ConnectionTrait>(
     conn: &C,
     input: &mut RouteInput,
-    existing: &[ExistingRoute],
+    source: Source<'_>,
     exclude_id: Option<Uuid>,
     capabilities: &Capabilities,
-    batch: Option<&mut super::batch::listeners::Listeners>,
 ) -> Result<Prepared, ApiError> {
-    let assigned = normalize_route(conn, input, capabilities).await?;
+    let (assigned, stages) = normalize_route(conn, input, capabilities).await?;
 
     // Dedupe trusted proxies preserving order.
     let mut seen = std::collections::HashSet::new();
     input.trusted_proxies.retain(|v| seen.insert(v.clone()));
 
     let workspace = admission_workspace(conn, input.workspace_id).await?;
-    let signed_udp = streams::udp_mux_eligible(input);
+    let path_limit = capabilities.streams.path_limit();
+    if input.hops.len() > usize::from(path_limit) && input.shared_egress_group.is_none() {
+        return Err(map_loop_error(LoopError::TooManyHops(input.hops.len())));
+    }
+    let signed_udp = streams::udp_eligible(input, path_limit, capabilities.streams);
     if !input.hops.is_empty() && input.protocol != Protocol::Tcp && !signed_udp {
-        return Err(with_params(
-            ErrorCode::ValidationFailed,
-            relvo_proto::SIGNED_TUNNEL_UDP_UNAVAILABLE,
-            [
-                ("field".to_owned(), "protocol".to_owned()),
-                (
-                    "reason_code".to_owned(),
-                    "signed_tunnel_udp_unavailable".to_owned(),
-                ),
-            ],
-        ));
+        return Err(unsigned_udp_error());
     }
 
     super::hops::require_assignable(&input.hops)?;
-    if signed_udp && (workspace.id.is_nil() || workspace.status != "active") {
+    let planned = streams::planned(input, capabilities.streams);
+    if (planned || signed_udp) && (workspace.id.is_nil() || workspace.status != "active") {
         return Err(validation(
             "workspace_id",
-            "signed UDP requires an active workspace",
+            "signed paths require an active workspace",
         ));
     }
     let (group, candidates) = resolve_ingress(conn, input).await?;
-    super::reverse::bind(input, &candidates)?;
+    super::reverse::bind(input, &candidates, capabilities.streams)?;
     let ingress_group_id = group.id;
 
     let egress_group_ids = super::hops::hop_egress_groups(conn, input, capabilities).await?;
@@ -378,57 +492,67 @@ pub(super) async fn prepare_listener<C: ConnectionTrait>(
     // A PostgreSQL writer can have committed a new route or group membership
     // while we waited for the ingress node locks. SQLite uses BEGIN IMMEDIATE.
     let refreshed;
-    let existing = if let Some(batch) = batch {
-        batch.refresh(conn).await?
-    } else if conn.get_database_backend() == DbBackend::Postgres {
-        refreshed = load_existing(conn).await?;
-        &refreshed[..]
+    let lookup;
+    let (existing, compact) = match source {
+        Source::Batch(batch) => (batch.refresh(conn).await?, None),
+        Source::Current => {
+            lookup = Lookup::current(conn, input, exclude_id).await?;
+            (lookup.rows.as_slice(), Some(&lookup))
+        }
+        Source::Snapshot(_) if conn.get_database_backend() == DbBackend::Postgres => {
+            refreshed = load_existing(conn).await?;
+            (refreshed.as_slice(), None)
+        }
+        Source::Snapshot(existing) => (existing, None),
+    };
+    let filtered;
+    let existing = if let Some(id) = capabilities.reservation {
+        filtered = super::reserved::consume(id, input, existing)?;
+        filtered.as_slice()
     } else {
         existing
     };
-    let (start, end) = resolve_for_nodes(input, existing, exclude_id, &candidates, &scope)?;
+    let (start, end) = resolve_interval(input, existing, exclude_id, &candidates, &scope)?;
     input.listen_port_start = start;
     input.listen_port_end = end;
-    check_runtime_shape(input)?;
+    if let Err(error) = super::ports::check_expansion((start, end)) {
+        let Some(flow) = capabilities.flow.as_ref() else {
+            return Err(error);
+        };
+        if !flow.accepts_listener(input).await {
+            return Err(error);
+        }
+    } else {
+        check_runtime_shape(input)?;
+    }
     let new_expanded = expanded_ports(start, end);
 
-    // Loop check seeded per ingress candidate (pinned node, else
-    // every ingress-group member) with DB-resolved endpoints.
-    // Return sockets deliberately dial the ingress itself. bind() has
-    // checked distinct enrolled node IDs and the sole allowed endpoint.
-    let edges = if input.direction == crate::dto::enums::TunnelDirection::Reverse {
-        Vec::new()
-    } else {
-        hop_edges(input)
-    };
     if existing.iter().filter_map(|r| r.dedicated_node).any(|id| {
         candidates.iter().any(|node| node.id == id)
             || input.hops.iter().any(|hop| hop.node_id == id)
+            || stages
+                .iter()
+                .any(|stage| stage.members.iter().any(|h| h.node_id == id))
     }) {
         return Err(conflict("choose a node without an active peer agreement"));
     }
-    if assigned || signed_udp {
+    if assigned || signed_udp || planned {
         streams::check_ingresses(input, &candidates)?;
     }
-    check_loops(&candidates, input.pinned_ingress_node_id.is_some(), &edges)?;
+    check_path(input, &candidates, path_limit)?;
+    check_additional_members(input, &candidates, path_limit, &stages)?;
     direct::check_listener(input, &group, &candidates)?;
 
-    // Quota caps against the earliest-expiry active grant's policy.
-    if let Some(caps) = QuotaService::resolve_policy(conn, input.workspace_id).await? {
-        caps.check_route(
-            ingress_group_id,
-            &egress_group_ids,
-            input.protocol,
-            !input.hops.is_empty(),
-        )?;
-        let (count, ports_sum) = workspace_usage(existing, input.workspace_id, exclude_id);
-        let resulting_ports = ports_sum + new_expanded;
-        let (current, is_create) = match exclude_id {
-            None => (count, true),
-            Some(_) => (count + 1, false),
-        };
-        caps.check_counts(current, resulting_ports, is_create)?;
-    }
+    check_capacity(
+        conn,
+        input,
+        existing,
+        compact,
+        exclude_id,
+        ingress_group_id,
+        &egress_group_ids,
+    )
+    .await?;
 
     // Check all lifecycle states on the actual ingress nodes.
     for listeners in [existing, &reservation::retained(existing)] {
@@ -440,4 +564,44 @@ pub(super) async fn prepare_listener<C: ConnectionTrait>(
         egress_group_ids,
         new_expanded,
     })
+}
+
+/// Include the proven disjoint listeners when applying the earliest-expiry
+/// active grant to the workspace. Anonymous holds never contribute.
+async fn check_capacity<C: ConnectionTrait>(
+    conn: &C,
+    input: &RouteInput,
+    existing: &[ExistingRoute],
+    compact: Option<&Lookup>,
+    exclude_id: Option<Uuid>,
+    ingress_group_id: Uuid,
+    egress_group_ids: &[Uuid],
+) -> Result<(), ApiError> {
+    if let Some(caps) = QuotaService::resolve_policy(conn, input.workspace_id).await? {
+        caps.check_route(
+            ingress_group_id,
+            egress_group_ids,
+            input.protocol,
+            !input.hops.is_empty(),
+        )?;
+        let (count, ports_sum) = workspace_usage(existing, input.workspace_id, exclude_id);
+        let additional = match compact {
+            Some(view) => view.additional(conn, input.workspace_id).await?,
+            None => 0,
+        };
+        let (reserved_rules, reserved_ports) =
+            super::ports::holds::workspace_usage(conn, input.workspace_id).await?;
+        let count = count + additional + reserved_rules;
+        let resulting_ports = ports_sum
+            + additional
+            + reserved_ports
+            + expanded_ports(input.listen_port_start, input.listen_port_end);
+        let (current, is_create) = match exclude_id {
+            None => (count, true),
+            Some(_) => (count + 1, false),
+        };
+        caps.check_counts(current, resulting_ports, is_create)?;
+    }
+
+    Ok(())
 }

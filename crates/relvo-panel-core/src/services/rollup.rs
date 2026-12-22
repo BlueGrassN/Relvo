@@ -7,6 +7,7 @@
 //! additive upserts), `prune` (TTL cleanup).
 
 pub mod buckets;
+pub(crate) mod interfaces;
 pub mod prune;
 pub mod store;
 
@@ -64,6 +65,7 @@ impl RollupService {
         if let Some(to) = query.to {
             select = select.filter(traffic_rollup::Column::BucketStart.lte(to));
         }
+        let window = prune::RollupWindow::at(Utc::now());
         let rows = select
             .order_by_asc(traffic_rollup::Column::BucketStart)
             .order_by_asc(traffic_rollup::Column::BucketType)
@@ -73,15 +75,17 @@ impl RollupService {
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                parse_bucket_type(&row.bucket_type).map(|bucket| TrafficRollupResponse {
-                    route_id: row.route_id,
-                    bucket_type: bucket,
-                    bucket_start: row.bucket_start,
-                    raw_in_bytes: row.raw_in_bytes,
-                    raw_out_bytes: row.raw_out_bytes,
-                    wire_bytes: row.wire_bytes,
-                    billed_bytes: row.billed_bytes,
-                })
+                parse_bucket_type(&row.bucket_type)
+                    .filter(|kind| window.keeps(*kind, row.bucket_start))
+                    .map(|bucket| TrafficRollupResponse {
+                        route_id: row.route_id,
+                        bucket_type: bucket,
+                        bucket_start: row.bucket_start,
+                        raw_in_bytes: row.raw_in_bytes,
+                        raw_out_bytes: row.raw_out_bytes,
+                        wire_bytes: row.wire_bytes,
+                        billed_bytes: row.billed_bytes,
+                    })
             })
             .collect())
     }
@@ -105,7 +109,7 @@ impl RollupService {
             .map(|row| row.workspace_id))
     }
 
-    /// Node NIC rollups for one node (`hour`/`day` buckets only).
+    /// Per-minute, hourly and daily transfer totals for one node.
     pub async fn node_rollups(
         &self,
         node_id: Uuid,
@@ -123,6 +127,7 @@ impl RollupService {
         if let Some(to) = query.to {
             select = select.filter(node_traffic_rollup::Column::BucketStart.lte(to));
         }
+        let window = prune::RollupWindow::at(Utc::now());
         let rows = select
             .order_by_asc(node_traffic_rollup::Column::BucketStart)
             .order_by_asc(node_traffic_rollup::Column::BucketType)
@@ -132,14 +137,16 @@ impl RollupService {
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                parse_bucket_type(&row.bucket_type).map(|bucket| NodeTrafficRollupResponse {
-                    node_id: row.node_id,
-                    bucket_type: bucket,
-                    bucket_start: row.bucket_start,
-                    nic_rx_bytes: row.nic_rx_bytes,
-                    nic_tx_bytes: row.nic_tx_bytes,
-                    counted_quota_bytes: row.counted_quota_bytes,
-                })
+                parse_bucket_type(&row.bucket_type)
+                    .filter(|kind| window.keeps(*kind, row.bucket_start))
+                    .map(|bucket| NodeTrafficRollupResponse {
+                        node_id: row.node_id,
+                        bucket_type: bucket,
+                        bucket_start: row.bucket_start,
+                        nic_rx_bytes: row.nic_rx_bytes,
+                        nic_tx_bytes: row.nic_tx_bytes,
+                        counted_quota_bytes: row.counted_quota_bytes,
+                    })
             })
             .collect())
     }

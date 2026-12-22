@@ -1,16 +1,15 @@
 //! Quota policy / grant service: CRUD, atomic grant
 //! actions, and route-admissibility caps resolved from workspace grants.
 //!
-//! Earliest-expiry live operator grant governs network rights. Supplemental
-//! grants contribute capacity and may impose stricter rule ceilings. Zero
-//! operator caps mean unlimited. Without any grants the workspace is in
+//! The earliest expiring active grant governs network rights.
+//! Zero policy caps mean unlimited. Without any grants the workspace is in
 //! per-route mode. Expired or spent grants never imply per-route mode.
 //! Shrinking a rule ceiling does not retroactively delete existing rules.
+pub mod access;
 pub(crate) mod cutoff;
 pub mod grant;
 pub mod model;
 pub mod policy;
-pub mod supplemental;
 
 use model::uuid_list;
 
@@ -281,6 +280,14 @@ impl QuotaService {
         conn: &C,
         workspace_id: Uuid,
     ) -> Result<Option<PolicyCaps>, ApiError> {
+        Self::policy_for(conn, workspace_id, access::PolicyUse::Admission).await
+    }
+
+    pub(crate) async fn policy_for<C: ConnectionTrait>(
+        conn: &C,
+        workspace_id: Uuid,
+        purpose: access::PolicyUse,
+    ) -> Result<Option<PolicyCaps>, ApiError> {
         let mut grants = quota_grant::Entity::find()
             .filter(quota_grant::Column::WorkspaceId.eq(workspace_id))
             .find_also_related(quota_policy::Entity)
@@ -291,7 +298,7 @@ impl QuotaService {
             return Ok(None);
         }
         grants.sort_by_key(|(grant, _)| (grant.expires_at.is_none(), grant.expires_at, grant.id));
-        let (grant, policy, ceiling) = supplemental::effective(&grants, Utc::now())?;
+        let (grant, policy, ceiling) = access::effective(&grants, Utc::now(), purpose)?;
         let max_rules = match ceiling {
             Some(cap) if policy.max_rules > 0 => cap.min(policy.max_rules),
             Some(cap) => cap,

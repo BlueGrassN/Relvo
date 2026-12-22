@@ -183,7 +183,8 @@ async fn manual_tcp_hops_require_a_node_and_a_projectable_scheme_on_create_and_u
     request.matcher_value = "18121".into();
     for (scheme, field) in [
         ("raw", "hops.scheme"),
-        ("cdn_wss", "hops.scheme"),
+        ("invalid!", "hops.scheme"),
+        ("cdn_wss", "hops.endpoint"),
         ("TLS", "hops.scheme"),
         ("tls", "hops.node_id"),
         ("tls", "hops.server_name"),
@@ -191,7 +192,9 @@ async fn manual_tcp_hops_require_a_node_and_a_projectable_scheme_on_create_and_u
     ] {
         let mut bad = tls.clone();
         bad.scheme = scheme.into();
-        if field == "hops.node_id" {
+        if field == "hops.endpoint" {
+            bad.endpoint.push_str("/path#fragment");
+        } else if field == "hops.node_id" {
             bad.node_id = Uuid::nil();
             bad.via_endpoint.clone_from(&bad.endpoint);
         } else if field == "hops.hop_index" {
@@ -247,6 +250,18 @@ async fn manual_tcp_hops_require_a_node_and_a_projectable_scheme_on_create_and_u
     w.close().await;
 }
 
+async fn assert_exit_withdrawn(db: &DatabaseConnection, id: Uuid, exit: Uuid) {
+    use relvo_panel_core::entity::route_node_status;
+    let history = route_node_status::Entity::find_by_id((id, exit))
+        .one(db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(history.state, route_node_status::WITHDRAWN);
+    assert!(history.applied_version > 0);
+    assert!(history.actual_listen_port.is_none());
+}
+
 #[tokio::test]
 async fn failback_requires_fresh_acks_from_ingress_relay_and_returning_exit() {
     use relvo_panel_core::{
@@ -270,14 +285,45 @@ async fn failback_requires_fresh_acks_from_ingress_relay_and_returning_exit() {
         state: "synced".into(),
         last_error: String::new(),
         applied_version: node_version(&w.db, node_id).await,
+        actual_listen_port: std::num::NonZeroU16::new(if node_id == w.node_in { 18120 } else { 0 }),
     };
+    for (phase, expected) in [
+        ("received", SyncState::Received),
+        ("bound", SyncState::Bound),
+    ] {
+        let mut report = ack(w.node_in).await;
+        report.state = phase.into();
+        if phase == "received" {
+            report.actual_listen_port = None;
+        }
+        sink.upsert_bound(&source, &[report], None).await.unwrap();
+        let status = service
+            .node_status(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.node_id == w.node_in)
+            .unwrap();
+        assert_eq!(status.state, expected);
+        assert_eq!(status.applied_version, 0);
+        assert!(status.desired_version > 0);
+        assert_eq!(status.reported_version, status.desired_version);
+        assert_ne!(status.config_revision, "");
+    }
     for exit in [w.node_egress, w.node_hybrid] {
         for node in [w.node_in, w.node_relay, exit] {
             let status = ack(node).await;
             assert!(matches!(
-                sink.upsert_bound(&source, &[status]).await.unwrap()[..],
+                sink.upsert_bound(&source, &[status], None).await.unwrap()[..],
                 [StatusResult::Stored]
             ));
+        }
+        let statuses = service.node_status(id).await.unwrap();
+        for status in statuses {
+            assert_eq!(
+                status.actual_listen_port,
+                (status.node_id == w.node_in).then_some(18120)
+            );
         }
         let old = ack(w.node_relay).await;
         let next = if exit == w.node_egress {
@@ -297,17 +343,23 @@ async fn failback_requires_fresh_acks_from_ingress_relay_and_returning_exit() {
             );
         }
         assert!(matches!(
-            sink.upsert_bound(&source, &[old]).await.unwrap()[..],
+            sink.upsert_bound(&source, &[old], None).await.unwrap()[..],
             [StatusResult::Superseded]
         ));
         let states = service.node_status(id).await.unwrap();
-        assert_eq!(states.len(), 4);
+        assert_eq!(states.len(), 3);
         assert!(states.iter().all(|s| s.state == SyncState::Pending));
-        assert!(states.iter().filter(|s| s.applied_version > 0).count() >= 3);
+        assert!(states.iter().all(|s| s.actual_listen_port.is_none()));
+        assert!(states.iter().all(|s| s.node_id != exit));
+        assert_eq!(
+            states.iter().filter(|s| s.applied_version > 0).count(),
+            if exit == w.node_egress { 2 } else { 3 }
+        );
+        assert_exit_withdrawn(&w.db, id, exit).await;
     }
     for node in [w.node_in, w.node_egress, w.node_relay] {
         let report = ack(node).await;
-        sink.upsert_bound(&source, &[report]).await.unwrap();
+        sink.upsert_bound(&source, &[report], None).await.unwrap();
         let states = service.node_status(id).await.unwrap();
         let relay = states.iter().find(|s| s.node_id == w.node_relay).unwrap();
         assert_eq!(relay.state == SyncState::Synced, node == w.node_relay);
@@ -339,9 +391,10 @@ async fn pinned_routes_resolve_the_same_manual_address_as_node_writes() {
         json!({"addr":"in.example","port":25}),
         json!({"addr":"in.example","port":8443,"host":"other.example"}),
         json!({"addr":"in.example","port":8443,"tunnel_listens":[{"scheme":"raw","addr":"in.example","port":9000}]}),
+        json!({"addr":"in.example","port":8443,"tunnel_listens":[{"scheme":"fixture_stream","addr":"in.example","port":9000}]}),
         json!("in.example:8443"),
         json!(["in.example", 8443]),
-        json!({"addr":"in.example","port":8443,"tunnel_listens":[["quic","in.example",9001]]}),
+        json!({"addr":"in.example","port":8443,"tunnel_listens":[["fixture_stream","in.example",9001]]}),
         json!([endpoint]),
     ] {
         let err = nodes
@@ -361,5 +414,57 @@ async fn pinned_routes_resolve_the_same_manual_address_as_node_writes() {
         .create(&request, None)
         .await
         .expect("manual endpoint is usable");
+    w.close().await;
+}
+
+#[tokio::test]
+async fn direct_group_change_tracks_current_unpinned_recipients_only() {
+    let w = setup(PolicySpec::default()).await;
+    let routes = w.routes();
+    let groups = NodeGroupService::from_state(&w.state);
+    let mut input = make_req(w.ws, w.group_hybrid, "18131");
+    let id = routes.create(&input, None).await.unwrap().id;
+    input = make_req(w.ws, w.group_hybrid, "18132");
+    input.pinned_ingress_node_id = Some(w.node_hybrid);
+    let pin = routes.create(&input, None).await.unwrap().id;
+    let current = async |rule| {
+        routes
+            .node_status(rule)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.node_id)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let one = [w.node_hybrid].into();
+    let two = [w.node_hybrid, w.node_in].into();
+    let dto = NodeGroupMemberDto {
+        group_id: w.group_hybrid,
+        node_id: w.node_in,
+        weight: 1,
+        priority: 0,
+        is_backup: false,
+    };
+    assert_eq!(current(id).await, one);
+    for _ in 0..2 {
+        groups
+            .add_member(w.group_hybrid, dto.clone())
+            .await
+            .unwrap();
+        assert_eq!(current(id).await, two);
+        assert_eq!(current(pin).await, one);
+        groups
+            .remove_member(w.group_hybrid, w.node_in)
+            .await
+            .unwrap();
+        assert_eq!(current(id).await, one);
+        assert_eq!(current(pin).await, one);
+    }
+    routes.delete(pin, None).await.unwrap();
+    groups
+        .remove_member(w.group_hybrid, w.node_hybrid)
+        .await
+        .unwrap();
+    assert!(current(id).await.is_empty());
     w.close().await;
 }

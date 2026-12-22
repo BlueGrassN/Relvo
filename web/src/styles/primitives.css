@@ -267,3 +267,9 @@
 .rv-input-icon:focus-within > svg { color: var(--primary); }
 .rv-input-icon > input { padding-left: 2.7rem; }
 .rv-input-icon > button { position: absolute; right: .25rem; top: 50%; translate: 0 -50%; }
+
+.rv-brand.rv-wordmark { width: max-content; font-weight: 700; white-space: nowrap; }
+.rv-wordmark img { display: inline-block; width: 1.32em; height: 1.32em; margin-right: .28em; vertical-align: middle; }
+.rv-wordmark strong, .rv-sitename { display: inline-block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; vertical-align: middle; }
+.rv-wordmark strong { max-width: calc(100% - 1.65em); }
+.rv-sitename { min-width: 0; max-width: 9em; }

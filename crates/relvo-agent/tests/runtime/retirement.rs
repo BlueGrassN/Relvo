@@ -5,7 +5,7 @@ use tokio::time::timeout;
 
 const LOOPBACK: &str = "127.0.0.1:0";
 
-fn assert_isolated() {
+pub(super) fn assert_isolated() {
     let expected = std::env::var_os("RELVO_TEST_NETNS").expect("use agent-retire");
     assert_eq!(
         std::fs::read_link("/proc/self/ns/net").unwrap().as_os_str(),
@@ -109,6 +109,64 @@ async fn connect(listen: u16, target: &TcpListener) -> (TcpStream, TcpStream) {
     origin.read_exact(&mut buf).await.unwrap();
     assert_eq!(buf, *b"one");
     (client, origin)
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/test-loopback-netns.sh agent-retire"]
+async fn signed_replay_repairs_one_listener_and_preserves_the_other_stream() {
+    assert_isolated();
+    timeout(Duration::from_secs(8), async {
+        let mut h = test_runtime(temp_dir("repair-listener"));
+        let target = TcpListener::bind(LOOPBACK).await.unwrap();
+        let blocked = TcpListener::bind(LOOPBACK).await.unwrap();
+        let target_port = target.local_addr().unwrap().port();
+        let busy_port = blocked.local_addr().unwrap().port();
+        let serving_port = free_port().await;
+        let a = rule(serving_port, target_port, Protocol::Tcp);
+        let mut b = rule(busy_port, target_port, Protocol::Tcp);
+        b.rule_id = RULE_B.to_owned();
+        let mut full = full_with_epoch("epoch-1", 1, vec![a, b]);
+        sign_full(&mut full, &h.signing);
+        let mut blocked = Some(blocked);
+        let mut held = None;
+        for attempt in 0..4 {
+            if attempt == 2 {
+                drop(blocked.take());
+            }
+            let report = h
+                .runtime
+                .apply_full_snapshot(&full, now_unix())
+                .await
+                .unwrap();
+            assert_eq!(report.changed, attempt == 0);
+            assert_eq!(report.statuses.len(), 2);
+            let status = |id: &str| report.statuses.iter().find(|s| s.rule_id == id).unwrap();
+            assert_eq!(status(RULE_A).sync_state, i32::from(SyncState::Applied));
+            assert_eq!(status(RULE_A).actual_listen_port, u32::from(serving_port));
+            if blocked.is_some() {
+                assert_eq!(status(RULE_B).sync_state, i32::from(SyncState::Failed));
+                assert_eq!(status(RULE_B).actual_listen_port, 0);
+                assert_eq!(
+                    status(RULE_B).error.as_ref().unwrap().params["io_kind"],
+                    "AddrInUse"
+                );
+            } else {
+                assert_eq!(status(RULE_B).sync_state, i32::from(SyncState::Applied));
+                assert_eq!(status(RULE_B).actual_listen_port, u32::from(busy_port));
+                assert!(status(RULE_B).error.is_none());
+                let (mut repaired, mut origin) = connect(busy_port, &target).await;
+                send(&mut origin, &mut repaired, b"recovered").await;
+            }
+            if attempt == 0 {
+                held = Some(connect(serving_port, &target).await);
+            }
+            let (client, origin) = held.as_mut().unwrap();
+            send(client, origin, b"request").await;
+            send(origin, client, b"response").await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

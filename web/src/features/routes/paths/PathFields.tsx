@@ -87,7 +87,7 @@ export function LegFields({ inventory, path, index, onChange, remove, original, 
   const extension = !nativeTransport(leg.transport);
   const manual = current && !leg.automatic && !extension;
   const choose = (scheme: string) => {
-    if (extension || !nativeTransport(scheme)) onChange(nodeLeg(current, scheme));
+    if (extension || leg.automatic || !leg.endpoint || !nativeTransport(scheme) || scheme === 'cdn_wss') onChange(nodeLeg(current, scheme));
     else onChange({ ...leg, transport: scheme });
   };
   const stale = current && leg.automatic && fromNode.endpoint !== leg.endpoint;
@@ -109,12 +109,12 @@ export function LegFields({ inventory, path, index, onChange, remove, original, 
         {reset && <button className="rv-btn text-xs" type="button" onClick={() => onChange(original)}>{t('restoreExit')}</button>}
       </div>
       {current && <>
-        {!fromNode.endpoint && !leg.endpoint && <SetupHint issue="missingAddress" node={current} />}
+        {leg.transport !== 'cdn_wss' && !fromNode.endpoint && !leg.endpoint && <SetupHint issue="missingAddress" node={current} />}
         {stale && <div className="rt-path-address">
           {fromNode.endpoint ? <button type="button" onClick={() => onChange(fromNode)}>{t('nodeEndpoint')}</button>
             : <SetupHint node={current} issue="missingAddress" />}
         </div>}
-        <details className="rt-path-options" open={incompatible || stale || extension || undefined}>
+        <details className="rt-path-options" open={incompatible || stale || extension || (manual && leg.transport !== 'tls' && !leg.endpoint) || undefined}>
           <summary>{t(custom ? 'custom' : 'legOptions')}</summary>
           <div className="rt-path-address">
             <FormField id={id + '-transport'} label={t('transport')}>
@@ -122,15 +122,17 @@ export function LegFields({ inventory, path, index, onChange, remove, original, 
                 onChange={e => choose(e.target.value)}>
                 <option value="tls">TLS</option>
                 <option value="wss" disabled={managed}>WSS</option>
+                <option value="cdn_wss">{t('routes:scheme.cdn_wss')}</option>
                 {options.map(o => <option key={o.scheme} value={o.scheme}>{o.label}</option>)}
                 {extension && !options.some(o => o.scheme === leg.transport)
                   && <option value={leg.transport} disabled>{leg.transport} · {t('missing')}</option>}
               </select>
             </FormField>
             {manual
-              ? <FormField id={id + '-endpoint'} label={t('endpoint')}>
+              ? <FormField id={id + '-endpoint'} label={t('endpoint')}
+                hint={leg.transport === 'cdn_wss' || leg.transport === 'wss' ? t('routes:hops.webSocket') : undefined}>
                 <input id={id + '-endpoint'} className="rv-field" placeholder="edge.example.com:8443" autoComplete="off"
-                  value={leg.endpoint} maxLength={260} onChange={e => onChange({ ...leg, endpoint: e.target.value })} />
+                  value={leg.endpoint} maxLength={leg.transport === 'tls' ? 260 : 512} onChange={e => onChange({ ...leg, endpoint: e.target.value })} />
               </FormField>
               : <p><bdi className="font-mono">{leg.endpoint}</bdi></p>}
             {!manual && !extension && <button type="button" onClick={() => onChange({ ...leg, automatic: false })}>{t('editEndpoint')}</button>}
@@ -208,7 +210,7 @@ export function PathFields({ inventory, path, onChange, hint }: PathProps & { hi
           onChange={next => change({ legs: path.legs.map((l, i) => i === index ? next : l) })}
           remove={index + 1 < path.legs.length ? () => change({ legs: path.legs.filter((_, i) => i !== index) }) : undefined} />
       ))}
-      {path.legs.length < MAX_HOPS && path.legs.every(l => nativeTransport(l.transport)) && <button type="button" className="rv-btn text-xs" onClick={addRelay}>
+      {path.legs.length < (inventory.maxHops ?? MAX_HOPS) && path.legs.every(l => nativeTransport(l.transport)) && <button type="button" className="rv-btn text-xs" onClick={addRelay}>
         <CirclePlus aria-hidden />{t('addRelay')}
       </button>}
       <FormField id="path-name" label={t('name')}>

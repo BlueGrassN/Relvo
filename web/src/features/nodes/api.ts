@@ -68,6 +68,23 @@ export function issueEnrollToken(id: string, ttlSecs?: number): Promise<EnrollTo
   });
 }
 
+export interface NodeUserRate {
+  upload_bps: number;
+  download_bps: number;
+}
+
+function userRateUrl(nodeId: string, userId: string) {
+  return `/api/v1/nodes/${enc(nodeId)}/user-rates/${enc(userId)}`;
+}
+
+export function getUserRate(nodeId: string, userId: string): Promise<NodeUserRate> {
+  return apiRequest('GET', userRateUrl(nodeId, userId));
+}
+
+export function setUserRate(nodeId: string, userId: string, body: NodeUserRate): Promise<NodeUserRate> {
+  return apiRequest('PUT', userRateUrl(nodeId, userId), { body });
+}
+
 /* Groups */
 
 export function listGroups(query: PageQuery): Promise<PageResponse<NodeGroupResponse>> {
@@ -137,7 +154,6 @@ const ERROR_KEYS: Partial<Record<ClientErrorCode, string>> = {
   SSRF_BLOCKED: 'errors.ssrfBlocked',
   VALIDATION_FAILED: 'errors.validation',
   // Fail-closed: never render a paid-lock; treat like forbidden.
-  PRO_FEATURE_REQUIRED: 'errors.forbidden',
   INTERNAL_ERROR: 'errors.internalError',
   NETWORK_ERROR: 'errors.network',
 };

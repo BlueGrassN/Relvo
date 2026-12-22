@@ -6,10 +6,60 @@ use sha2::{Digest, Sha256};
 use super::hops::hops_from_value;
 use super::model::{RouteInput, route_ports};
 use crate::dto::enums::RouteLifecycleState;
-use crate::dto::route::RouteResponse;
+use crate::dto::route::{RouteManagement, RouteResponse};
 use crate::entity::route;
 use crate::error::ApiError;
 use crate::services::quota::model::parse_enum;
+
+impl super::Capabilities {
+    /// Check the stored plan, not a proposed replacement. A client must not
+    /// turn an unavailable assignment into a direct route by dropping fields.
+    fn can_present(&self, model: &route::Model, input: &RouteInput, managed: bool) -> bool {
+        if (model.lifecycle_state == RouteLifecycleState::SuspendedExtension || managed)
+            && !self
+                .activation_gate
+                .as_ref()
+                .is_some_and(|gate| gate.allows_extension_resume())
+        {
+            return false;
+        }
+        if input.targets.len() > 1 && (self.selector.is_none() || self.streams.targets.is_none()) {
+            return false;
+        }
+        if self.streams.path_limit.is_none()
+            && input.hops.len() > usize::from(self.streams.path_limit())
+        {
+            return false;
+        }
+        if self.streams.policy_for(input).is_some() && self.selector.is_some() {
+            return true;
+        }
+        input.shared_egress_group.is_none()
+            && input.hops.iter().all(|hop| {
+                hop.selection.is_none()
+                    && (super::streams::native_scheme(hop) || self.streams.supports(&hop.scheme))
+            })
+    }
+
+    pub(super) fn require_available(
+        &self,
+        model: &route::Model,
+        input: &RouteInput,
+    ) -> Result<(), ApiError> {
+        if !self.can_present(model, input, super::peer::managed(model)) {
+            return Err(crate::services::quota::conflict(
+                "required route extensions are unavailable",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl super::RouteService {
+    pub(super) fn display(&self, model: &route::Model) -> Result<RouteResponse, ApiError> {
+        project(model, Some(&self.capabilities))
+    }
+}
 
 pub(crate) fn input_from_model(model: &route::Model) -> Result<RouteInput, ApiError> {
     let guard = model.guard_policy_json.clone();
@@ -32,6 +82,7 @@ pub(crate) fn input_from_model(model: &route::Model) -> Result<RouteInput, ApiEr
         port_map_mode: parse_enum(&model.port_map_mode, "port_map_mode", model.id)?,
         direction: parse_enum(&model.direction, "direction", model.id)?,
         hops: hops_from_value(&model.hops_json)?,
+        shared_egress_group: guard.shared_egress_group,
         targets: super::model::stored_targets(model.target_pool_json.clone(), model.id)?,
         dns_policy: parse_enum(&model.dns_policy, "dns_policy", model.id)?,
         listen_ip_override: model.listen_ip_override.clone(),
@@ -71,6 +122,7 @@ pub(crate) fn input_from_model(model: &route::Model) -> Result<RouteInput, ApiEr
         rate_limit: guard.rate_limit,
         cutoff_mode_override: model.cutoff_mode_override,
         multiplier_override_bps: model.multiplier_override_bps,
+        confirm_free_rate: model.multiplier_override_bps == Some(0),
         traffic_limit_bytes: model.traffic_limit_bytes,
         traffic_reset_cycle: parse_enum(
             &model.traffic_reset_cycle,
@@ -108,10 +160,21 @@ pub(crate) fn input_from_model(model: &route::Model) -> Result<RouteInput, ApiEr
 }
 
 pub(crate) fn to_response(model: &route::Model) -> Result<RouteResponse, ApiError> {
+    project(model, None)
+}
+
+fn project(
+    model: &route::Model,
+    capabilities: Option<&super::Capabilities>,
+) -> Result<RouteResponse, ApiError> {
     let input = input_from_model(model)?;
+    let managed = super::peer::managed(model);
+    let hidden = capabilities.is_some_and(|c| !c.can_present(model, &input, managed));
     // Hash only the public configuration. Accounting and lifecycle changes
     // must not invalidate an edit or expose write-only hop material.
     let mut response = RouteResponse {
+        management: None,
+        ingress_public_addrs: Vec::new(),
         config_revision: String::new(),
         id: model.id,
         workspace_id: model.workspace_id,
@@ -163,5 +226,28 @@ pub(crate) fn to_response(model: &route::Model) -> Result<RouteResponse, ApiErro
     response.lifecycle_state = model.lifecycle_state;
     response.traffic_used_bytes = model.traffic_used_bytes;
     response.traffic_reset_at = model.traffic_reset_at;
+    response.management = if super::peer::withdrawn(model) {
+        Some(RouteManagement::Released)
+    } else if managed {
+        Some(RouteManagement::Managed)
+    } else {
+        hidden.then_some(RouteManagement::Unavailable)
+    };
+    if hidden {
+        // Keep the same revision for status joins and optimistic concurrency.
+        // Hide the entire plan: an empty hop list with a target means direct.
+        response.hops.clear();
+        response.targets.clear();
+        if managed {
+            // The owner may have stored remote identities and agreement
+            // references here even after it released the local listener.
+            response.metadata = None;
+            response.external_ref = None;
+            response.remark.clear();
+            response.tags.clear();
+            response.listen_ip_override = None;
+            response.egress_bind_ip_override = None;
+        }
+    }
     Ok(response)
 }

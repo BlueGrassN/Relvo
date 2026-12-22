@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { apiRequest } from '../../../api/request';
 import { parseProgressEvent } from './events';
 
@@ -18,10 +19,16 @@ export interface DiagThroughputRequestDto {
   scheme: string;
   duration_secs: number;
   streams: number;
+  protocol?: 'tcp' | 'udp';
+  max_bytes?: number;
+  bandwidth_bps?: number;
   via_endpoint: string;
   server_name: string;
   pinned_spki_sha256: string;
 }
+
+export type PathThroughputRequest = Pick<DiagThroughputRequestDto,
+  'task_id' | 'duration_secs' | 'protocol' | 'streams' | 'bandwidth_bps' | 'max_bytes'> & { rule_id: string };
 
 export interface DiagSegmentResultDto {
   hop_index: number;
@@ -33,6 +40,7 @@ export interface DiagSegmentResultDto {
   error_message: string;
   /** Handshake RTT (whole ms); absent when the agent reported none. */
   handshake_rtt_ms?: number | null;
+  dns_ms?: number | null;
 }
 
 export interface DiagErrorDto {
@@ -47,6 +55,11 @@ export interface DiagProgressEventDto {
   stage_state?: 'started' | 'running' | 'completed' | 'failed' | null;
   completed: boolean;
   throughput_mbps: number;
+  bytes_transferred?: number;
+  packets_sent?: number;
+  packets_received?: number;
+  packet_loss_pct?: number;
+  jitter_ms?: number;
   segments: DiagSegmentResultDto[];
   error?: DiagErrorDto | null;
 }
@@ -68,9 +81,18 @@ export interface ReachabilityProbeResultDto {
   dns_ms?: number | null;
 }
 
+const listenerResult = z.object({
+  node_id:z.uuid(), rule_id:z.uuid(), listening:z.boolean(), reachable:z.boolean(),
+  latency_ms:z.number().finite().nonnegative(), checked_from_node_id:z.uuid(),
+});
+
+export type ListenerResult = z.infer<typeof listenerResult>;
+
 export interface DiagApi {
+  checkListener(nodeId: string, ruleId: string, taskId: string): Promise<ListenerResult>;
   /** `nodeId` = probing/dispatching node (path segment only, never in the body). */
   triggerSegment(nodeId: string, request: DiagTaskRequestDto): Promise<DiagProgressEventDto>;
+  triggerPathThroughput(nodeId: string, request: PathThroughputRequest): Promise<DiagProgressEventDto>;
   triggerThroughput(nodeId: string, request: DiagThroughputRequestDto): Promise<DiagProgressEventDto>;
   probeReachability(nodeId: string, request: ReachabilityProbeRequestDto): Promise<ReachabilityProbeResultDto>;
 }
@@ -92,15 +114,28 @@ export function diagReachabilityPath(nodeId: string): string {
   return `/api/v1/nodes/${enc(nodeId)}/diag-reachability`;
 }
 
-async function submitDiagnostic(path: string, body: DiagTaskRequestDto | DiagThroughputRequestDto) {
+async function submitDiagnostic(path: string, body: DiagTaskRequestDto | DiagThroughputRequestDto | PathThroughputRequest) {
   const progress = parseProgressEvent(await apiRequest('POST', path, { body }));
   if (!progress || progress.task_id !== body.task_id) throw new Error('Invalid diagnostic receipt');
   return progress;
 }
 
 export const diagApi: DiagApi = {
+  async checkListener(nodeId, ruleId, taskId) {
+    const value = await apiRequest('POST', '/api/v1/nodes/' + enc(nodeId) + '/diag-listener', {
+      body: { rule_id: ruleId, task_id: taskId },
+    });
+    const result = listenerResult.parse(value);
+    if (result.node_id !== nodeId || result.rule_id !== ruleId || result.checked_from_node_id === nodeId
+      || result.checked_from_node_id === '00000000-0000-0000-0000-000000000000') {
+      throw new Error('Mismatched listener receipt');
+    }
+    return result;
+  },
   triggerSegment: (nodeId, request) =>
     submitDiagnostic(diagSegmentPath(nodeId), request),
+  triggerPathThroughput: (nodeId, request) =>
+    submitDiagnostic(diagThroughputPath(nodeId) + '-path', request),
   triggerThroughput: (nodeId, request) =>
     submitDiagnostic(diagThroughputPath(nodeId), request),
   probeReachability: (nodeId, request) =>

@@ -13,7 +13,8 @@ use crate::prefixed_io::{Cursor, PrefixedStream, http_field, http_line, trim_htt
 #[derive(Debug, Default)]
 pub struct PeekModule;
 
-const MAX_PEEK_BYTES: usize = 16384;
+const MAX_PEEK_BYTES: usize = 16 * 1024;
+pub(crate) const ADMISSION_BYTES: usize = 2 * 1024;
 pub(crate) const TLS_HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const BT: &[u8] = b"\x13BitTorrent protocol";
 const HTTP_METHODS: &[&[u8]] = &[
@@ -362,14 +363,29 @@ async fn inspect_stream<S: AsyncRead + Unpin>(
     // SNI is only needed when the caller asks for routing or the policy
     // enforces TLS / a non-empty SNI; otherwise do not force a hello wait.
     let need_sni_effective = need_sni || policy.require_tls || policy.reject_empty_sni;
-    let (decision, stream) =
-        PrefixedStream::inspect_prefix(stream, MAX_PEEK_BYTES, timeout, |buf| {
+    let (decision, stream) = PrefixedStream::inspect_prefix(
+        stream,
+        if timeout.is_some() {
+            ADMISSION_BYTES
+        } else {
+            MAX_PEEK_BYTES
+        },
+        timeout,
+        |buf| {
+            if timeout.is_some()
+                && (policy.require_tls || policy.reject_empty_sni)
+                && let [0x16, 3, _, high, low, ..] = buf
+                && usize::from(u16::from_be_bytes([*high, *low])) + 5 > ADMISSION_BYTES
+            {
+                return Some(PeekDecision::Block(BlockReason::PeekTimeout));
+            }
             match inspect_tcp(buf, policy, need_sni_effective) {
                 PeekDecision::NeedMoreBytes => None,
                 decision => Some(decision),
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
     let decision = decision.unwrap_or_else(|| {
         if timeout.is_none() && stream.prefix_eof() && !stream.prefix_is_empty() {
             eof_prefix_decision(stream.prefix_slice(), policy)
@@ -530,6 +546,18 @@ enum HelloError {
     Malformed,
 }
 
+/// Require an unambiguous name from a complete TLS handshake prefix.
+#[must_use]
+pub fn inspect_complete_sni(buf: &[u8]) -> PeekDecision {
+    match inspect_client_hello(buf.get(..ADMISSION_BYTES).unwrap_or(buf), false) {
+        Ok(Some(host)) => PeekDecision::Allow { sni: Some(host) },
+        Ok(None) => PeekDecision::Block(BlockReason::EmptySni),
+        Err(HelloError::Malformed) => PeekDecision::Block(BlockReason::NonTlsTraffic),
+        Err(HelloError::Incomplete) if buf.len() < ADMISSION_BYTES => PeekDecision::NeedMoreBytes,
+        Err(HelloError::Incomplete) => PeekDecision::Block(BlockReason::PeekTimeout),
+    }
+}
+
 /// Admission by name must inspect the entire `ClientHello`. A prefix may
 /// contain a valid name before a second, conflicting extension.
 pub(crate) async fn peek_complete_sni<S: AsyncRead + Unpin>(
@@ -538,13 +566,11 @@ pub(crate) async fn peek_complete_sni<S: AsyncRead + Unpin>(
 ) -> io::Result<(PeekDecision, PrefixedStream<S>)> {
     let (decision, stream) = PrefixedStream::inspect_prefix(
         stream,
-        MAX_PEEK_BYTES,
+        ADMISSION_BYTES,
         Some(timeout.min(TLS_HELLO_TIMEOUT)),
-        |buf| match inspect_client_hello(buf, false) {
-            Ok(Some(host)) => Some(PeekDecision::Allow { sni: Some(host) }),
-            Ok(None) => Some(PeekDecision::Block(BlockReason::EmptySni)),
-            Err(HelloError::Malformed) => Some(PeekDecision::Block(BlockReason::NonTlsTraffic)),
-            Err(HelloError::Incomplete) => None,
+        |buf| match inspect_complete_sni(buf) {
+            PeekDecision::NeedMoreBytes => None,
+            decision => Some(decision),
         },
     )
     .await?;

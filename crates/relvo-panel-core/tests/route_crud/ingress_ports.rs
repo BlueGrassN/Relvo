@@ -289,27 +289,79 @@ async fn equivalent_bind_addresses_share_a_socket_on_the_same_node() {
     w.close().await;
 }
 
+#[tokio::test]
+async fn sqlite_contending_workspaces_commit_one_listener_on_the_same_node() {
+    use relvo_panel_core::entity::route;
+    let w = setup(PolicySpec::default()).await;
+    let second = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    seed_workspace(&w.db, second, "second").await;
+    seed_group(&w.db, other, "also-shared", "ingress").await;
+    seed_member(&w.db, other, w.node_in).await;
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let spawn = |ws, group| {
+        let barrier = Arc::clone(&barrier);
+        let routes = w.routes();
+        tokio::spawn(async move {
+            let request = make_req(ws, group, "18443");
+            barrier.wait().await;
+            routes.create(&request, None).await
+        })
+    };
+    let (a, b) = tokio::join!(spawn(w.ws, w.group_in), spawn(second, other));
+    let ((Ok(winner), Err(rejected)) | (Err(rejected), Ok(winner))) = (a.unwrap(), b.unwrap())
+    else {
+        panic!("exactly one workspace must acquire the shared listener");
+    };
+    assert_eq!(rejected.code, ErrorCode::Conflict);
+    let committed = route::Entity::find().all(&w.db).await.unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].id, winner.id);
+    assert_eq!(winner.listen_port_start, 18443);
+    w.close().await;
+}
+
+#[cfg(feature = "postgres")]
+async fn two_waiters_on_node(lock: &sea_orm::DatabaseTransaction) {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    // The second waiter may queue behind the first one on a tuple lock.
+    // Only follow wait chains rooted in this transaction's own backend.
+    let query = Statement::from_string(
+        DbBackend::Postgres,
+        r"
+        WITH RECURSIVE blocked(pid) AS (
+            SELECT pg_backend_pid()
+            UNION
+            SELECT l.pid FROM pg_locks l JOIN blocked b
+                ON b.pid = ANY(pg_blocking_pids(l.pid))
+            WHERE NOT l.granted
+        )
+        SELECT count(*) - 1 AS waiting FROM blocked
+    ",
+    );
+    loop {
+        let count = lock
+            .query_one_raw(query.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get::<i64>("", "waiting")
+            .unwrap();
+        if count == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 #[ignore = "needs a disposable PostgreSQL database in RELVO_TEST_POSTGRES_URL"]
 async fn postgres_rechecks_the_occupied_port_after_waiting_for_the_node_lock() {
-    use futures_util::FutureExt;
-    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+    use sea_orm::{QuerySelect, TransactionTrait};
 
-    let url = std::env::var("RELVO_TEST_POSTGRES_URL").unwrap();
-    let admin = Database::connect(&url).await.unwrap();
-    let schema = format!("ingress_ports_{}", Uuid::new_v4().simple());
-    admin
-        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
-        .await
-        .unwrap();
-    let mut options = ConnectOptions::new(url);
-    options
-        .set_schema_search_path(schema.clone())
-        .max_connections(4);
-    let db = Database::connect(options).await.unwrap();
-    let scenario = std::panic::AssertUnwindSafe(async {
-        Migrator::up(&db, None).await.unwrap();
+    postgres(async |conn| {
+        let db = conn.clone();
         let routes = RouteService::new(db.clone());
         let ws = Uuid::new_v4();
         seed_workspace(&db, ws, "workspace").await;
@@ -329,19 +381,63 @@ async fn postgres_rechecks_the_occupied_port_after_waiting_for_the_node_lock() {
             seed_member(&db, group, node).await;
         }
         let a = make_req(ws, first, "18443");
-        let b = make_req(ws, second, "18443");
-        let c = make_req(ws, other, "18443");
-        let (a, b, c) = tokio::join!(
-            routes.create(&a, None),
-            routes.create(&b, None),
-            routes.create(&c, None)
-        );
-        c.expect("a separate node must not block this port");
+        // Distinct workspace locks must not serialize these requests ahead
+        // of the shared node. A different node stays usable during the wait.
+        let ws_b = Uuid::new_v4();
+        let ws_c = Uuid::new_v4();
+        seed_workspace(&db, ws_b, "second").await;
+        seed_workspace(&db, ws_c, "third").await;
+        let b = make_req(ws_b, second, "18443");
+        let c = make_req(ws_c, other, "18443");
+        let lock = db.begin().await.unwrap();
+        node::Entity::find_by_id(common_node)
+            .lock_exclusive()
+            .one(&lock)
+            .await
+            .unwrap()
+            .unwrap();
+        let release = async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                two_waiters_on_node(&lock).await;
+                routes
+                    .create(&c, None)
+                    .await
+                    .expect("a separate node must not block this port");
+            })
+            .await
+            .expect("both shared claims wait while the unrelated port commits");
+            lock.commit().await.unwrap();
+        };
+        let (a, b, ()) = tokio::join!(routes.create(&a, None), routes.create(&b, None), release);
         assert_ne!(a.is_ok(), b.is_ok());
         assert_eq!(
             a.err().or_else(|| b.err()).unwrap().code,
             ErrorCode::Conflict
         );
+    })
+    .await;
+}
+
+#[cfg(feature = "postgres")]
+pub(super) async fn postgres(test: impl AsyncFn(&DatabaseConnection)) {
+    use futures_util::FutureExt;
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+
+    let url = std::env::var("RELVO_TEST_POSTGRES_URL").unwrap();
+    let admin = Database::connect(&url).await.unwrap();
+    let schema = format!("ingress_ports_{}", Uuid::new_v4().simple());
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let mut options = ConnectOptions::new(url);
+    options
+        .set_schema_search_path(schema.clone())
+        .max_connections(4);
+    let db = Database::connect(options).await.unwrap();
+    let scenario = std::panic::AssertUnwindSafe(async {
+        Migrator::up(&db, None).await.unwrap();
+        test(&db).await;
     });
     let result = Box::pin(scenario.catch_unwind()).await;
     db.close().await.unwrap();

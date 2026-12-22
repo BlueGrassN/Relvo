@@ -17,7 +17,10 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use sea_orm::prelude::Expr;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, EntityTrait, QueryFilter, QuerySelect, Set,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -116,7 +119,6 @@ impl Default for SecuritySettings {
 
 pub struct SecuritySettingsService {
     db: DatabaseConnection,
-    audit: Arc<AuditService>,
 }
 
 impl fmt::Debug for SecuritySettingsService {
@@ -130,8 +132,7 @@ impl fmt::Debug for SecuritySettingsService {
 impl SecuritySettingsService {
     #[must_use]
     pub fn new(db: DatabaseConnection) -> Arc<Self> {
-        let audit = AuditService::new(db.clone());
-        Arc::new(Self { db, audit })
+        Arc::new(Self { db })
     }
 
     /// Current settings; lazily inserts the singleton default row.
@@ -145,6 +146,22 @@ impl SecuritySettingsService {
         Ok(self.get().await?.registration_mode)
     }
 
+    /// Serialize configuration changes and test reservations across panel processes.
+    /// Callers must release this lock before attempting network delivery.
+    pub(crate) async fn locked(&self) -> Result<(DatabaseTransaction, SecuritySettings), ApiError> {
+        self.ensure_row().await?;
+        let tx = crate::services::quota::begin_immediate(&self.db).await?;
+        let mut query = security_setting::Entity::find_by_id(SETTINGS_ROW_ID);
+        if tx.get_database_backend() == DbBackend::Postgres {
+            query = query.lock_exclusive();
+        }
+        let row = query
+            .one(&tx)
+            .await?
+            .ok_or_else(|| ApiError::internal("security settings unavailable"))?;
+        Ok((tx, row_to_settings(&row)))
+    }
+
     /// Apply a patch (validated), persist, and audit. Mode changes
     /// and alert-config changes get their dedicated action rows in
     /// addition to the generic settings row.
@@ -154,25 +171,37 @@ impl SecuritySettingsService {
         ip: Option<IpAddr>,
         patch: &SecuritySettingsPatch,
     ) -> Result<SecuritySettings, ApiError> {
-        let current = self.get().await?;
+        let (tx, current) = self.locked().await?;
         let next = super::settings_patch::apply_patch(&current, patch)?;
-        self.persist_patch(&next, patch).await?;
+        Self::persist_patch(&tx, &next, patch).await?;
+        Self::record_changes(&tx, actor, ip, &current, &next).await?;
+        tx.commit().await?;
+        Ok(next)
+    }
+
+    async fn record_changes(
+        tx: &DatabaseTransaction,
+        actor: &AuthSubject,
+        ip: Option<IpAddr>,
+        current: &SecuritySettings,
+        next: &SecuritySettings,
+    ) -> Result<(), ApiError> {
         let ip_s = ip.map(|v| v.to_string());
         if next.registration_mode != current.registration_mode {
-            self.audit
-                .record_for(
-                    actor,
-                    ACTION_REGISTRATION_MODE_CHANGED,
-                    None,
-                    None,
-                    ip_s.clone(),
-                    OUTCOME_SUCCESS,
-                    Some(serde_json::json!({
-                        "from": current.registration_mode.as_str(),
-                        "to": next.registration_mode.as_str(),
-                    })),
-                )
-                .await?;
+            AuditService::record_in(
+                tx,
+                Some(actor.user_id),
+                ACTION_REGISTRATION_MODE_CHANGED,
+                None,
+                None,
+                ip_s.clone(),
+                OUTCOME_SUCCESS,
+                Some(serde_json::json!({
+                    "from": current.registration_mode.as_str(),
+                    "to": next.registration_mode.as_str(),
+                })),
+            )
+            .await?;
         }
         let alert_changed = next.alert_tg_enabled != current.alert_tg_enabled
             || next.alert_tg_chat_id != current.alert_tg_chat_id
@@ -185,9 +214,8 @@ impl SecuritySettingsService {
             || next.alert_smtp_from != current.alert_smtp_from
             || next.alert_smtp_to != current.alert_smtp_to;
         if alert_changed {
-            self.audit
-                .record_for(
-                    actor,
+            AuditService::record_in(
+                    tx,Some(actor.user_id),
                     ACTION_ALERT_CONFIG_UPDATED,
                     None,
                     None,
@@ -197,13 +225,16 @@ impl SecuritySettingsService {
                         "alert_tg_enabled": next.alert_tg_enabled,
                         "alert_webhook_enabled": next.alert_webhook_enabled,
                         "alert_smtp_enabled": next.alert_smtp_enabled,
+                        "before":{"alert_tg_enabled":current.alert_tg_enabled,
+                            "alert_webhook_enabled":current.alert_webhook_enabled,"alert_smtp_enabled":current.alert_smtp_enabled},
+                        "after":{"alert_tg_enabled":next.alert_tg_enabled,
+                            "alert_webhook_enabled":next.alert_webhook_enabled,"alert_smtp_enabled":next.alert_smtp_enabled},
                     })),
                 )
                 .await?;
         }
-        self.audit
-            .record_for(
-                actor,
+        AuditService::record_in(
+                tx,Some(actor.user_id),
                 ACTION_SETTINGS_UPDATED,
                 None,
                 None,
@@ -211,10 +242,12 @@ impl SecuritySettingsService {
                 OUTCOME_SUCCESS,
                 Some(serde_json::json!({
                     "registration_mode": next.registration_mode.as_str(),
+                    "before":{"registration_mode":current.registration_mode.as_str(),"invite_ttl_hours":current.invite_ttl_hours},
+                    "after":{"registration_mode":next.registration_mode.as_str(),"invite_ttl_hours":next.invite_ttl_hours},
                 })),
             )
             .await?;
-        Ok(next)
+        Ok(())
     }
 
     async fn ensure_row(&self) -> Result<security_setting::Model, ApiError> {
@@ -254,11 +287,10 @@ impl SecuritySettingsService {
     }
     /// Persist ONLY patched columns (+ `updated_at`) so disjoint concurrent PUTs merge.
     async fn persist_patch(
-        &self,
+        tx: &DatabaseTransaction,
         s: &SecuritySettings,
         patch: &SecuritySettingsPatch,
     ) -> Result<(), ApiError> {
-        self.ensure_row().await?;
         let mut upd = security_setting::Entity::update_many();
         if patch.registration_mode.is_some() {
             upd = upd.col_expr(
@@ -334,7 +366,7 @@ impl SecuritySettingsService {
         }
         upd.col_expr(security_setting::Column::UpdatedAt, Expr::val(Utc::now()))
             .filter(security_setting::Column::Id.eq(SETTINGS_ROW_ID))
-            .exec(&self.db)
+            .exec(tx)
             .await?;
         Ok(())
     }

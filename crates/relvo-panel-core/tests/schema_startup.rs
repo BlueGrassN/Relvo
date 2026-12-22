@@ -225,7 +225,7 @@ async fn review_verify_requires_singleton_check() {
         .await
         .unwrap();
     db.execute_unprepared("CREATE TABLE agent_control (id int4 NOT NULL PRIMARY KEY, host varchar NOT NULL, port int4 NOT NULL)").await.unwrap();
-    db.execute_unprepared("INSERT INTO agent_control VALUES(2,'example.org',443)")
+    db.execute_unprepared("INSERT INTO agent_control(id,host,port) VALUES(2,'example.org',443)")
         .await
         .unwrap();
     reject_unchanged(&db, "missing singleton CHECK").await;

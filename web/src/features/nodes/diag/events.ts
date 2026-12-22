@@ -14,8 +14,8 @@ function isSegment(value: unknown): value is DiagSegmentResultDto {
     typeof value['hop_index'] === 'number' &&
     typeof value['from_node_id'] === 'string' &&
     typeof value['to_label'] === 'string' &&
-    Number.isFinite(value['latency_ms']) &&
-    Number.isFinite(value['packet_loss_pct']) &&
+    typeof value.latency_ms === 'number' && Number.isFinite(value.latency_ms) && value.latency_ms >= 0 &&
+    typeof value.packet_loss_pct === 'number' && value.packet_loss_pct >= 0 && value.packet_loss_pct <= 100 &&
     typeof value['reachable'] === 'boolean'
   );
 }
@@ -55,6 +55,7 @@ export function parseSegments(value: unknown): DiagSegmentResultDto[] {
     from_node_id: seg.from_node_id,
     to_label: seg.to_label,
     latency_ms: seg.latency_ms,
+    ...(typeof seg.dns_ms === 'number' && Number.isFinite(seg.dns_ms) && seg.dns_ms >= 0 && { dns_ms: seg.dns_ms }),
     ...(measured(seg.handshake_rtt_ms) && { handshake_rtt_ms: seg.handshake_rtt_ms }),
     packet_loss_pct: seg.packet_loss_pct,
     reachable: seg.reachable,
@@ -66,7 +67,16 @@ export function parseProgressEvent(data: unknown): DiagProgressEventDto | null {
   if (!isRecord(data) || typeof data.task_id !== 'string' || !data.task_id
     || typeof data.seq !== 'number' || !Number.isSafeInteger(data.seq) || data.seq < 0
     || typeof data.completed !== 'boolean' || !Array.isArray(data.segments)
-    || typeof data.throughput_mbps !== 'number' || !Number.isFinite(data.throughput_mbps)) return null;
+    || typeof data.throughput_mbps !== 'number' || !Number.isFinite(data.throughput_mbps) || data.throughput_mbps < 0) return null;
+  const stats: Partial<DiagProgressEventDto> = {};
+  for (const field of ['bytes_transferred', 'packets_sent', 'packets_received', 'packet_loss_pct', 'jitter_ms'] as const) {
+    const value = data[field];
+    if (value === undefined) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0
+        || (field === 'packet_loss_pct' && value > 100)
+        || (field !== 'packet_loss_pct' && field !== 'jitter_ms' && !Number.isSafeInteger(value))) return null;
+    stats[field] = value;
+  }
   const errorRaw = data.error;
   let error: DiagProgressEventDto['error'] = null;
   if (
@@ -86,6 +96,7 @@ export function parseProgressEvent(data: unknown): DiagProgressEventDto | null {
     };
   }
   return {
+    ...stats,
     task_id: data.task_id,
     seq: data.seq,
     stage_state: parseStageState(data.stage_state),
@@ -121,6 +132,8 @@ export interface ProgressState {
   stage: DiagProgressEventDto['stage_state'];
   completed: boolean;
   throughputMbps: number;
+  bytes?: number;
+  packets?: { sent: number; received: number; loss: number; jitter: number };
   segments: DiagSegmentResultDto[];
   error: DiagProgressEventDto['error'];
 }
@@ -163,6 +176,11 @@ export function reduceProgress(
     stage: event.stage_state ?? prev.stage,
     completed: event.completed || event.stage_state === 'completed' || event.stage_state === 'failed',
     throughputMbps: event.throughput_mbps,
+    bytes: event.bytes_transferred,
+    packets: event.packets_sent && event.packets_received != null
+      && event.packet_loss_pct != null && event.jitter_ms != null
+      ? { sent: event.packets_sent, received: event.packets_received, loss: event.packet_loss_pct, jitter: event.jitter_ms }
+      : undefined,
     segments: mergeSegments(prev.segments, event.segments),
     error: event.error ?? prev.error,
   };
@@ -175,6 +193,7 @@ export interface RttMatrixRow {
   toLabel: string;
   latencyMs: number;
   handshakeRttMs?: number;
+  dnsMs?: number;
   lossPct: number;
   reachable: boolean;
   errorMessage: string;
@@ -195,6 +214,7 @@ export function upsertMatrix(
       toLabel: seg.to_label,
       latencyMs: seg.latency_ms,
       handshakeRttMs: seg.handshake_rtt_ms ?? undefined,
+      dnsMs: seg.dns_ms ?? undefined,
       lossPct: seg.packet_loss_pct,
       reachable: seg.reachable,
       errorMessage: seg.error_message,
@@ -221,7 +241,6 @@ const DIAG_ERROR_KEYS: Record<string, string> = {
   QUOTA_EXCEEDED: 'errors.quotaExceeded',
   SSRF_BLOCKED: 'errors.ssrfBlocked',
   VALIDATION_FAILED: 'errors.validation',
-  PRO_FEATURE_REQUIRED: 'errors.forbidden',
   INTERNAL_ERROR: 'errors.internalError',
 };
 

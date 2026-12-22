@@ -23,7 +23,6 @@ pub enum ErrorCode {
     QuotaExceeded,
     SsrfBlocked,
     ValidationFailed,
-    ProFeatureRequired,
     InternalError,
 }
 
@@ -39,7 +38,6 @@ impl ErrorCode {
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::QuotaExceeded => StatusCode::PAYMENT_REQUIRED,
             Self::SsrfBlocked => StatusCode::UNPROCESSABLE_ENTITY,
-            Self::ProFeatureRequired => StatusCode::NOT_IMPLEMENTED,
             Self::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -57,7 +55,6 @@ impl ErrorCode {
             Self::QuotaExceeded => "QUOTA_EXCEEDED",
             Self::SsrfBlocked => "SSRF_BLOCKED",
             Self::ValidationFailed => "VALIDATION_FAILED",
-            Self::ProFeatureRequired => "PRO_FEATURE_REQUIRED",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -67,8 +64,10 @@ impl ErrorCode {
 pub struct ApiErrorBody {
     pub code: ErrorCode,
     pub message: String,
+    /// Field-specific information, with no request body or credentials.
+    #[serde(rename = "details")]
     pub params: HashMap<String, String>,
-    pub request_id: Option<String>,
+    pub request_id: String,
 }
 
 #[derive(Debug)]
@@ -139,16 +138,32 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+impl ApiError {
+    #[must_use]
+    pub fn body(&self) -> ApiErrorBody {
+        ApiErrorBody {
+            code: self.code,
+            message: self.message.clone(),
+            params: self.params.clone(),
+            request_id: self
+                .request_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.code.status_code();
-        let body = ApiErrorBody {
-            code: self.code,
-            message: self.message,
-            params: self.params,
-            request_id: self.request_id,
-        };
-        (status, Json(body)).into_response()
+        let body = self.body();
+        let request_id = axum::http::HeaderValue::from_str(&body.request_id);
+        let mut response = (status, Json(body)).into_response();
+        if let Ok(value) = request_id {
+            response.headers_mut().insert("x-request-id", value);
+        }
+        response
     }
 }
 

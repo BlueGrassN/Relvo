@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { RuleList } from './RuleList';
 import { RuleTraffic } from './RuleDisplay';
 import { buildCreatePayload, emptyRouteForm } from './routeForm';
-import type { RouteResponse } from './routesApi';
+import type { RouteFilters, RouteResponse } from './routesApi';
 import routes from '../../locales/en/routes.json';
 import common from '../../locales/en/common.json';
 import labels from '../../locales/en/console.json';
@@ -38,13 +38,16 @@ function controls(tree: ReactNode): Control[] {
     isValidElement<Control['props']>(child) ? [child, ...controls(child.props.children)] : []);
 }
 
-function replay(protocol: string, state: string, toggles = 0) {
+function replay(protocol: string, state: string, toggles = 0, rules = rows) {
   const captured: ReadonlySet<string>[] = [];
   function Driver() {
     const [step, next] = useState(0);
     const [selection, change] = useState<ReadonlySet<string>>(() => new Set(['other-page', 'old-web']));
+    const [filters, onFilter] = useState<RouteFilters>({});
+    const page = rules.filter(r => (!filters.protocol || filters.protocol === r.protocol)
+      && (!filters.lifecycle_state || filters.lifecycle_state === r.lifecycle_state));
     const view = RuleList({
-      rows, groups: [], nodes: [], selection,
+      rows: page, filters, onFilter, groups: [], nodes: [], selection,
       select: (ids) => { captured.push(ids); change(ids); },
       onEdit: vi.fn(), onOpen: vi.fn(), onCopy: vi.fn(), search: '', onSearch: vi.fn(),
       loading: false, retry: vi.fn(),
@@ -67,12 +70,12 @@ function replay(protocol: string, state: string, toggles = 0) {
   return { html, captured };
 }
 
-describe('current-page rule filters', () => {
+describe('controlled server rule filters', () => {
   it('narrows visible rows and keeps the full server pagination count', () => {
     const { html } = replay('tcp', 'active');
     expect(html).toContain('open-web');
     expect(html).not.toMatch(/old-web|open-media/);
-    expect(html).toContain('Showing 1 of 3 rules on this page');
+    expect(html).toContain('Showing 1 of 28 matching rules');
     expect(html).toContain('Page 2 of 2, 28 rows');
     expect(html).toContain('aria-valuenow="80"');
   });
@@ -85,6 +88,15 @@ describe('current-page rule filters', () => {
     ]);
   });
 
+  it('excludes a withheld path from page selection without losing prior pages', () => {
+    const restricted = { ...row('restricted', 'tcp', 'suspended'), hops: [], targets: [] };
+    const { captured, html } = replay('', '', 1, [rows[0], restricted]);
+    expect(captured).toEqual([new Set(['other-page', 'old-web', 'open-web'])]);
+    expect(html).toContain(labels.withheld);
+    expect(html).toContain('>' + labels.direct + '<');
+    expect(html.match(/type="checkbox" disabled=""/g)).toHaveLength(1);
+  });
+
   it('labels an empty filtered page separately from a workspace with no rules', () => {
     const { html } = replay('udp', 'suspended');
     expect(html).toContain(routes.list.noPageMatch);
@@ -93,7 +105,7 @@ describe('current-page rule filters', () => {
 });
 
 describe('admin forwarding details', () => {
-  function summary(address?: string, exit = 'London') {
+  function summary(address?: string, exit = 'London', withheld = false) {
     const rule = row('web', 'tcp', 'active');
     rule.pinned_ingress_node_id = 'entry';
     rule.listen_port_start = rule.listen_port_end = 443;
@@ -101,8 +113,9 @@ describe('admin forwarding details', () => {
     rule.hops = [{ node_id: 'exit', endpoint: 'internal.example:8080', scheme: 'tls', hop_index: 0, origin: 'local',
       server_name: '', pinned_spki_sha256: '', via_endpoint: '' }];
     rule.rate_limit.default_rate_bps = 100_000_000;
+    if (withheld) { rule.targets = []; rule.hops = []; }
     return renderToStaticMarkup(<I18nextProvider i18n={instance}><RuleList
-      rows={[rule]} groups={[]} nodes={[
+      filters={{}} onFilter={vi.fn()} rows={[rule]} groups={[]} nodes={[
         { id: 'entry', name: 'Tokyo', status: 'online', billing_timezone: 'UTC', public_addrs: address ? [address] : [] },
         { id: 'exit', name: exit, status: 'online', billing_timezone: 'UTC' },
       ]}
@@ -112,6 +125,15 @@ describe('admin forwarding details', () => {
       pagination={{ page: 1, total: 1, perPage: 25, onPageChange: vi.fn(), onPerPageChange: vi.fn() }}
     /></I18nextProvider>);
   }
+
+  it('shows a managed path even if a stale reuse draft is still present', () => {
+    const html = summary('entry.example', 'London', true);
+    expect(html).toContain(labels.withheld);
+    expect(html).not.toContain('>' + labels.direct + '<');
+    expect(html).not.toContain(labels.reuse);
+    expect(html).not.toContain('aria-label="' + routes.actions.edit + '"');
+    expect(html).toContain(routes.actions.viewDetail);
+  });
 
   it('pairs named nodes with the actual service address and exact rule rate', () => {
     const html = summary('entry.example');

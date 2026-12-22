@@ -85,6 +85,13 @@ pub fn local_bucket_start(
     bucket: BucketType,
     tz: chrono_tz::Tz,
 ) -> Result<DateTime<Utc>, ApiError> {
+    // UTC has no offset transitions. Keep the representable-instant
+    // check even at the upper boundary where flooring alone could mask
+    // an out-of-range event.
+    if matches!(tz, chrono_tz::UTC | chrono_tz::Etc::UTC) {
+        from_unix(event_unix)?;
+        return utc_bucket_start(event_unix, bucket);
+    }
     let local = tz
         .timestamp_opt(event_unix, 0)
         .single()

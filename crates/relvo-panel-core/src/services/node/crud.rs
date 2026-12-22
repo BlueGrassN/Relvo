@@ -17,15 +17,14 @@ use super::update::validate_node_update;
 use super::validate::{
     billing_direction_from_str, billing_direction_to_str, origin_from_str,
     over_limit_action_from_str, over_limit_action_to_str, status_from_str, status_to_str,
-    validate_billing_fields, validate_ed25519_pubkey, validate_listen_ips, validate_name,
-    validate_nat_port_map, validate_public_addrs, validate_status_transition,
-    validate_tunnel_endpoint,
+    validate_billing_fields, validate_ed25519_pubkey, validate_endpoint_with, validate_listen_ips,
+    validate_name, validate_nat_port_map, validate_public_addrs, validate_status_transition,
 };
 use crate::dto::{NodeCreateRequest, NodeResponse, NodeStatus};
 use crate::entity::{enroll_token, node, node_group_member};
 use crate::error::{ApiError, ErrorCode};
 use crate::services::lifecycle::sweep::node_fuse;
-use crate::traits::EventBus;
+use crate::traits::{EventBus, PanelEvent};
 
 pub(super) fn not_found(id: Uuid) -> ApiError {
     let mut err = ApiError::not_found("node not found");
@@ -50,7 +49,7 @@ impl NodeService {
             nat_port_map: model.nat_port_map.clone(),
             listen_ips: model.listen_ips.clone(),
             public_addrs: model.public_addrs.clone(),
-            tunnel_endpoint: model.tunnel_endpoint.clone(),
+            tunnel_endpoint: super::validate::public_endpoint(&model.tunnel_endpoint, self.streams),
             ed25519_pubkey: model.ed25519_pubkey.clone(),
             monthly_traffic_limit_bytes: model.monthly_traffic_limit_bytes,
             billing_reset_day: model.billing_reset_day,
@@ -92,6 +91,19 @@ pub(super) fn canonical_pool_spec(
 
 impl NodeService {
     pub async fn create_node(&self, req: NodeCreateRequest) -> Result<NodeResponse, ApiError> {
+        let txn = crate::services::quota::begin_immediate(&self.db).await?;
+        let response = self.create_node_in(&txn, req).await?;
+        txn.commit().await?;
+        self.bump_cluster();
+        Ok(response)
+    }
+
+    /// Includes the node's managed group. Bump the cluster after commit.
+    pub async fn create_node_in(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        req: NodeCreateRequest,
+    ) -> Result<NodeResponse, ApiError> {
         let name = validate_name(&req.name, "name")?;
         let timezone = validate_billing_fields(
             req.billing_reset_day,
@@ -101,7 +113,7 @@ impl NodeService {
         )?;
         let listen_ips = validate_listen_ips(&req.listen_ips)?;
         let public_addrs = validate_public_addrs(&req.public_addrs, "public_addrs")?;
-        let tunnel_endpoint = validate_tunnel_endpoint(&req.tunnel_endpoint)?;
+        let tunnel_endpoint = validate_endpoint_with(&req.tunnel_endpoint, self.streams)?;
         let nat_port_map = match &req.nat_port_map {
             Some(value) => Some(validate_nat_port_map(value)?),
             None => None,
@@ -110,7 +122,6 @@ impl NodeService {
             canonical_pool_spec(&req.port_pool_spec, &req.reserved_ports)?;
         let ed25519_pubkey = validate_ed25519_pubkey(&req.ed25519_pubkey)?;
         // Server-assigned provenance: client-supplied
-        // origin/peer_grant_id are ignored on community create.
         let mut model = node::Model {
             id: Uuid::new_v4(),
             origin: "local".to_string(),
@@ -137,14 +148,11 @@ impl NodeService {
             config_version: 0,
         };
         let managed = super::managed::configure_new(&mut model)?;
-        let txn = crate::services::quota::begin_immediate(&self.db).await?;
         let active: node::ActiveModel = model.into();
-        let inserted = active.insert(&txn).await?;
+        let inserted = active.insert(txn).await?;
         if managed {
-            super::managed::create_group(&txn, &inserted).await?;
+            super::managed::create_group(txn, &inserted).await?;
         }
-        txn.commit().await?;
-        self.bump_cluster();
         self.response(&inserted)
     }
 
@@ -185,6 +193,28 @@ impl NodeService {
         req: crate::dto::NodeUpdateRequest,
         bus: Option<&dyn EventBus>,
     ) -> Result<NodeResponse, ApiError> {
+        let txn = crate::services::quota::begin_immediate(&self.db).await?;
+        let (response, event, changed) = self.update_node_in(&txn, id, req).await?;
+        txn.commit().await?;
+        if changed {
+            self.bump_cluster();
+        }
+        if let (Some(bus), Some(event)) = (bus, event)
+            && let Err(error) = bus.publish(event).await
+        {
+            tracing::warn!(%id,%error,"node quota event publish failed");
+        }
+        Ok(response)
+    }
+
+    /// Return the staged response and an optional quota event for the caller
+    /// to publish only after committing the change.
+    pub async fn update_node_in(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        id: Uuid,
+        req: crate::dto::NodeUpdateRequest,
+    ) -> Result<(NodeResponse, Option<PanelEvent>, bool), ApiError> {
         let recheck = Self::changes_quota(&req) || req.status == Some(NodeStatus::Offline);
         let is_empty = !recheck
             && req.name.is_none()
@@ -200,18 +230,16 @@ impl NodeService {
             && req.expires_at.is_none()
             && req.max_offline_secs.is_none();
         if is_empty {
-            return self.get_node(id).await;
+            return Ok((
+                self.response(&super::managed::lock_node(txn, id).await?)?,
+                None,
+                false,
+            ));
         }
-        let txn = crate::services::quota::begin_immediate(&self.db).await?;
-        let current = super::managed::lock_node(&txn, id).await?;
-        let mut merged = validate_node_update(&current, &req)?;
-        super::managed::configure_update(
-            &txn,
-            &current,
-            &mut merged,
-            req.tunnel_endpoint.is_some(),
-        )
-        .await?;
+        let current = super::managed::lock_node(txn, id).await?;
+        let mut merged = validate_node_update(&current, &req, self.streams)?;
+        super::managed::configure_update(txn, &current, &mut merged, req.tunnel_endpoint.is_some())
+            .await?;
         // Atomic version bump in this transaction, then field update
         // on the freshly bumped row held by the same transaction.
         let bumped = node::Entity::update_many()
@@ -220,13 +248,13 @@ impl NodeService {
                 Expr::col(node::Column::ConfigVersion).add(1_i64),
             )
             .filter(node::Column::Id.eq(id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
         if bumped.rows_affected == 0 {
             return Err(not_found(id));
         }
         let fresh = node::Entity::find_by_id(id)
-            .one(&txn)
+            .one(txn)
             .await?
             .ok_or_else(|| not_found(id))?;
         let mut active = fresh.into_active_model();
@@ -249,42 +277,72 @@ impl NodeService {
         active.max_offline_secs = Set(merged.max_offline_secs);
         // The same locked period and policy must determine the committed
         // status. Reuse this mutation's single version increment.
-        let mut updated = active.update(&txn).await?;
+        let mut updated = active.update(txn).await?;
         let mut event = None;
         if recheck {
-            let decision = node_fuse(&txn, &updated, chrono::Utc::now()).await?;
+            let decision = node_fuse(txn, &updated, chrono::Utc::now()).await?;
             if let Some(status) = decision.status {
                 let mut active = updated.into_active_model();
                 active.status = Set(status.to_owned());
-                updated = active.update(&txn).await?;
+                updated = active.update(txn).await?;
             }
             event = decision.event;
         }
-        txn.commit().await?;
-        self.bump_cluster();
-        if let (Some(bus), Some(event)) = (bus, event)
-            && let Err(error) = bus.publish(event).await
+        self.stage_status(txn, id, &current.status, &updated.status)
+            .await?;
+        Ok((self.response(&updated)?, event, true))
+    }
+
+    async fn stage_status(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        id: Uuid,
+        before: &str,
+        after: &str,
+    ) -> Result<(), ApiError> {
+        if before != after
+            && let Some(bus) = &self.event_bus
         {
-            tracing::warn!(%id, %error, "node quota event publish failed");
+            bus.stage(
+                txn,
+                &PanelEvent {
+                    event_id: Uuid::new_v4(),
+                    event_type: "node.status_changed".into(),
+                    actor_id: None,
+                    payload: serde_json::json!({"node_id":id,"status":after}),
+                    occurred_at_unix: chrono::Utc::now().timestamp(),
+                },
+            )
+            .await?;
         }
-        self.response(&updated)
+        Ok(())
     }
 
     pub async fn delete_node(&self, id: Uuid) -> Result<(), ApiError> {
         let txn = crate::services::quota::begin_immediate(&self.db).await?;
+        Self::delete_node_in(&txn, id).await?;
+        txn.commit().await?;
+        self.bump_cluster();
+        Ok(())
+    }
+
+    pub async fn delete_node_in(
+        txn: &sea_orm::DatabaseTransaction,
+        id: Uuid,
+    ) -> Result<(), ApiError> {
         let query = node::Entity::find_by_id(id);
         let query = if txn.get_database_backend() == DbBackend::Postgres {
             query.lock_exclusive()
         } else {
             query
         };
-        let _current = query.one(&txn).await?.ok_or_else(|| not_found(id))?;
+        let _current = query.one(txn).await?.ok_or_else(|| not_found(id))?;
         // The historical FK uses ON DELETE SET NULL. That would change a
         // pinned rule into a *group-wide* ingress grant. Never widen signed
         // roles as a side effect of deleting a node; require an explicit edit.
         if crate::entity::route::Entity::find()
             .filter(crate::entity::route::Column::PinnedIngressNodeId.eq(id))
-            .count(&txn)
+            .count(txn)
             .await?
             > 0
         {
@@ -297,7 +355,7 @@ impl NodeService {
         }
         let members = node_group_member::Entity::find()
             .filter(node_group_member::Column::NodeId.eq(id))
-            .count(&txn)
+            .count(txn)
             .await?;
         if members > 0 {
             let mut err = ApiError::new(
@@ -309,24 +367,35 @@ impl NodeService {
         }
         enroll_token::Entity::delete_many()
             .filter(enroll_token::Column::NodeId.eq(id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
         node::Entity::delete_many()
             .filter(node::Column::Id.eq(id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
-        txn.commit().await?;
-        self.bump_cluster();
         Ok(())
     }
 
     async fn set_status(&self, id: Uuid, target: NodeStatus) -> Result<NodeResponse, ApiError> {
         let txn = crate::services::quota::begin_immediate(&self.db).await?;
-        let mut current = super::managed::lock_node(&txn, id).await?;
+        let response = self.set_status_in(&txn, id, target).await?;
+        txn.commit().await?;
+        self.bump_cluster();
+        Ok(response)
+    }
+
+    pub async fn set_status_in(
+        &self,
+        txn: &sea_orm::DatabaseTransaction,
+        id: Uuid,
+        target: NodeStatus,
+    ) -> Result<NodeResponse, ApiError> {
+        let mut current = super::managed::lock_node(txn, id).await?;
+        let prior = current.status.clone();
         validate_status_transition(status_from_str(&current.status)?, target)?;
         if target == NodeStatus::Offline {
             status_to_str(target).clone_into(&mut current.status);
-            if node_fuse(&txn, &current, chrono::Utc::now())
+            if node_fuse(txn, &current, chrono::Utc::now())
                 .await?
                 .status
                 .is_some()
@@ -344,14 +413,14 @@ impl NodeService {
                 Expr::col(node::Column::ConfigVersion).add(1_i64),
             )
             .filter(node::Column::Id.eq(id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
         if result.rows_affected == 0 {
             return Err(not_found(id));
         }
-        txn.commit().await?;
-        self.bump_cluster();
-        self.get_node(id).await
+        let updated = super::managed::lock_node(txn, id).await?;
+        self.stage_status(txn, id, &prior, &updated.status).await?;
+        self.response(&updated)
     }
 
     pub async fn drain_node(&self, id: Uuid) -> Result<NodeResponse, ApiError> {

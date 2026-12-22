@@ -122,6 +122,7 @@ mod tests {
             server_name: "attacker.invalid".into(),
             pinned_spki_sha256: "0".repeat(64),
             tunnel_credential: vec![0xAA; 8],
+            ..Default::default()
         }
     }
 

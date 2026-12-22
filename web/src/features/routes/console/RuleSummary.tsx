@@ -1,3 +1,4 @@
+import { useRoutePathOptions } from '../../../app/plugins';
 import { Link, useInRouterContext } from 'react-router';
 import { Copy, Gauge } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -5,6 +6,7 @@ import { formatHostPort } from '../../../lib/hostPort';
 import { formatRuleRate } from '../limits/rates';
 import type { NodeGroupResponse, NodeResponse, RouteResponse } from '../routesApi';
 import { clientAddress } from './routing';
+import { isPathWithheld, ruleManagement } from '../routeAccess';
 
 interface SummaryProps {
   rule: RouteResponse;
@@ -61,18 +63,28 @@ export function RulePath({ rule, nodes, groups, detail }: SummaryProps & { detai
     ? nodeName(rule.pinned_ingress_node_id) || rule.pinned_ingress_node_id.slice(0, 8)
     : groups.find(g => g.id === rule.ingress_group_id)?.name;
   const targets = rule.targets.map(target => formatHostPort(target.host, target.port));
-  const route = hops.map(hop => nodeName(hop.node_id) || hop.endpoint || hop.node_id.slice(0, 8));
-  const weighted = hops[0]?.scheme === 'weighted_tls';
-  const exit = weighted ? route.splice(0).join(' / ') : route.pop();
-  const exitLabel = t(weighted ? 'paths:weightedExits' : 'exit');
+  const { pathEditor: editor } = useRoutePathOptions();
+  const access = ruleManagement(rule);
+  const badge = access && <span className="rv-badge">{t(access === 'released' ? 'released' : 'withheld')}</span>;
+  if (isPathWithheld(rule)) return badge;
+  const route = hops.map(hop => {
+    const group = editor?.hop?.group(editor.hop.read(hop));
+    return groups.find(g => g.id === group)?.name || nodeName(hop.node_id) || hop.endpoint || hop.node_id.slice(0, 8);
+  });
+  const Summary = editor && hops.some(h => h.scheme === editor.scheme) ? editor.Summary : null;
+  const exit = Summary ? undefined : route.pop();
+  const exitLabel = t('exit');
   const namedExit = exit?.toLowerCase().includes(exitLabel.toLowerCase());
   return (
     <div className="rt-rule-path">
-      {!detail && <bdi className="font-mono text-foreground">{targets.join(', ') || '—'}</bdi>}
+      {badge}
+      {!detail && <bdi title={targets.join(', ')} className="font-mono text-foreground">{targets.join(', ') || '—'}</bdi>}
       <span>
         {entry && <><bdi>{entry}</bdi> → </>}
-        {route.map((label, index) => <span key={index}><bdi>{label}</bdi> → </span>)}
-        {exit ? <>{!namedExit && <span>{exitLabel} </span>}<bdi className="text-foreground">{exit}</bdi></> : t('direct')}
+        {Summary ? <Summary names={route} /> : <>
+          {route.map((label, index) => <span key={index}><bdi>{label}</bdi> → </span>)}
+          {exit ? <>{!namedExit && <span>{exitLabel} </span>}<bdi className="text-foreground">{exit}</bdi></> : t('direct')}
+        </>}
       </span>
     </div>
   );

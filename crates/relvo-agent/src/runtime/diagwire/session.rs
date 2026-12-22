@@ -21,22 +21,28 @@ pub(super) const INVALID: &str = "diag_unauthorized";
 pub(super) struct Measurement {
     pub permit: DiagThroughputPermit,
     pub route: RouteDecision,
+    pub next: Option<RouteDecision>,
     pub metrics: Arc<RuleMetrics>,
     pub peer: Uuid,
     pub deadline: Instant,
+    pub listener: Option<std::net::SocketAddr>,
 }
 
 struct Active {
     job: Arc<Measurement>,
-    taken: bool,
+    remaining: u32,
+    outstanding: u32,
+    window: Arc<relvo_diag::throughput::Window>,
     revoke: watch::Sender<()>,
 }
 
 impl Active {
     fn take(&mut self, probes: &Arc<Probes>) -> Lease {
-        self.taken = true;
+        self.remaining -= 1;
+        self.outstanding += 1;
         Lease {
             job: self.job.clone(),
+            window: self.window.clone(),
             probes: probes.clone(),
             revoke: self.revoke.subscribe(),
         }
@@ -47,6 +53,7 @@ impl Active {
 struct Registry {
     session: Option<Uuid>,
     active: Option<Active>,
+    listener: Option<watch::Sender<()>>,
     // Retain consumed nonces until their signed expiry, including after
     // failures or a snapshot rotation. Never evict a live nonce.
     used: HashMap<String, (Uuid, i64)>,
@@ -89,7 +96,41 @@ impl Probes {
     }
 
     pub(crate) fn invalidate(&self) {
-        self.inner().active = None;
+        let mut inner = self.inner();
+        inner.active = None;
+        inner.listener = None;
+    }
+
+    pub(super) fn claim_listener(
+        &self,
+        p: &DiagThroughputPermit,
+        peer: Uuid,
+    ) -> Result<watch::Receiver<()>, &'static str> {
+        let mut inner = self.inner();
+        let now = crate::conn::now_unix();
+        if inner
+            .session
+            .is_none_or(|id| id.as_bytes() != p.session_id.as_slice())
+            || now < inner.last_time
+            || now >= p.expires_at_unix
+        {
+            return Err(INVALID);
+        }
+        inner.last_time = now;
+        inner.used.retain(|_, (_, expires)| *expires > now);
+        if inner.used.contains_key(&p.probe_id)
+            || inner.used.len() >= 128
+            || inner.active.is_some()
+            || inner.listener.as_ref().is_some_and(|tx| !tx.is_closed())
+        {
+            return Err(INVALID);
+        }
+        inner
+            .used
+            .insert(p.probe_id.clone(), (peer, p.expires_at_unix));
+        let (tx, rx) = watch::channel(());
+        inner.listener = Some(tx);
+        Ok(rx)
     }
 
     pub(super) fn reserve(
@@ -115,6 +156,7 @@ impl Probes {
             return Err(INVALID);
         }
         if inner.used.len() >= 128
+            || inner.listener.as_ref().is_some_and(|tx| !tx.is_closed())
             || inner
                 .used
                 .values()
@@ -128,6 +170,8 @@ impl Probes {
         {
             return Err(BUSY);
         }
+        let window =
+            relvo_diag::throughput::Window::new(p, state.gate().clone()).map_err(|_| INVALID)?;
         state.admit_peer(job.peer).map_err(|error| {
             tracing::debug!(%error, "measurement principal cooling down");
             BUSY
@@ -137,9 +181,12 @@ impl Probes {
             .insert(p.probe_id.clone(), (job.peer, p.expires_at_unix));
         let sender = p.operation() == DiagOperation::Start;
         let deadline = job.deadline;
+        let remaining = if sender { 1 } else { p.streams };
         let active = inner.active.insert(Active {
             job: Arc::new(job),
-            taken: false,
+            remaining,
+            outstanding: 0,
+            window: Arc::new(window),
             revoke: watch::channel(()).0,
         });
         let mut revoked = active.revoke.subscribe();
@@ -176,7 +223,7 @@ impl Probes {
             .ok_or_else(|| denied("no diagnostic authorization"))?;
         let job = &active.job;
         let p = &job.permit;
-        if active.taken
+        if active.remaining == 0
             || p.operation() != DiagOperation::Prepare
             || generation != p.snapshot_hash.as_slice()
             || Instant::now() >= job.deadline
@@ -196,6 +243,7 @@ impl Probes {
 
 pub(super) struct Lease {
     pub job: Arc<Measurement>,
+    pub window: Arc<relvo_diag::throughput::Window>,
     probes: Arc<Probes>,
     revoke: watch::Receiver<()>,
 }
@@ -218,12 +266,15 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut inner = self.probes.inner();
-        if inner
+        if let Some(active) = inner
             .active
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(&active.job, &self.job))
+            .as_mut()
+            .filter(|active| Arc::ptr_eq(&active.job, &self.job))
         {
-            inner.active = None;
+            active.outstanding -= 1;
+            if active.outstanding == 0 && active.remaining == 0 {
+                inner.active = None;
+            }
         }
     }
 }

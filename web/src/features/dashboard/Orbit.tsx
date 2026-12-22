@@ -1,3 +1,4 @@
+import { useSiteName } from '../../app/siteIdentity';
 import { useTranslation } from 'react-i18next';
 import {
   Activity, ArrowLeftRight, ArrowRight, ChartNoAxesCombined, ChevronDown, FileClock, Layers3,
@@ -15,6 +16,7 @@ const orbitIcons: Record<string, LucideIcon> = {
 };
 
 function Header({ page, go, nav, open, toggleTheme, dark, zh, userName }: DesignFrameProps) {
+  const siteName = useSiteName();
   const { t } = useTranslation('settings');
   const [expanded, setExpanded] = useState(false);
   const header = useRef<HTMLElement>(null);
@@ -56,7 +58,7 @@ function Header({ page, go, nav, open, toggleTheme, dark, zh, userName }: Design
       <div className="orbit-boundary">
         <button type="button" className="orbit-logo" aria-label={t('dashboard.design.relvoOverview')}
           onClick={() => visit('home')}>
-          <Brand compact inverse={dark} className="studio-mark" />Relvo
+          <Brand compact inverse={dark} className="studio-mark" /><span className="rv-sitename">{siteName}</span>
         </button>
         <nav aria-label={t('common:nav.menu')} className={expanded ? 'is-open' : undefined} id="rv-sidebar">
           {nav.map(([key, name, defaultIcon]) => {

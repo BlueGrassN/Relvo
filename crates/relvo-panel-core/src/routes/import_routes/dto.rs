@@ -14,7 +14,7 @@ use crate::dto::Protocol;
 use crate::error::ApiErrorBody;
 use crate::importer::{ImportContext, ImportWarning};
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportContextRequest {
     pub workspace_id: Uuid,
@@ -40,7 +40,7 @@ impl From<ImportContextRequest> for ImportContext {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ImportPreviewRequest {
     /// Explicit selector from [`crate::importer::FORMAT_REGISTRY`].
@@ -51,7 +51,7 @@ pub struct ImportPreviewRequest {
 }
 
 /// One joined preview row (frontend `PreviewRow` mirror).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ImportPreviewResponse {
     pub index: usize,
     #[serde(skip_serializing_if = "Option::is_none")]

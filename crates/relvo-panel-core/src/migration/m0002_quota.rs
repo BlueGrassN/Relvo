@@ -50,7 +50,8 @@ impl MigrationTrait for M0002Quota {
                     .col(big_integer("used_bytes").default(Expr::val(0_i64)).take())
                     .col(timestamp_with_time_zone_null("reset_at"))
                     .col(timestamp_with_time_zone_null("expires_at"))
-                    .col(string_null("external_ref").unique_key().take())
+                    .col(boolean("read_only").default(Expr::val(false)).take())
+                    .col(string_null("external_ref"))
                     .col(json_null("metadata"))
                     .foreign_key(
                         ForeignKey::create()
@@ -77,6 +78,17 @@ impl MigrationTrait for M0002Quota {
                     .name("ix_quota_grant_workspace_id")
                     .table("quota_grant")
                     .col(Alias::new("workspace_id"))
+                    .to_owned(),
+            )
+            .await?;
+        manager
+            .create_index(
+                Index::create()
+                    .name("uq_quota_grant_workspace_ref")
+                    .table("quota_grant")
+                    .col(Alias::new("workspace_id"))
+                    .col(Alias::new("external_ref"))
+                    .unique()
                     .to_owned(),
             )
             .await?;

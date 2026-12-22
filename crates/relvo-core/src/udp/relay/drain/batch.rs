@@ -15,6 +15,7 @@ use tokio::net::UdpSocket;
 
 use super::super::UdpRouteConfig;
 
+mod replies;
 mod send;
 
 const SLOTS: usize = 16;
@@ -44,7 +45,20 @@ pub(super) struct Reader {
 }
 
 fn plain(route: &UdpRouteConfig) -> bool {
-    route.proxy.trusted_proxies.is_none() && !route.proxy.send_v2 && route.rate_buckets.is_none()
+    // Signed users have a live rate pair even at zero. Keep checking the
+    // current pair so taking a new limit immediately disables batching.
+    route.proxy.trusted_proxies.is_none()
+        && !route.proxy.send_v2
+        && route.guard.listener.is_none()
+        && route
+            .guard
+            .policy
+            .as_ref()
+            .is_none_or(|p| p.allows_udp_batch())
+        && route
+            .rate_buckets
+            .as_ref()
+            .is_none_or(|b| b.upload.is_unlimited() && b.download.is_unlimited())
 }
 
 impl Reader {

@@ -4,8 +4,8 @@
 //! tunnel ingress never resolves names).
 //!
 //! Community bound: at most 3 segments / 4 pinned nodes
-//! (`MAX_STATIC_HOPS = 3`), matching core `MAX_TUNNEL_HOPS` — not the
-//! looser wire-family `hop_ttl` cap. The route service checks this
+//! (`MAX_STATIC_HOPS = 3`). The panel checks the complete topology.
+//! The engine receives a single outgoing edge. The route service checks this
 //! before persisting `ROUTE.hops_json`; the data-plane `hop_ttl`
 //! remains the runtime backstop and is only cross-checked here.
 
@@ -32,7 +32,7 @@ pub const MAX_VIA_ENDPOINT_LEN: usize = 512;
 /// minus secret/kernel fields. Build via `From<&ResolvedHop>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HopEdge {
-    /// Pinned node identity; `Uuid::nil()` for `raw`/`cdn_wss` hops.
+    /// Pinned node identity. Standalone, unassigned connections have no node.
     pub node_id: Uuid,
     /// Tunnel scheme string (`tls|wss|raw|cdn_wss|...`); carried for
     /// reporting, not interpreted here (engine validates schemes).
@@ -139,7 +139,23 @@ pub fn check_route_hops_with_ingress(
     hops: &[HopEdge],
     hop_ttl: u8,
 ) -> Result<(), LoopError> {
-    if hops.len() > MAX_STATIC_HOPS {
+    check_bounded_path(
+        ingress_node,
+        ingress_endpoint,
+        hops,
+        hop_ttl,
+        MAX_STATIC_HOPS,
+    )
+}
+
+pub(crate) fn check_bounded_path(
+    ingress_node: Option<Uuid>,
+    ingress_endpoint: Option<&str>,
+    hops: &[HopEdge],
+    hop_ttl: u8,
+    limit: usize,
+) -> Result<(), LoopError> {
+    if hops.len() > limit {
         return Err(LoopError::TooManyHops(hops.len()));
     }
     if hops.is_empty() {
@@ -168,7 +184,11 @@ pub fn check_route_hops_with_ingress(
         }
         let vertex = LoopVertex {
             node_id: hop.node_id,
-            endpoint: normalize_endpoint(&hop.endpoint),
+            endpoint: normalize_endpoint(if matches!(hop.scheme.as_str(), "wss" | "cdn_wss") {
+                hop.endpoint.split('/').next().unwrap_or_default()
+            } else {
+                &hop.endpoint
+            }),
         };
         if let Some(via) = &hop.via_endpoint {
             if via.trim().is_empty() || via.len() > MAX_VIA_ENDPOINT_LEN {

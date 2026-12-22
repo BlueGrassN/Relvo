@@ -30,10 +30,9 @@ async fn forward_udp_requests(
     let mut combined = prefix.to_vec();
     while let Some(packet) = request_rx.recv().await {
         // Both RV and PPv2 DGRAM cap the complete UDP payload at 65,507 bytes.
-        let payload = if prefix.is_empty() {
+        let payload = if combined.is_empty() {
             packet.as_ref()
         } else if prefix.len() + packet.len() <= MAX_UDP_DGRAM_LEN {
-            combined.truncate(prefix.len());
             combined.extend_from_slice(&packet);
             combined.as_slice()
         } else {
@@ -54,6 +53,8 @@ async fn forward_udp_requests(
         if socket.send(payload).await? != payload.len() {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "short UDP send"));
         }
+        // Only a successful first datagram consumes the association header.
+        combined.clear();
         if let Some(metrics) = &metrics {
             metrics.add_forwarded(packet.len() as u64);
         }

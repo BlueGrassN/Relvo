@@ -1,5 +1,5 @@
 import { PageActions } from '../../app/PageActions';
-import { Activity, Route, RefreshCw, BookOpenText, FolderTree, KeyRound, Pause, Pencil, Play, Server, Trash2 } from 'lucide-react';
+import { Activity, Gauge, Route, RefreshCw, BookOpenText, FolderTree, KeyRound, Pause, Pencil, Play, Server, Trash2 } from 'lucide-react';
 import { NetworkActions, NetworkEmpty, NetworkSwitch, NetworkTools, NodeTool } from './NetworkTools';
 import './network.css';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -27,6 +27,7 @@ import { NodeEditorDrawer } from './NodeEditorDrawer';
 import { LinkedNodeEditor } from './LinkedNodeEditor';
 import { NodeGroupsPanel } from './NodeGroupsPanel';
 import { NodeUsageCell } from './NodeUsageCell';
+import { UserRateDialog } from './UserRateDialog';
 
 type StatusFilter = NodeResponse['status'] | 'pending' | '';
 
@@ -74,6 +75,7 @@ export function NodesPage() {
     setSearchParams(next, { replace: true });
   };
   const [joining, setJoining] = useState<NodeResponse | null>(null);
+  const [rateNode, setRateNode] = useState<NodeResponse | null>(null);
   const [drainTarget, setDrainTarget] = useState<NodeResponse | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<NodeResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -253,6 +255,9 @@ export function NodesPage() {
             {logActor && nodesQuery.isSuccess && !nodesQuery.isPlaceholderData && (
               <NodeTool icon={BookOpenText} label={t('log.title')} action={() => logViewer.open(node, logActor)} />
             )}
+            {canCreate && node.origin === 'local' && (
+              <NodeTool icon={Gauge} label={t('userRate.title')} action={() => setRateNode(node)} />
+            )}
             {(node.status === 'drain' || node.status === 'paused_quota') && (
               <NodeTool icon={Play} label={t('actions.resume')} disabled={resumeMutation.isPending}
                 action={() => { setActionError(null); resumeMutation.mutate(node); }} />
@@ -354,6 +359,7 @@ export function NodesPage() {
         </AgentSetupGate>
       )}
 
+      {rateNode && <UserRateDialog node={rateNode} onClose={() => setRateNode(null)} onSaved={invalidate} />}
       {drainTarget ? (
         <ConfirmDialog
           title={t('confirm.drainTitle')}

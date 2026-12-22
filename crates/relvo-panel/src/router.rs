@@ -93,11 +93,48 @@ pub async fn session_subject_middleware(
     let mut request = Request::from_parts(parts, body);
     let extensions = request.extensions_mut();
     let _ = extensions.remove::<AuthSubject>();
-    if let Some(subject) = subject {
-        extensions.insert(subject);
+    let Some(subject) = subject else {
+        return next.run(request).await;
+    };
+    let operation = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .and_then(|path| {
+            relvo_panel_core::security::audit::operation::Operation::new(
+                &subject,
+                request.method().as_str(),
+                path.as_str(),
+            )
+        });
+    request.extensions_mut().insert(subject);
+    let Some(mut operation) = operation else {
+        return next.run(request).await;
+    };
+    let mut response = operation.scope(next.run(request)).await;
+    if let Some(id) = response
+        .headers()
+        .get("x-request-id")
+        .and_then(|id| id.to_str().ok())
+        .and_then(|id| id.parse().ok())
+    {
+        operation.request = id;
+    } else if let Ok(id) = operation.request.to_string().parse() {
+        response.headers_mut().insert("x-request-id", id);
     }
-    next.run(request).await
+    if state
+        .event_bus
+        .operation(&operation, response.status().as_u16())
+        .await
+        .is_err()
+    {
+        tracing::error!(request = %operation.request, "could not append operation outcome");
+    }
+    response
 }
+
+#[path = "router/errors.rs"]
+mod errors;
+pub use errors::envelope as api_error_envelope;
 
 #[path = "router/agent_settings.rs"]
 pub(crate) mod agent_settings;
@@ -124,16 +161,12 @@ pub async fn fallback_handler(State(state): State<AppState>, uri: Uri) -> Respon
 /// (system-initiated, nil principal — see there).
 fn diag_dispatchers(
     hub: Arc<Hub>,
+    links: &relvo_panel_core::routes::diag::links::LinkWindow,
+    diag_limiter: Arc<relvo_panel_core::routes::diag_reach::DiagInflightLimiter>,
 ) -> (
     Arc<dyn relvo_panel_core::routes::diag_reach::DiagDispatcher>,
     Arc<dyn relvo_panel_core::routes::diag::DiagTaskDispatcher>,
 ) {
-    let diag_limiter = Arc::new(
-        relvo_panel_core::routes::diag_reach::DiagInflightLimiter::new(
-            relvo_panel_core::routes::diag_reach::MAX_INFLIGHT_GLOBAL,
-            relvo_panel_core::routes::diag_reach::MAX_INFLIGHT_PER_SUBJECT,
-        ),
-    );
     (
         Arc::new(
             relvo_panel_core::routes::diag_reach::HubDiagDispatcher::with_limiter(
@@ -142,7 +175,8 @@ fn diag_dispatchers(
             ),
         ),
         Arc::new(
-            relvo_panel_core::routes::diag::HubDiagTaskDispatcher::with_limiter(hub, diag_limiter),
+            relvo_panel_core::routes::diag::HubDiagTaskDispatcher::with_limiter(hub, diag_limiter)
+                .with_links(links),
         ),
     )
 }
@@ -214,7 +248,8 @@ pub fn build_router_with_registration(
     // These routers include the full API prefix. Both diagnostic
     // dispatchers share this router's hub. The public status page
     // uses GET, so the CSRF guard exempts it but its limiter still applies.
-    let (diag_dispatcher, diag_task_dispatcher) = diag_dispatchers(hub.clone());
+    let (diag_dispatcher, diag_task_dispatcher) =
+        diag_dispatchers(hub.clone(), &state.diag_links, state.diag_limiter.clone());
     let mut node_api = relvo_panel_core::routes::nodes::router();
     if let Some(base) = &pkg.public_base {
         node_api = node_api.layer(Extension(
@@ -254,11 +289,7 @@ pub fn build_router_with_registration(
 
     // SPA + install cache under the secret base (flat paths so the
     // bare secret root itself serves the shell).
-    let index_path = if secret.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("{secret}/")
-    };
+    let index_path = format!("{secret}/");
     let catch_all_path = format!("{secret}/{{*path}}");
     let install_script_path = format!("{secret}/install.sh");
     let install_binary_path = format!("{secret}/install/{{name}}");
@@ -299,5 +330,9 @@ pub fn build_router_with_registration(
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
         .fallback(fallback_handler)
+        .layer(middleware::from_fn_with_state(
+            api_prefix,
+            api_error_envelope,
+        ))
         .with_state(state)
 }

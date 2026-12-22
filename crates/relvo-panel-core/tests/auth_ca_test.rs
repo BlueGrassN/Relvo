@@ -278,7 +278,7 @@ async fn login_failures_are_indistinguishable_and_lockout() {
     assert_eq!(wrong_json["code"], unknown_json["code"]);
     assert_eq!(wrong_json["code"], ErrorCode::Unauthorized.as_str());
     assert_eq!(wrong_json["message"], unknown_json["message"]);
-    assert_eq!(wrong_json["params"], unknown_json["params"]);
+    assert_eq!(wrong_json["details"], unknown_json["details"]);
 
     // Exhaust the per-email budget (5 failures in window).
     for _ in 0..5 {

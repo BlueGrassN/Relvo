@@ -129,8 +129,24 @@ impl NodeGroupService {
         &self,
         req: NodeGroupCreateRequest,
     ) -> Result<NodeGroupResponse, ApiError> {
+        let txn = begin_immediate(&self.db).await?;
+        let response = Self::create_group_in(&txn, req).await?;
+        txn.commit().await?;
+        self.bump_cluster();
+        Ok(response)
+    }
+
+    /// Stage the change and dependent version updates. Publish only after commit.
+    pub async fn create_group_in(
+        txn: &sea_orm::DatabaseTransaction,
+        req: NodeGroupCreateRequest,
+    ) -> Result<NodeGroupResponse, ApiError> {
         let name = validate_name(&req.name, "name")?;
-        validate_bps(req.multiplier_bps, req.overhead_factor_bps)?;
+        validate_bps(
+            req.multiplier_bps,
+            req.overhead_factor_bps,
+            req.confirm_free_rate,
+        )?;
         let public_addrs = validate_group_public_addrs(&req.public_addrs)?;
         let model = node_group::Model {
             id: Uuid::new_v4(),
@@ -142,10 +158,11 @@ impl NodeGroupService {
             multiplier_bps: req.multiplier_bps,
             overhead_factor_bps: req.overhead_factor_bps,
             allow_private_targets: req.allow_private_targets,
+            source_policy: None,
         };
         let active: node_group::ActiveModel = model.into();
-        let inserted = active.insert(&self.db).await?;
-        self.bump_cluster();
+        let inserted = active.insert(txn).await?;
+
         model_to_response(&inserted)
     }
 
@@ -205,6 +222,21 @@ impl NodeGroupService {
         id: Uuid,
         req: NodeGroupUpdateRequest,
     ) -> Result<NodeGroupResponse, ApiError> {
+        let txn = begin_immediate(&self.db).await?;
+        let (response, changed) = Self::update_group_in(&txn, id, req).await?;
+        txn.commit().await?;
+        if changed {
+            self.finish_change().await;
+        }
+        Ok(response)
+    }
+
+    /// Stage the change and dependent version updates. Publish only after commit.
+    pub async fn update_group_in(
+        txn: &sea_orm::DatabaseTransaction,
+        id: Uuid,
+        req: NodeGroupUpdateRequest,
+    ) -> Result<(NodeGroupResponse, bool), ApiError> {
         let is_empty = req.name.is_none()
             && req.role.is_none()
             && req.public_addrs.is_none()
@@ -214,10 +246,9 @@ impl NodeGroupService {
             && req.overhead_factor_bps.is_none()
             && req.allow_private_targets.is_none();
         if is_empty {
-            return self.get_group(id).await;
+            return Ok((model_to_response(&group_exists(txn, id).await?)?, false));
         }
-        let txn = begin_immediate(&self.db).await?;
-        let current = lock_group(&txn, id).await?;
+        let current = lock_group(txn, id).await?;
         let name = match &req.name {
             Some(value) => validate_name(value, "name")?,
             None => current.name.clone(),
@@ -226,7 +257,11 @@ impl NodeGroupService {
         let overhead = req
             .overhead_factor_bps
             .unwrap_or(current.overhead_factor_bps);
-        validate_bps(multiplier_bps, overhead)?;
+        validate_bps(
+            multiplier_bps,
+            overhead,
+            req.multiplier_bps.is_none() || req.confirm_free_rate,
+        )?;
         let public_addrs = if req.public_addrs.is_some() {
             validate_group_public_addrs(&req.public_addrs)?
         } else {
@@ -235,7 +270,9 @@ impl NodeGroupService {
         let mut active = current.into_active_model();
         active.name = Set(name);
         if let Some(role) = req.role {
-            active.role = Set(group_role_to_str(role).to_string());
+            let role = group_role_to_str(role);
+            super::placement::check_role(txn, id, role).await?;
+            active.role = Set(role.to_string());
         }
         active.public_addrs = Set(public_addrs);
         if let Some(direction) = req.billing_direction {
@@ -249,26 +286,35 @@ impl NodeGroupService {
         if let Some(allow) = req.allow_private_targets {
             active.allow_private_targets = Set(allow);
         }
-        let updated = active.update(&txn).await?;
+        let updated = active.update(txn).await?;
         // Group configuration changed: bump every member node's
         // version in the same transaction.
-        let members = member_node_ids(&txn, id).await?;
-        invalidate(&txn, id, &members, &[]).await?;
-        txn.commit().await?;
-        self.finish_change().await;
-        model_to_response(&updated)
+        let members = member_node_ids(txn, id).await?;
+        invalidate(txn, id, &members, &[], None).await?;
+        Ok((model_to_response(&updated)?, true))
     }
 
     pub async fn delete_group(&self, id: Uuid) -> Result<(), ApiError> {
         let txn = begin_immediate(&self.db).await?;
-        let _current = lock_group(&txn, id).await?;
+        Self::delete_group_in(&txn, id).await?;
+        txn.commit().await?;
+        self.finish_change().await;
+        Ok(())
+    }
+
+    /// Stage the change and dependent version updates. Publish only after commit.
+    pub async fn delete_group_in(
+        txn: &sea_orm::DatabaseTransaction,
+        id: Uuid,
+    ) -> Result<(), ApiError> {
+        let _current = lock_group(txn, id).await?;
         if let Some(route_id) = route::Entity::find()
             .select_only()
             .column(route::Column::Id)
             .filter(route::Column::IngressGroupId.eq(id))
             .order_by_asc(route::Column::Id)
             .into_tuple::<Uuid>()
-            .one(&txn)
+            .one(txn)
             .await?
         {
             return Err(with_params(
@@ -277,18 +323,38 @@ impl NodeGroupService {
                 [("route_id".into(), route_id.to_string())],
             ));
         }
-        let members = member_node_ids(&txn, id).await?;
+        let referenced = route::Entity::find()
+            .select_only()
+            .columns([route::Column::Id, route::Column::HopsJson])
+            .into_tuple::<(Uuid, serde_json::Value)>()
+            .all(txn)
+            .await?;
+        for (route_id, hops) in referenced {
+            if hops.as_array().is_some_and(|list| {
+                list.iter().any(|h| {
+                    h["selection"]["group_id"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Uuid>().ok())
+                        == Some(id)
+                })
+            }) {
+                return Err(with_params(
+                    ErrorCode::Conflict,
+                    "route still references this group",
+                    [("route_id".into(), route_id.to_string())],
+                ));
+            }
+        }
+        let members = member_node_ids(txn, id).await?;
         node_group_member::Entity::delete_many()
             .filter(node_group_member::Column::GroupId.eq(id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
-        invalidate(&txn, id, &members, &[]).await?;
+        invalidate(txn, id, &members, &[], None).await?;
         node_group::Entity::delete_many()
             .filter(node_group::Column::Id.eq(id))
-            .exec(&txn)
+            .exec(txn)
             .await?;
-        txn.commit().await?;
-        self.finish_change().await;
         Ok(())
     }
 }

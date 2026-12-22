@@ -49,7 +49,14 @@ fn generic_registration_error() -> ApiError {
     ApiError::bad_request("Registration could not be completed")
 }
 
-fn validate_account(email: &str, password: &str) -> Result<(), ApiError> {
+/// Validate normalized account details without creating a user.
+pub fn validate_account(email: &str, password: &str) -> Result<(), ApiError> {
+    validate_email(email)?;
+    validate_password(password)
+}
+
+/// Check the same email policy on account updates and registration.
+pub fn validate_email(email: &str) -> Result<(), ApiError> {
     if email.is_empty()
         || email.len() > MAX_EMAIL_LEN
         || !email.contains('@')
@@ -57,6 +64,11 @@ fn validate_account(email: &str, password: &str) -> Result<(), ApiError> {
     {
         return Err(generic_registration_error());
     }
+    Ok(())
+}
+
+/// Check the same password policy on account updates and registration.
+pub fn validate_password(password: &str) -> Result<(), ApiError> {
     if password.len() > relvo_crypto::password::MAX_PASSWORD_LEN {
         return Err(ApiError::new(
             ErrorCode::ValidationFailed,

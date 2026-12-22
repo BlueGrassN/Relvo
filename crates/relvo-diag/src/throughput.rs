@@ -1,7 +1,11 @@
+mod budget;
+mod datagram;
 mod window;
+pub use budget::{Receipt, Window};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::time::Duration;
+pub use window::Continuation;
 
 use relvo_core::metrics::RuleMetrics;
 use relvo_core::tunnel_server::diagnostic::{AcceptedDiag, ConnectedLeg};
@@ -278,7 +282,7 @@ impl DiagnosticScope<'_> {
         grant: &ThroughputGrant<'_>,
         peer: SocketAddr,
         frame: &RvFrameHeader,
-    ) -> Result<DiagnosticPermit<'_>, CoreError> {
+    ) -> Result<DiagnosticPermit, CoreError> {
         self.authorize_frame(peer, frame, FrameCmd::DiagThroughput)?;
         grant.authorize(self)?;
         self.acquire()

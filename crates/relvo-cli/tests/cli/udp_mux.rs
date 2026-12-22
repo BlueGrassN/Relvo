@@ -11,7 +11,24 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::time::{Duration, timeout};
 
-async fn check(mux: bool, unsupported: bool) {
+fn udp_config(
+    addr: std::net::SocketAddr,
+    via: &str,
+    mux: bool,
+    plan: Option<uuid::Uuid>,
+) -> String {
+    let options = if mux { "udp_mux = true\n" } else { "" };
+    let stage = plan.map_or_else(String::new, |id| {
+        format!("plan_id = '{id}'\nremaining = 3\n")
+    });
+    let row = rule(RULE, addr, HOST, 53).replace("'tcp'", "'udp'")
+        + options
+        + &hop(FIRST, "tls", "logical.invalid:443", via)
+        + &format!("server_name = '{SNI}'\n{stage}");
+    config(PRIVATE, &row)
+}
+
+async fn check(mux: bool, unsupported: bool, plan: Option<uuid::Uuid>) {
     let dir = Fixture::new();
     let tls = private_peer(&dir);
     let server = tls
@@ -26,12 +43,7 @@ async fn check(mux: bool, unsupported: bool) {
     let via = server.local_addr().unwrap().to_string();
     let (mut child, addr) = retry_bind(async || {
         let addr = UdpSocket::bind(BIND).await.unwrap().local_addr().unwrap();
-        let options = if mux { "udp_mux = true\n" } else { "" };
-        let row = rule(RULE, addr, HOST, 53).replace("'tcp'", "'udp'")
-            + options
-            + &hop(FIRST, "tls", "logical.invalid:443", &via)
-            + &format!("server_name = '{SNI}'\n");
-        dir.write("rules.toml", config(PRIVATE, &row));
+        dir.write("rules.toml", udp_config(addr, &via, mux, plan));
         Ok((dir.startup(CONFIG_ARGS).await?, addr))
     })
     .await;
@@ -43,6 +55,10 @@ async fn check(mux: bool, unsupported: bool) {
         let mut stream = session.open_stream().await.unwrap();
         let frame = read_header(&mut stream).await.unwrap();
         assert_eq!(frame.rule_id, RULE);
+        assert_eq!(frame.plan, plan.map(uuid::Uuid::into_bytes));
+        if plan.is_some() {
+            assert_eq!(frame.hop_ttl, 3);
+        }
         assert_eq!(frame.flags, 0);
         assert_eq!(frame.target, format!("{HOST}:53"));
         if !mux {
@@ -115,15 +131,19 @@ async fn check(mux: bool, unsupported: bool) {
 
 #[tokio::test]
 async fn opt_in_and_retired_id_isolation() {
-    check(true, false).await;
+    check(true, false, None).await;
+}
+#[tokio::test]
+async fn shared_udp_carries_the_local_stage() {
+    check(true, false, Some(uuid::Uuid::new_v4())).await;
 }
 #[tokio::test]
 async fn unsupported_peer_receives_no_payload_or_automatic_downgrade() {
-    check(true, true).await;
+    check(true, true, None).await;
 }
 #[tokio::test]
 async fn legacy_udp_is_still_the_default() {
-    check(false, false).await;
+    check(false, false, None).await;
 }
 
 #[tokio::test]

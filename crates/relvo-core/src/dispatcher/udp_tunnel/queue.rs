@@ -209,17 +209,17 @@ impl Queued {
         self.quota.clone()
     }
 
-    pub(super) async fn ready(&self, buckets: Option<&RateBuckets>) -> bool {
+    pub(super) async fn ready(&self, buckets: Option<&RateBuckets>) -> Result<(), &'static str> {
         if Instant::now() >= self.deadline {
-            return false;
+            return Err("timeout");
         }
         if let Some(buckets) = buckets {
             let debit = buckets.upload.acquire(self.data.len());
             if timeout_at(self.deadline, debit).await.is_err() {
-                return false;
+                return Err("throttled");
             }
         }
-        true
+        Ok(())
     }
 }
 

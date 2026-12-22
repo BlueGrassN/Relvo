@@ -30,7 +30,8 @@ afterEach(() => vi.unstubAllGlobals());
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const node = (n: number): NodeResponse => ({
   id: id(n), name: 'Node ' + n, status: 'online', origin: 'local', billing_timezone: 'UTC',
-  tunnel_endpoint: { addr: 'node' + n + '.example', port: 8443 },
+  tunnel_endpoint: { addr: 'node' + n + '.example', port: 8443,
+      tunnel_listens: [{ scheme: 'wss', addr: 'node' + n + '.example', port: 9443 }] },
 });
 const group = (n: number, role: string): NodeGroupResponse => ({
   id: id(n), name: role + n, role, billing_direction: 'both', multiplier_mode: 'ingress_only',
@@ -118,7 +119,7 @@ describe('common rule settings', () => {
         workspace_id: workspaceId, ingress_group_id: id(100), pinned_ingress_node_id: entry.id, protocol: 'tcp',
         matcher_type: 'port', matcher_value: '', listen_port_start: 0, listen_port_end: 0,
         rate_limit: { default_rate_bps: 12500000 },
-        hops: [{ hop_index: 0, node_id: relay.id }, { hop_index: 1, node_id: alternate.id, scheme: 'wss' }],
+        hops: [{ hop_index: 0, node_id: relay.id }, { hop_index: 1, node_id: alternate.id, scheme: 'wss', endpoint: 'node4.example:9443' }],
       });
     }
     expect(items.map(i => i.targets[0].host)).toEqual(['a.example', '2001:db8::1']);

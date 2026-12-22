@@ -10,7 +10,7 @@ use axum::serve::Listener;
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, timeout_at};
-use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use tokio_rustls::{LazyConfigAcceptor, TlsAcceptor, server::TlsStream};
 
 use super::{TLS_HANDSHAKE_TIMEOUT, tls_state::TlsSource};
 
@@ -41,12 +41,18 @@ impl TlsListener {
         // Start the cumulative bound at socket admission, not when the
         // first handshake packet arrives or when the future next gets polled.
         let deadline = Instant::now() + TLS_HANDSHAKE_TIMEOUT;
-        let Some((config, expiry)) = self.tls.for_handshake(chrono::Utc::now().timestamp()) else {
-            tracing::debug!(%peer, "no currently valid TLS certificate");
-            return;
+        let answers = match &self.tls {
+            TlsSource::Alpn(_, store) => Some(store.clone()),
+            _ => None,
         };
+        let identity = self.tls.for_handshake(chrono::Utc::now().timestamp());
+        let expiry = identity.as_ref().and_then(|(_, expiry)| *expiry);
+        if identity.is_none() && answers.is_none() {
+            tracing::debug!("no currently valid TLS certificate");
+            return;
+        }
         if !self.sources.reserve(peer.ip()) {
-            tracing::debug!(%peer, "TLS handshake source quota reached");
+            tracing::debug!("TLS handshake source quota reached");
             return;
         }
         if let Err(err) = stream.set_nodelay(true) {
@@ -54,22 +60,21 @@ impl TlsListener {
         }
         // Hold the exact active generation including its session cache. A
         // renewal changes only new admissions, not this socket's certificate.
-        let acceptor = TlsAcceptor::from(config);
+        let config = identity.map(|(config, _)| config);
         self.pending.push(Box::pin(async move {
-            let handshake =
-                AssertUnwindSafe(async move { acceptor.accept(stream).await }).catch_unwind();
+            let handshake = AssertUnwindSafe(admit(stream, config, answers)).catch_unwind();
             let tls = match timeout_at(deadline, handshake).await {
-                Ok(Ok(Ok(tls))) => Some(tls),
+                Ok(Ok(Ok(tls))) => tls,
                 Ok(Ok(Err(err))) => {
-                    tracing::debug!(kind = ?err.kind(), %peer, "TLS handshake failed");
+                    tracing::debug!(kind = ?err.kind(), "TLS handshake failed");
                     None
                 }
                 Ok(Err(_)) => {
-                    tracing::error!(%peer, "isolated panic in TLS handshake");
+                    tracing::error!("isolated panic in TLS handshake");
                     None
                 }
                 Err(_) => {
-                    tracing::debug!(%peer, "TLS handshake deadline elapsed");
+                    tracing::debug!("TLS handshake deadline elapsed");
                     None
                 }
             };
@@ -85,6 +90,54 @@ impl TlsListener {
             (peer, tls)
         }));
     }
+}
+
+/// A challenge stream never enters HTTP handling. Require exactly the
+/// validation protocol, an offered SNI and a live order for that identifier.
+async fn admit(
+    stream: TcpStream,
+    config: Option<std::sync::Arc<rustls::ServerConfig>>,
+    answers: Option<crate::acme::SharedChallenges>,
+) -> io::Result<Option<Encrypted>> {
+    use tokio::io::AsyncWriteExt;
+    let Some(answers) = answers else {
+        let Some(config) = config else {
+            return Ok(None);
+        };
+        return TlsAcceptor::from(config).accept(stream).await.map(Some);
+    };
+    let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
+    let hello = start.client_hello();
+    let validation = hello
+        .alpn()
+        .is_some_and(|mut list| list.any(|p| p == crate::acme::PROTOCOL));
+    if validation {
+        if hello.alpn().is_none_or(|list| list.count() != 1) {
+            return Ok(None);
+        }
+        let Some(identity) = hello
+            .server_name()
+            .and_then(|name| answers.tls_identity(name))
+        else {
+            return Ok(None);
+        };
+        let mut tls = start.into_stream(identity).await?;
+        tls.shutdown().await?;
+        return Ok(None);
+    }
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    start.into_stream(config).await.map(Some)
+}
+
+pub(crate) async fn serve_validation(
+    listener: TcpListener,
+    store: crate::acme::SharedChallenges,
+) -> anyhow::Result<()> {
+    let mut admissions = TlsListener::new(listener, TlsSource::Alpn(None, store));
+    let _ = admissions.accept().await;
+    anyhow::bail!("unexpected application stream on the validation listener")
 }
 
 impl Listener for TlsListener {

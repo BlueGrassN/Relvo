@@ -16,7 +16,7 @@ use crate::udp::touch;
 
 // Conservative bound for IPv4 and IPv6. Larger and empty datagrams
 // remain intact on the ordinary path.
-const MAX_AGGREGATE: usize = 65_507;
+pub(super) const MAX_AGGREGATE: usize = 65_507;
 
 impl Reader {
     pub(in super::super) fn forward_prefix(
@@ -34,6 +34,7 @@ impl Reader {
             return 0;
         }
         let mut targets: [Option<Arc<Upstream>>; SLOTS] = [const { None }; SLOTS];
+        let mut previous = None;
         let mut count = 0;
         for (packet, slot) in packets.iter().zip(&mut targets) {
             // Recheck identity even for adjacent packets from the same peer.
@@ -46,8 +47,19 @@ impl Reader {
                 local: packet.reply.local_addr(),
                 transport: packet.peer,
             };
-            let Some(session) = sessions.shard.get(key) else {
-                break;
+            // Only this worker owns the shard, and this synchronous turn
+            // holds an immutable borrow. Avoid hashing three addresses for
+            // adjacent packets without caching any authorization decision.
+            let session = if let Some((last, session)) = previous
+                && last == key
+            {
+                session
+            } else {
+                let Some(session) = sessions.shard.get(key) else {
+                    break;
+                };
+                previous = Some((key, session));
+                session
             };
             if !Arc::ptr_eq(&policy, &session.route.load()) || session.replies.is_finished() {
                 break;
@@ -96,7 +108,9 @@ impl Reader {
     ) {
         if parts.len() > 1
             && let Ok(segment) = u16::try_from(parts[0].len())
-            && *self.segmented.get_or_insert_with(|| supports_gso(target))
+            && *self
+                .segmented
+                .get_or_insert_with(|| supports_gso(&target.socket))
         {
             match submit_segments(target, parts, segment) {
                 Ok(sent) => {
@@ -145,8 +159,8 @@ impl Reader {
 
 // Probe before sending any aggregate. An older kernel may not interpret
 // UDP_SEGMENT control messages, which would lose datagram boundaries.
-fn supports_gso(target: &Upstream) -> bool {
-    match getsockopt(&target.socket, UdpGsoSegment) {
+pub(super) fn supports_gso(socket: &tokio::net::UdpSocket) -> bool {
+    match getsockopt(socket, UdpGsoSegment) {
         Ok(0) => true,
         Ok(setting) => {
             tracing::warn!(setting, "unexpected default UDP segmentation");
@@ -267,7 +281,7 @@ mod tests {
                 result
             },
         );
-        if supports_gso(&upstream) {
+        if supports_gso(&upstream.socket) {
             assert!(
                 successful,
                 "kernel advertises UDP_SEGMENT but submission failed"
@@ -283,6 +297,37 @@ mod tests {
         }
         let bytes = 1200 * SLOTS as u64;
         assert_eq!(cfg.metrics.unwrap().wire_totals(), (bytes, bytes));
+    }
+
+    #[test]
+    fn unlimited_signed_user_batches_only_without_callbacks_or_active_limits() {
+        use crate::guard::UserBudgets;
+        use crate::tcp::pacing::RateBuckets;
+        use uuid::Uuid;
+
+        let mut users = UserBudgets::default();
+        let (user, rule) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut route = policy(([127, 0, 0, 1], 1234).into());
+        let owner = users.policy(user, rule, [0, 0], None);
+        route.guard = Arc::new(GuardModule::default().with_flow_policy(owner.clone()));
+        let live = Arc::new(RateBuckets::new(0, 0, 0));
+        route.rate_buckets = Some(live.clone());
+        assert!(plain(&route));
+        for cap in [[1, 0], [0, 1]] {
+            let update = users.policy(user, rule, cap, None);
+            assert!(Arc::ptr_eq(&owner, &update));
+            assert!(!plain(&route));
+        }
+        let update = users.policy(user, rule, [0, 0], None);
+        assert!(Arc::ptr_eq(&owner, &update));
+        assert!(plain(&route));
+        live.download.set_rate_bps(1);
+        assert!(!plain(&route));
+        live.download.set_rate_bps(0);
+        assert!(plain(&route));
+        let extra = users.policy(user, rule, [0, 0], Some(owner));
+        route.guard = Arc::new(GuardModule::default().with_flow_policy(extra));
+        assert!(!plain(&route));
     }
 
     #[tokio::test]

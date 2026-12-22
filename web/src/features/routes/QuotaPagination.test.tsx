@@ -49,7 +49,7 @@ function policy(n: number): QuotaPolicyResponse {
   };
 }
 const grant = (n: number) => ({
-  id: 'grant-' + n, workspace_id: workspace, policy_id: 'policy-' + n, total_bytes: 500, used_bytes: 125,
+  id: 'grant-' + n, workspace_id: workspace, read_only: false, policy_id: 'policy-' + n, total_bytes: 500, used_bytes: 125,
 });
 function data(list: List, page: number, total = 201) {
   const per_page = list === 'picker' ? 50 : 10;

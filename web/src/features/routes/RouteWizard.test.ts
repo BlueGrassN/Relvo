@@ -43,21 +43,21 @@ describe('applySlotPatch (wizard slot → real form)', () => {
       remark: 'slot-note',
       sort_order: 7,
       guard_require_tls: true,
-      pro_only_field: 'kept-in-draft-only',
+      extension_only_field: 'kept-in-draft-only',
     });
     const payload = buildCreatePayload(form);
     expect(payload.remark).toBe('slot-note');
     expect(payload.sort_order).toBe(7);
     expect(payload.guard.require_tls).toBe(true);
-    expect(extra).toEqual({ pro_only_field: 'kept-in-draft-only' });
-    expect(payload).not.toHaveProperty('pro_only_field');
+    expect(extra).toEqual({ extension_only_field: 'kept-in-draft-only' });
+    expect(payload).not.toHaveProperty('extension_only_field');
   });
 
   it('unknown-only patch leaves the form unchanged and reports extras', () => {
     const base = validForm();
-    const { form, extra } = applySlotPatch(base, { something_pro: 42 });
+    const { form, extra } = applySlotPatch(base, { something_custom: 42 });
     expect(form).toEqual(base);
-    expect(extra).toEqual({ something_pro: 42 });
+    expect(extra).toEqual({ something_custom: 42 });
   });
 
   it('null clears a string field (slot-visible draft semantics)', () => {

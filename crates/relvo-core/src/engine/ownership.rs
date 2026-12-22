@@ -1,6 +1,8 @@
 //! Validate staged keys before binding (especially UDP reuseport groups).
-use super::{HashMap, HashSet, ListenerKey, Protocol, RuleManager, Uuid, io};
+use super::{CancellationToken, HashMap, HashSet, ListenerKey, Protocol, RuleManager, Uuid, io};
 use std::net::IpAddr;
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 type Group = (bool, u16, Protocol);
 
@@ -68,7 +70,15 @@ impl RuleManager {
         let mut tcp = Vec::new();
         for (key, owner) in self.owners.extract_if(|k, _| !wanted.contains(k)) {
             if let Some(listener) = self.listeners.remove(&key) {
-                self.retiring.insert(key, (owner, listener.retire()));
+                let stop = listener.stop_token();
+                self.retiring.insert(
+                    key,
+                    super::Retiring {
+                        owner,
+                        stop,
+                        task: listener.retire(),
+                    },
+                );
                 if key.1 == Protocol::Tcp {
                     tcp.push(key);
                 }
@@ -77,10 +87,31 @@ impl RuleManager {
         // UDP groups drain on their original runtime, including groups awaiting their first poll.
         // Keep the handles in the reservation table even if the caller drops this apply mid-await.
         for key in tcp {
-            if let Some((_, task)) = self.retiring.get_mut(&key) {
-                let _ = task.await;
+            if let Some(retired) = self.retiring.get_mut(&key) {
+                let _ = (&mut retired.task).await;
             }
         }
-        self.retiring.retain(|_, (_, task)| !task.is_finished());
+        // A forced withdrawal can be followed by a new verified view in
+        // the same poll. Let cancelled dispatchers release their sockets
+        // before reporting completion. Graceful UDP drains keep their keys.
+        // Bound the whole batch and leave unfinished handles reserved if
+        // the wait expires or this publication is cancelled.
+        let mut deadline = None;
+        for retired in self.retiring.values_mut() {
+            if retired
+                .stop
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            {
+                let until =
+                    *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+                if timeout_at(until, &mut retired.task).await.is_err() {
+                    tracing::warn!("forced UDP listener shutdown exceeded its handover budget");
+                    break;
+                }
+            }
+        }
+        self.retiring
+            .retain(|_, retired| !retired.task.is_finished());
     }
 }

@@ -23,7 +23,14 @@ use crate::{
     TunnelSession,
 };
 
+mod carrier;
+mod cdn;
+use carrier::Carrier;
+pub use carrier::{OuterClient, OuterServer, TlsLayer};
+mod live;
 mod peer;
+mod stream;
+pub(crate) use stream::PrivateStream;
 #[cfg(target_os = "linux")]
 mod queue;
 pub use peer::AssignedPeer;
@@ -37,7 +44,7 @@ type Pin = [u8; 32];
 
 /// One private CA/identity boundary. Clone this factory to share it with WSS.
 #[derive(Clone)]
-pub struct TlsTransportModule(Arc<PrivateTls>);
+pub struct TlsTransportModule(Arc<live::Source>, bool, Option<Arc<dyn TlsLayer>>);
 
 struct PrivateTls {
     client: PrivateClient,
@@ -80,6 +87,15 @@ impl Enrollment {
 }
 
 impl TlsTransportModule {
+    /// Reject an authenticated connection unless its leaf has a unique
+    /// matching node subject and DNS assignment. Both directions verify
+    /// this after the handshake, including on resumed connections.
+    #[must_use]
+    pub fn require_assigned_peers(mut self) -> Self {
+        self.1 = true;
+        self
+    }
+
     /// Create a dedicated mTLS transport restricted to a single enrollment.
     /// The restriction is local to this instance, never to the shared CA.
     pub fn new_bound(
@@ -98,6 +114,7 @@ impl TlsTransportModule {
             identity,
             Some(Enrollment { node, key }),
         )
+        .map(|c| Self(Arc::new(live::Source::Fixed(c)), false, None))
     }
 
     pub fn new(
@@ -106,6 +123,7 @@ impl TlsTransportModule {
         identity: &NodeCertificate,
     ) -> Result<Self, TransportError> {
         Self::build(policy, private_ca_pem, identity, None)
+            .map(|c| Self(Arc::new(live::Source::Fixed(c)), false, None))
     }
 
     fn build(
@@ -113,7 +131,7 @@ impl TlsTransportModule {
         private_ca_pem: &str,
         identity: &NodeCertificate,
         bound: Option<Enrollment>,
-    ) -> Result<Self, TransportError> {
+    ) -> Result<Arc<PrivateTls>, TransportError> {
         let (mut client, server_verifier) = policy
             .client_config_with_verifier(private_ca_pem, identity)
             .map_err(tls_error)?;
@@ -127,7 +145,7 @@ impl TlsTransportModule {
         server.send_tls13_tickets = 2;
         server.max_early_data_size = 0;
 
-        Ok(Self(Arc::new(PrivateTls {
+        Ok(Arc::new(PrivateTls {
             bound,
             client: PrivateClient {
                 config: Arc::new(client),
@@ -136,16 +154,17 @@ impl TlsTransportModule {
             peer_clients: Mutex::new(VecDeque::new()),
             server: Arc::new(server),
             client_verifier,
-        })))
+        }))
     }
+}
 
+impl PrivateTls {
     fn client(&self, checks: PeerChecks) -> PrivateClient {
-        let base = &self.0.client;
+        let base = &self.client;
         if checks == PeerChecks::default() {
             return base.clone();
         }
         let mut cache = self
-            .0
             .peer_clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -175,23 +194,33 @@ impl TlsTransportModule {
         cache.push_back((checks, client.clone()));
         client
     }
+}
 
+impl TlsTransportModule {
     pub(crate) async fn dial(
         &self,
         target: &TunnelEndpoint,
         endpoint: &LogicalEndpoint,
         expected_node: Option<Uuid>,
-    ) -> Result<client::TlsStream<TcpStream>, TransportError> {
+    ) -> Result<client::TlsStream<Carrier>, TransportError> {
         if target.auth_credential.is_some() {
             return Err(invalid("private TLS accepts certificate credentials only"));
         }
+        let assignment = self
+            .1
+            .then(|| AssignedPeer::for_endpoint(target))
+            .transpose()?;
         let name = server_name(target, endpoint)?;
-        let client = self.client(PeerChecks {
+        let config = self.current()?;
+        let client = config.client(PeerChecks {
             expected_node,
             pin: parse_pin(target)?,
         });
         let stream = TlsConnector::from(client.config)
-            .connect(name.clone(), endpoint.dial(target).await?)
+            .connect(
+                name.clone(),
+                self.outgoing(endpoint.dial(target).await?, target).await?,
+            )
             .await
             .map_err(tls_error)?;
         let conn = stream.get_ref().1;
@@ -204,7 +233,10 @@ impl TlsTransportModule {
                 &name,
             )?;
         }
-        if let Some(bound) = self.0.bound {
+        if let Some(assignment) = assignment {
+            assignment.verify(conn.peer_certificates())?;
+        }
+        if let Some(bound) = config.bound {
             bound.verify(conn.peer_certificates())?;
         }
         Ok(stream)
@@ -220,11 +252,18 @@ impl TlsTransportModule {
         let tls = deadline(self.dial(target, &endpoint, expected_node)).await?;
         let peer = tls.get_ref().0.peer_addr()?;
         #[cfg(target_os = "linux")]
-        queue::configure(tls.get_ref().0, peer.ip());
+        queue::configure(tls.get_ref().0.socket(), peer.ip());
         let peer_node_id = peer_node_id_from_chain(tls.get_ref().1.peer_certificates());
         Ok(session(
             peer,
-            SessionStream::Plain(Box::new(tls), peer_node_id),
+            SessionStream::Private(
+                Box::new(PrivateStream {
+                    io: tls.into(),
+                    module: self.clone(),
+                    server_name: Some(server_name(target, &endpoint)?),
+                }),
+                peer_node_id,
+            ),
         ))
     }
 
@@ -233,9 +272,9 @@ impl TlsTransportModule {
         cfg: &ListenerConfig,
     ) -> Result<PrivateTlsAcceptor, TransportError> {
         Ok(PrivateTlsAcceptor {
-            bound: self.0.bound,
-            tls: ServerTls::new(Arc::clone(&self.0.server), cfg)?,
-            client_verifier: Arc::clone(&self.0.client_verifier),
+            module: self.clone(),
+            bind: cfg.listen_addr,
+            expected_sni: ServerTls::expected_sni(cfg)?,
         })
     }
 }
@@ -260,25 +299,35 @@ impl TransportFactory for TlsTransportModule {
 }
 
 pub(crate) struct PrivateTlsAcceptor {
-    bound: Option<Enrollment>,
-    tls: ServerTls,
-    client_verifier: Arc<dyn ClientCertVerifier>,
+    module: TlsTransportModule,
+    bind: std::net::SocketAddr,
+    expected_sni: Option<String>,
 }
 
 impl PrivateTlsAcceptor {
     pub(crate) async fn handshake(
         &self,
         tcp: TcpStream,
-    ) -> Result<server::TlsStream<TcpStream>, TransportError> {
-        let stream = self.tls.handshake(tcp).await?;
+    ) -> Result<server::TlsStream<Carrier>, TransportError> {
+        let config = self.module.current()?;
+        let server = ServerTls {
+            config: Arc::clone(&config.server),
+            expected_sni: self.expected_sni.clone(),
+        };
+        let carrier = self.module.incoming(tcp, self.bind).await?;
+        let stream = server.handshake(carrier).await?;
         let conn = stream.get_ref().1;
         if conn.handshake_kind() == Some(HandshakeKind::Resumed) {
             let (leaf, intermediates) = peer_chain(conn.peer_certificates())?;
-            self.client_verifier
+            config
+                .client_verifier
                 .verify_client_cert(leaf, intermediates, UnixTime::now())
                 .map_err(tls_error)?;
         }
-        if let Some(bound) = self.bound {
+        if self.module.1 {
+            AssignedPeer::default().verify(conn.peer_certificates())?;
+        }
+        if let Some(bound) = config.bound {
             bound.verify(conn.peer_certificates())?;
         }
         Ok(stream)
@@ -291,10 +340,17 @@ impl AcceptedTransport for PrivateTlsAcceptor {
         let stream = self.handshake(tcp).await?;
         #[cfg(target_os = "linux")]
         if let Ok(peer) = stream.get_ref().0.peer_addr() {
-            queue::configure(stream.get_ref().0, peer.ip());
+            queue::configure(stream.get_ref().0.socket(), peer.ip());
         }
         let peer_node_id = peer_node_id_from_chain(stream.get_ref().1.peer_certificates());
-        Ok(SessionStream::Plain(Box::new(stream), peer_node_id))
+        Ok(SessionStream::Private(
+            Box::new(PrivateStream {
+                io: stream.into(),
+                module: self.module.clone(),
+                server_name: None,
+            }),
+            peer_node_id,
+        ))
     }
 }
 
@@ -308,10 +364,16 @@ impl ServerTls {
         config: Arc<ServerConfig>,
         cfg: &ListenerConfig,
     ) -> Result<Self, TransportError> {
+        Ok(Self {
+            config,
+            expected_sni: Self::expected_sni(cfg)?,
+        })
+    }
+
+    fn expected_sni(cfg: &ListenerConfig) -> Result<Option<String>, TransportError> {
         // RFC 6066 SNI carries no trailing dot: strip it from the configured
         // name so a dotted FQDN still matches a compliant ClientHello.
-        let expected_sni = cfg
-            .tls_server_name
+        cfg.tls_server_name
             .as_ref()
             .map(|name| {
                 let name = name.trim_end_matches('.');
@@ -320,17 +382,13 @@ impl ServerTls {
                     _ => Err(invalid("listener SNI must be a DNS name")),
                 }
             })
-            .transpose()?;
-        Ok(Self {
-            config,
-            expected_sni,
-        })
+            .transpose()
     }
 
-    pub(crate) async fn handshake(
+    pub(crate) async fn handshake<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         &self,
-        tcp: TcpStream,
-    ) -> Result<server::TlsStream<TcpStream>, TransportError> {
+        tcp: T,
+    ) -> Result<server::TlsStream<T>, TransportError> {
         let start = server::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp)
             .await
             .map_err(tls_error)?;

@@ -27,10 +27,12 @@ use tokio::sync::watch;
 
 #[path = "server/tls_state.rs"]
 pub(crate) mod tls_state;
-use tls_state::{TlsIdentity, TlsSource};
+use tls_state::TlsSource;
+pub use tls_state::{TlsIdentity, WebCertificate, WebCertificateStatus};
 #[path = "server/tls_listener.rs"]
 mod tls_listener;
 use tls_listener::TlsListener;
+pub(crate) use tls_listener::serve_validation;
 
 /// Cumulative deadline for an admitted TCP socket to establish TLS.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -152,6 +154,11 @@ pub(crate) async fn serve_http_with_tls(
         let _ = graceful_rx.wait_for(|value| *value).await;
     };
     let result = if let Some(tls) = tls {
+        let router = if let Some(certificate) = tls.web_certificate() {
+            router.layer(axum::Extension(certificate))
+        } else {
+            router
+        };
         let tls_listener = TlsListener::new(listener, tls);
         let router = router.layer(axum::middleware::from_fn(tls_connect_info_bridge));
         let service = router.into_make_service_with_connect_info::<PeerAddr>();
@@ -204,7 +211,7 @@ pub(crate) fn tls_server_config_for_names(
     Ok(load_tls(cert_path, key_path, names)?.config)
 }
 
-pub(crate) fn tls_server_identity(
+pub fn tls_server_identity(
     cert_path: &Path,
     key_path: &Path,
     names: &[String],
@@ -215,12 +222,14 @@ pub(crate) fn tls_server_identity(
         .ok_or_else(|| anyhow::anyhow!("expected a named TLS certificate"))?;
     Ok(TlsIdentity {
         config: loaded.config,
+        fingerprint: loaded.fingerprint,
         not_before,
         not_after,
     })
 }
 
 struct LoadedTls {
+    fingerprint: String,
     config: Arc<ServerConfig>,
     dates: Option<(i64, i64)>,
 }
@@ -235,8 +244,9 @@ fn load_tls(cert_path: &Path, key_path: &Path, names: &[String]) -> anyhow::Resu
     if certs.is_empty() {
         anyhow::bail!("no CERTIFICATE block in {}", cert_path.display());
     }
+    let fingerprint = relvo_panel_core::services::auth::sha256::sha256_hex(certs[0].as_ref());
     let dates = if names.is_empty() {
-        None
+        Some(relvo_crypto::ca::certificate_validity_unix(&certs[0])?)
     } else {
         Some(crate::acme::validate_leaf(
             &certs[0],
@@ -262,6 +272,7 @@ fn load_tls(cert_path: &Path, key_path: &Path, names: &[String]) -> anyhow::Resu
         .map_err(|err| anyhow::anyhow!("invalid TLS key pair: {err}"))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(LoadedTls {
+        fingerprint,
         config: Arc::new(config),
         dates,
     })

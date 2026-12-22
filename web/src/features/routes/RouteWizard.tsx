@@ -18,6 +18,7 @@ import { useRouteTargetEditor } from '../../app/plugins';
 import { RulePreview } from './wizard/RulePreview';
 import { RateSelector } from './limits';
 import { useRuleDraft } from './wizard/useRuleDraft';
+import { ruleManagement } from './routeAccess';
 import { useWizardFocus } from './wizard/useWizardFocus';
 import './rule-dialog.css';
 import { useTranslation } from 'react-i18next';
@@ -28,6 +29,7 @@ import { AdvancedSection } from './wizard/AdvancedSection';
 import { inputClass, HopsEditor, TargetsEditor } from './RouteEditors';
 import {
   billingFactors,
+  hopLimit,
   buildCreatePayload,
   deriveMatcherValue,
   isFreeMultiplier,
@@ -42,7 +44,11 @@ import {
 } from './routeForm';
 import { localizedError } from './routeErrors';
 import type { IngressPinCheck } from './routeIngressPin';
-import { createRoute, updateRoute, type NodeGroupResponse, type NodeResponse, type RouteResponse } from './routesApi';
+import { RouteCheckResult } from './wizard/RouteCheckResult';
+import {
+  createRoute, previewCreateRoute, previewUpdateRoute, updateRoute,
+  type NodeGroupResponse, type NodeResponse, type RoutePreviewResponse, type RouteResponse,
+} from './routesApi';
 
 export { applySlotPatch, useRouteGroups } from './wizardDraft';
 
@@ -99,8 +105,10 @@ export function RouteWizard(props: RouteWizardProps) {
   const [failure, setFailure] = useState<{ message: string; draft?: RouteFormState } | null>(null);
   // A field rejection applies only to the submitted draft. Keep general failures visible.
   const submitError = failure && (!failure.draft || failure.draft === form) ? failure.message : null;
-  const [showFreeConfirm, setShowFreeConfirm] = useState(false);
+  const [showFreeConfirm, setShowFreeConfirm] = useState<'save' | 'preview' | false>(false);
   const [busy, setBusy] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [preview, setPreview] = useState<{ draft: RouteFormState; data: RoutePreviewResponse } | null>(null);
   const locked = useRef(false);
   const editor = usePanel(onClose);
   const confirmation = usePanel(() => setShowFreeConfirm(false));
@@ -114,8 +122,10 @@ export function RouteWizard(props: RouteWizardProps) {
   const source = memberIngress?.routes.find(rule => rule.id === sourceId
     && (rule.ingress_group_id ?? '') === form.ingress_group_id
     && (rule.pinned_ingress_node_id ?? '') === form.pinned_ingress_node_id);
+  const maxHops = hopLimit(form, inventory.maxHops, initial);
+  const maxPorts = targetEditor?.portSpanLimit?.(form) ?? MAX_PORT_SPAN;
   const checkForm = () => {
-    const errors = validateRouteForm(form, variant, targetEditor?.validateMultiple, initial, inventory.transports, inventory.weightedExits);
+    const errors = validateRouteForm(form, variant, targetEditor?.validateMultiple, initial, inventory.transports, inventory, maxPorts);
     if (!initial && !form.ingress_group_id && (!form.pinned_ingress_node_id
       || (!isPortal && entryOptions(inventory).choices(form.pinned_ingress_node_id).length > 1))) errors.ingress_group_id = 'chooseGroup';
     if (memberIngress && (!source || !memberIngress.allowUdp && form.protocol !== 'tcp')) errors.ingress_group_id = 'chooseRule';
@@ -127,8 +137,8 @@ export function RouteWizard(props: RouteWizardProps) {
   const groupAddress = showGroupAddress && (!workspaceId || workspaceId === form.workspace_id)
     ? publicGroupAddresses(ingressGroup) : '';
   const factors = useMemo(
-    () => billingFactors(form, ingressGroup, { allGroups: groups, members: groupMembers ?? [] }),
-    [form, ingressGroup, groups, groupMembers],
+    () => billingFactors(form, ingressGroup, { allGroups: groups, members: groupMembers ?? [], pathEditor: inventory.pathEditor }),
+    [form, ingressGroup, groups, groupMembers, inventory.pathEditor],
   );
   // B2: arm FREE confirm on exact 0 OR when an unresolved leg could zero the product.
   const free = isFreeMultiplier(factors.effectiveBps) || factors.mayBeFree;
@@ -144,7 +154,7 @@ export function RouteWizard(props: RouteWizardProps) {
     return true;
   };
 
-  const doSubmit = async () => {
+  const runRequest = async (mode: 'preview' | 'save') => {
     if (locked.current || invalidEntry()) return;
     if (showFreeConfirm) {
       const current = checkForm();
@@ -160,40 +170,61 @@ export function RouteWizard(props: RouteWizardProps) {
     }
     locked.current = true;
     if (showFreeConfirm) confirmation.close();
-    setBusy(true);
+    const checkingDraft = mode === 'preview';
+    if (checkingDraft) setChecking(true);
+    else setBusy(true);
     setFailure(null);
     try {
-      const saved = initial ? await updateRoute(initial.id, updatePayload()) : await createRoute(buildCreatePayload(form));
+      const confirmed = <T extends { multiplier_override_bps?: number | null }>(body: T) =>
+        showFreeConfirm === mode && body.multiplier_override_bps === 0 ? { ...body, confirm_free_rate: true } : body;
+      if (checkingDraft) {
+        const data = initial ? await previewUpdateRoute(initial.id, confirmed(updatePayload())) : await previewCreateRoute(confirmed(buildCreatePayload(form, inventory.pathEditor?.hop)));
+        setPreview({ draft: form, data });
+        return;
+      }
+      const saved = initial ? await updateRoute(initial.id, confirmed(updatePayload())) : await createRoute(confirmed(buildCreatePayload(form, inventory.pathEditor?.hop)));
       editor.finish(() => onSaved(saved));
     } catch (e) {
       const field = isApiClientError(e) ? e.params.field : undefined;
       const fieldError = field && SERVER_FIELDS.has(field);
-      setFailure({ message: localizedError(e, t), draft: fieldError ? form : undefined });
+      setFailure({ message: localizedError(e, t), draft: checkingDraft || fieldError ? form : undefined });
       if (fieldError) {
         setErrors({ [field]: field.startsWith('listen_port') ? 'portConflict' :
           field === 'ingress_group_id' ? 'chooseGroup' : field === 'pinned_ingress_node_id' ? 'pinNotInGroup' : 'checkValue' });
       }
-      locked.current = false;
-      setBusy(false);
+      if (!checkingDraft) {
+        locked.current = false;
+        setBusy(false);
+      }
+    } finally {
+      if (checkingDraft) {
+        locked.current = false;
+        setChecking(false);
+      }
     }
   };
 
-  const onSubmitClick = () => {
+  const onAction = (mode: 'preview' | 'save') => {
+    if (locked.current) return;
+    setPreview(null);
     setAttempted(true);
     setFailure(null);
     if (invalidEntry()) return;
     const errs = checkForm();
     setErrors(errs);
     if (Object.keys(errs).length) return;
-    if (free) { setShowFreeConfirm(true); return; }
-    void doSubmit();
+    if (free && (mode === 'save' || factors.source === 'override')) { setShowFreeConfirm(mode); return; }
+    void runRequest(mode);
   };
 
   const title = initial ? t('wizard.editTitle') : t('wizard.createTitle');
+  const managed = initial?.hops?.some(hop => (hop.origin && hop.origin !== 'local') || hop.grant_id || ('proof' in hop && hop.proof != null));
   const readOnly = !targetEditor && ((initial?.targets?.length ?? 0) > 1 || form.targets.length > 1);
-  if (readOnly || blocked || (props.workspaceGuard && (!workspaceId || form.workspace_id !== workspaceId))) return (
+  const access = ruleManagement(initial ?? reuseRoute);
+  if (access || managed || readOnly || blocked || (props.workspaceGuard && (!workspaceId || form.workspace_id !== workspaceId))) return (
     <Panel panel={editor} className="rt-modal" icon={Route} title={title}>
-      <div className="rv-panel-body"><p role="alert">{t(readOnly ? 'targets.readOnly' : 'wizard.unavailable')}</p></div>
+      <div className="rv-panel-body"><p role="alert">{t(access ? 'management.' + access
+        : managed ? 'wizard.managed' : readOnly ? 'targets.readOnly' : 'wizard.unavailable')}</p></div>
     </Panel>
   );
   if (memberIngress?.reason) return (
@@ -218,7 +249,7 @@ export function RouteWizard(props: RouteWizardProps) {
   );
   const reverse = form.direction === 'reverse';
   const hasPath = !!form.hops.length || reverse;
-  const tunnelIssue = !selection && udpTunnelIssue(form, initial);
+  const tunnelIssue = !selection && udpTunnelIssue(form, initial, inventory.transports);
   const entry = (
     <div className="min-w-0">
       {!isPortal && form.direction === 'reverse' ? (
@@ -289,14 +320,14 @@ export function RouteWizard(props: RouteWizardProps) {
         {!inlinePath && !isPortal && form.direction !== 'reverse' && (
           <PathPicker inventory={inventory} form={form} initial={initial} selection={selection} onSelect={selectPath} />
         )}
-        {!isPortal && !selection && form.direction !== 'reverse' && form.hops.length > 0 && form.hops[0]?.scheme !== 'weighted_tls' && <>
+        {!isPortal && !selection && form.direction !== 'reverse' && form.hops.length > 0 && form.hops[0]?.scheme !== inventory.pathEditor?.scheme && <>
           <FormField id="wiz-link" label={t('linkMode.title')} hint={t('linkMode.hint')}>
             <select id="wiz-link" className={inputClass} value={form.link_mode} onChange={(e) => patch(linkModePatch(form, e.target.value as LinkMode))}>
               <option value="single">{t('linkMode.single')}</option>
-              <option value="multi">{t('linkMode.multi')}</option>
+              <option value="multi" disabled={maxHops < 2}>{t('linkMode.multi', { max: maxHops })}</option>
             </select>
           </FormField>
-          <HopsEditor form={form} nodes={nodes} errors={errors} onPatch={patch} />
+          <HopsEditor inventory={inventory} maxHops={maxHops} form={form} nodes={nodes} errors={errors} onPatch={patch} />
         </>}
       </div>
     </details>
@@ -308,7 +339,7 @@ export function RouteWizard(props: RouteWizardProps) {
         {props.workspaceGuard && <p className="rt-info break-all">{t('billing:setup.target', { workspace: workspaceId })}</p>}
         {submitError && <p tabIndex={-1} role="alert" className="rt-error">{submitError}</p>}
         {!initial && !isPortal && reuseRoute && <p className="rt-info">{t('wizard.reuse')}</p>}
-        <fieldset disabled={busy} className="rt-step rt-editor min-w-0">
+        <fieldset disabled={busy || checking} className="rt-step rt-editor min-w-0">
           {inlinePath ? (
             <PathPicker inventory={inventory} form={form} selection={selection} onSelect={selectPath}
               inlineRule={{ entry, onSaving: setBusy, submitted: attempted }} />
@@ -335,7 +366,7 @@ export function RouteWizard(props: RouteWizardProps) {
                       <input id="wiz-port-end" placeholder={form.listen_port_start || t('fields.samePort')} className={inputClass} inputMode="numeric" value={form.listen_port_end} onChange={(e) => patch({ listen_port_end: e.target.value })} />
                     </FormField>
                     <p className="self-end pb-2 text-xs text-muted-foreground">
-                      {t('fields.portSpanHint', { span: span ?? '—', max: MAX_PORT_SPAN })} · {t('fields.matcherDerived', { value: deriveMatcherValue(form) || '—' })}
+                      {t('fields.portSpanHint', { span: span ?? '—', max: maxPorts })} · {t('fields.matcherDerived', { value: deriveMatcherValue(form) || '—' })}
                     </p>
                   </div>
                 ) : null}
@@ -364,7 +395,7 @@ export function RouteWizard(props: RouteWizardProps) {
                     <select id="wiz-matcher-type" className={inputClass} value={form.matcher_type}
                       onChange={(e) => patch({ matcher_type: e.target.value as RouteFormState['matcher_type'], matcher_value: '' })}>
                       <option value="port">{t('matcher.port')}</option>
-                      <option value="tls_sni" disabled={form.protocol !== 'tcp' || !!form.hops.length || form.targets.length !== 1}>{t('matcher.tls_sni')}</option>
+                      <option value="tls_sni" disabled={form.protocol !== 'tcp' || form.direction !== 'forward' || !!form.hops.length || form.targets.length !== 1}>{t('matcher.tls_sni')}</option>
                     </select>
                   </FormField>
                   {form.matcher_type === 'tls_sni' && (
@@ -411,10 +442,16 @@ export function RouteWizard(props: RouteWizardProps) {
             <Slot key={index} ruleDraft={ruleDraft} onPatchDraft={onPatchDraft} />
           ))}
         </fieldset>
+        {preview?.draft === form && !issue && !invalidPin && (
+          <RouteCheckResult data={preview.data} admin={!isPortal} nodes={nodes} Impact={inventory.pathEditor?.Impact} />
+        )}
       </div>
-      <footer className="rv-panel-foot">
-        <button type="button" className="rv-btn" disabled={busy} onClick={editor.close}>{t('wizard.cancel')}</button>
-        <button type="button" disabled={busy} aria-busy={busy} className="rv-btn rv-primary" onClick={onSubmitClick}>
+      <footer className="rv-panel-foot rt-rule-actions">
+        <button type="button" className="rv-btn mr-auto" disabled={busy} onClick={editor.close}>{t('wizard.cancel')}</button>
+        <button type="button" className="rv-btn" data-route-check disabled={busy || checking} aria-busy={checking} onClick={() => onAction('preview')}>
+          {checking ? t('check.pending') : t('check.action')}
+        </button>
+        <button type="button" disabled={busy || checking} aria-busy={busy} className="rv-btn rv-primary" onClick={() => onAction('save')}>
           {busy ? t('wizard.saving') : initial ? t('wizard.save') : t('wizard.submit')}
         </button>
       </footer>
@@ -425,7 +462,7 @@ export function RouteWizard(props: RouteWizardProps) {
           </div>
           <footer className="rv-panel-foot">
             <button type="button" className="rv-btn" data-initial-focus onClick={confirmation.close}>{t('confirmFree.cancel')}</button>
-            <button type="button" className="rv-btn rv-primary" onClick={() => void doSubmit()}>
+            <button type="button" className="rv-btn rv-primary" onClick={() => void runRequest(showFreeConfirm)}>
               {t('confirmFree.confirm')}
             </button>
           </footer>

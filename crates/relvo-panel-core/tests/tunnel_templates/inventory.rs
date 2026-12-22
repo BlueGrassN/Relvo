@@ -151,8 +151,8 @@ async fn assigned_streams_need_registration_one_live_listener_and_one_automatic_
         "UPDATE node SET tunnel_endpoint=? WHERE id=?",
         vec![
             json!({"addr":"exit.example","port":8443,"tunnel_listens":[
-                {"scheme":"quic","addr":"q.example","port":9443},
-                {"scheme":"striped_mux","addr":"mux.example","port":9555}
+                {"scheme":"fixture_stream","addr":"q.example","port":9443},
+                {"scheme":"second_stream","addr":"mux.example","port":9555}
             ]})
             .into(),
             w.exit.into(),
@@ -160,10 +160,9 @@ async fn assigned_streams_need_registration_one_live_listener_and_one_automatic_
     )
     .await;
     let mut body = w.body();
-    body["paths"][0]["legs"][0] =
-        json!({"nodeId":w.exit,"transport":"quic","endpoint":"q.example:9443","automatic":true});
+    body["paths"][0]["legs"][0] = json!({"nodeId":w.exit,"transport":"fixture_stream","endpoint":"q.example:9443","automatic":true});
     w.reject(body.clone()).await;
-    w.state.assigned_streams = AssignedStreams::new(&["quic", "striped_mux"]).unwrap();
+    w.state.assigned_streams = AssignedStreams::new(&["fixture_stream", "second_stream"]).unwrap();
     let mut manual = body.clone();
     manual["paths"][0]["legs"][0]["automatic"] = json!(false);
     w.reject(manual).await;
@@ -172,7 +171,7 @@ async fn assigned_streams_need_registration_one_live_listener_and_one_automatic_
     w.reject(wrong).await;
     let saved = w.save(body.clone()).await;
     body["revision"] = saved["revision"].clone();
-    body["paths"][0]["legs"][0] = json!({"nodeId":w.exit,"transport":"striped_mux","endpoint":"mux.example:9555","automatic":true});
+    body["paths"][0]["legs"][0] = json!({"nodeId":w.exit,"transport":"second_stream","endpoint":"mux.example:9555","automatic":true});
     w.save(body).await;
 }
 

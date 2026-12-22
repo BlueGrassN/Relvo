@@ -1,15 +1,16 @@
 //! Batched writes inside the flush transaction: multi-row batch /
-//! delta inserts (chunked at 500 rows per statement, `ON CONFLICT
-//! DO NOTHING` on the composite PKs as a concurrency belt-and-braces
-//! over the flush-time replay check), and the per-route / per-grant /
-//! per-node counter updates that quota enforcement needs.
+//! delta inserts (chunked at 500 rows per statement), and the
+//! per-route / per-grant / per-node updates for quota enforcement.
+//! Prechecked replays never reach the inserts. A primary key collision
+//! here must abort the entire transaction, including earlier chunks.
 
-use sea_orm::{ActiveModelTrait, ConnectionTrait, DbErr, EntityTrait, Set, TryInsertResult};
+use sea_orm::{ActiveModelTrait, ConnectionTrait, DbErr, EntityTrait, Set, Statement, Value};
 use uuid::Uuid;
 
-use crate::entity::{late_traffic_delta, node, quota_grant, route, traffic_batch, traffic_delta};
+use crate::entity::{node, quota_grant, route};
+use crate::services::rollup::store::insert_source;
 
-use super::meta::NodeMeta;
+use super::{audit::Audit, meta::NodeMeta};
 
 pub const MAX_ROWS_PER_STMT: usize = 500;
 
@@ -29,117 +30,158 @@ pub struct DeltaRow {
     pub billed_bytes: i64,
 }
 
+/// Bind the same typed values and conflict keys as the entity inserts.
+/// A replay commonly fills all 500 tuples. Avoid building an ORM expression
+/// tree and a separate active model for each one.
 pub(super) async fn insert_batches<C: ConnectionTrait>(
     db: &C,
-    batches: &[super::build::Accepted],
+    batches: &[&super::build::Accepted],
 ) -> Result<u64, DbErr> {
     let mut inserted = 0_u64;
+    let backend = db.get_database_backend();
     for chunk in batches.chunks(MAX_ROWS_PER_STMT) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let models = chunk
-            .iter()
-            .map(|batch| traffic_batch::ActiveModel {
-                node_id: Set(batch.node_id),
-                seq_id: Set(batch.seq_id),
-                reported_at: Set(batch.reported_at),
-                period_receipt_v1: Set(batch.receipt.to_vec()),
-                quarantined_items: Set(batch.quarantined_items.clone()),
-            })
-            .collect::<Vec<_>>();
-        match traffic_batch::Entity::insert_many(models)
-            .on_conflict_do_nothing()
-            .exec_without_returning(db)
+        // A clean receipt has no quarantine payload. Omit the nullable
+        // column in that case, including on databases using typed arrays.
+        let (columns, source, values) = if chunk.iter().all(|b| b.quarantined_items.is_none()) {
+            let (source, values) = insert_source(backend, chunk, |b| {
+                [
+                    Value::from(b.node_id),
+                    b.seq_id.into(),
+                    b.reported_at.into(),
+                    b.receipt.to_vec().into(),
+                ]
+            });
+            (
+                "node_id,seq_id,reported_at,period_receipt_v1",
+                source,
+                values,
+            )
+        } else {
+            let (source, values) = insert_source(backend, chunk, |b| {
+                [
+                    Value::from(b.node_id),
+                    b.seq_id.into(),
+                    b.reported_at.into(),
+                    b.receipt.to_vec().into(),
+                    b.quarantined_items.clone().into(),
+                ]
+            });
+            (
+                "node_id,seq_id,reported_at,period_receipt_v1,quarantined_items",
+                source,
+                values,
+            )
+        };
+        let sql = format!("INSERT INTO traffic_batch ({columns}) {source}");
+        inserted += db
+            .execute_raw(Statement::from_sql_and_values(backend, sql, values))
             .await?
-        {
-            TryInsertResult::Inserted(n) => inserted += n,
-            TryInsertResult::Conflicted | TryInsertResult::Empty => {}
-        }
+            .rows_affected();
     }
     Ok(inserted)
 }
 
-// Both tables have identical counter and PK columns. Bind the same
-// signed values and check the affected row count on both paths.
-macro_rules! delta_writer {
-    ($visibility:vis $name:ident, $entity:ident) => {
-        $visibility async fn $name<C: ConnectionTrait>(db: &C, rows: &[DeltaRow]) -> Result<u64, DbErr> {
-            let mut inserted = 0_u64;
-            for chunk in rows.chunks(MAX_ROWS_PER_STMT) {
-                if chunk.is_empty() {
-                    continue;
-                }
-                let models = chunk
-                    .iter()
-                    .map(|row| $entity::ActiveModel {
-                        node_id: Set(row.node_id),
-                        seq_id: Set(row.seq_id),
-                        route_id: Set(row.route_id),
-                        leg_role: Set(row.leg_role.clone()),
-                        raw_in_bytes: Set(row.raw_in_bytes),
-                        raw_out_bytes: Set(row.raw_out_bytes),
-                        wire_rx_bytes: Set(row.wire_rx_bytes),
-                        wire_tx_bytes: Set(row.wire_tx_bytes),
-                        diag_bytes: Set(row.diag_bytes),
-                        applied_multiplier_bps: Set(row.applied_multiplier_bps),
-                        applied_overhead_bps: Set(row.applied_overhead_bps),
-                        billed_bytes: Set(row.billed_bytes),
-                    })
-                    .collect::<Vec<_>>();
-                match $entity::Entity::insert_many(models)
-                    .on_conflict_do_nothing()
-                    .exec_without_returning(db)
-                    .await?
-                {
-                    TryInsertResult::Inserted(n) => inserted += n,
-                    TryInsertResult::Conflicted | TryInsertResult::Empty => {}
-                }
-            }
-            Ok(inserted)
-        }
-    };
+pub(super) async fn insert_deltas<C: ConnectionTrait>(
+    db: &C,
+    rows: &[Audit<'_>],
+) -> Result<u64, DbErr> {
+    write_deltas(db, rows, "traffic_delta").await
 }
 
-delta_writer!(pub insert_deltas, traffic_delta);
-delta_writer!(pub(super) insert_late_deltas, late_traffic_delta);
-
-pub async fn update_grant_used<C: ConnectionTrait>(
+pub(super) async fn insert_late_deltas<C: ConnectionTrait>(
     db: &C,
-    grant_id: Uuid,
-    used_bytes: i64,
+    rows: &[Audit<'_>],
+) -> Result<u64, DbErr> {
+    write_deltas(db, rows, "late_traffic_delta").await
+}
+
+async fn write_deltas<C: ConnectionTrait>(
+    db: &C,
+    rows: &[Audit<'_>],
+    table: &'static str,
+) -> Result<u64, DbErr> {
+    let mut inserted = 0_u64;
+    let backend = db.get_database_backend();
+    for chunk in rows.chunks(MAX_ROWS_PER_STMT) {
+        // Keep the common single-rate page on the typed-array path.
+        let (extra, source, values) = if chunk.iter().all(|r| !r.mixed()) {
+            let (source, values) = insert_source(backend, chunk, Audit::values);
+            ("", source, values)
+        } else {
+            let (source, values) = insert_source(backend, chunk, Audit::segmented);
+            (",rate_segments", source, values)
+        };
+        let sql = format!("INSERT INTO {table} (node_id,seq_id,route_id,leg_role,raw_in_bytes,raw_out_bytes,
+            wire_rx_bytes,wire_tx_bytes,diag_bytes,applied_multiplier_bps,applied_overhead_bps,billed_bytes{extra})
+            {source}");
+        inserted += db
+            .execute_raw(Statement::from_sql_and_values(backend, sql, values))
+            .await?
+            .rows_affected();
+    }
+    Ok(inserted)
+}
+
+// Update existing locked rows in groups. Unlike an INSERT containing only
+// counters this does not need defaults for the other NOT NULL fields.
+const COUNTER_BATCH: usize = 250;
+
+pub(super) async fn update_grant_used<C: ConnectionTrait>(
+    db: &C,
+    changes: &[(Uuid, i64)],
 ) -> Result<(), DbErr> {
-    let active = quota_grant::ActiveModel {
-        id: Set(grant_id),
-        used_bytes: Set(used_bytes),
-        ..Default::default()
+    use quota_grant::Column as G;
+    use sea_orm::{
+        ColumnTrait, QueryFilter,
+        sea_query::{CaseStatement, Expr},
     };
-    active.update(db).await?;
+    for chunk in changes.chunks(COUNTER_BATCH) {
+        let mut amount = CaseStatement::new();
+        for &(id, used) in chunk {
+            amount = amount.case(G::Id.eq(id), used);
+        }
+        let n = quota_grant::Entity::update_many()
+            .col_expr(G::UsedBytes, amount.finally(Expr::col(G::UsedBytes)).into())
+            .filter(G::Id.is_in(chunk.iter().map(|(id, _)| *id)))
+            .exec(db)
+            .await?
+            .rows_affected;
+        if n != chunk.len() as u64 {
+            return Err(DbErr::Custom("incomplete grant update".to_owned()));
+        }
+    }
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct RouteCounterUpdate {
-    pub route_id: Uuid,
-    pub traffic_used_bytes: Option<i64>,
-    pub lifecycle_state: Option<crate::dto::enums::RouteLifecycleState>,
-}
-
-pub async fn update_route_counters<C: ConnectionTrait>(
+pub(super) async fn update_route_counters<C: ConnectionTrait>(
     db: &C,
-    update: &RouteCounterUpdate,
+    changes: &[(Uuid, i64)],
+    exhausted: bool,
 ) -> Result<(), DbErr> {
-    let mut active = route::ActiveModel {
-        id: Set(update.route_id),
-        ..Default::default()
+    use route::Column as R;
+    use sea_orm::{
+        ColumnTrait, QueryFilter,
+        sea_query::{CaseStatement, Expr},
     };
-    if let Some(used) = update.traffic_used_bytes {
-        active.traffic_used_bytes = Set(used);
+    for chunk in changes.chunks(COUNTER_BATCH) {
+        let mut amount = CaseStatement::new();
+        for &(id, used) in chunk {
+            amount = amount.case(R::Id.eq(id), used);
+        }
+        let mut q = route::Entity::update_many()
+            .col_expr(
+                R::TrafficUsedBytes,
+                amount.finally(Expr::col(R::TrafficUsedBytes)).into(),
+            )
+            .filter(R::Id.is_in(chunk.iter().map(|(id, _)| *id)));
+        if exhausted {
+            q = q.col_expr(R::LifecycleState, Expr::val("quota_exceeded"));
+        }
+        let n = q.exec(db).await?.rows_affected;
+        if n != chunk.len() as u64 {
+            return Err(DbErr::Custom("incomplete route update".to_owned()));
+        }
     }
-    if let Some(state) = update.lifecycle_state {
-        active.lifecycle_state = Set(state);
-    }
-    active.update(db).await?;
     Ok(())
 }
 

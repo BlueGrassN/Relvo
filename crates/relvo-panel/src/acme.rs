@@ -1,8 +1,11 @@
-//! HTTP-01 startup provisioning. Only the dedicated challenge listener answers
+//! ACME startup provisioning. Only the dedicated HTTP-01 listener answers
 //! the CA while ordering. The application socket is never used for plaintext
 //! challenge traffic. Cached and newly issued leaves must cover the selected names
 //! and be currently valid. Runtime scheduling belongs to the HTTPS listener.
 
+#[path = "acme/answers.rs"]
+mod answers;
+pub(crate) use answers::PROTOCOL;
 #[path = "acme/material.rs"]
 mod material;
 pub use material::AcmeMaterial;
@@ -16,8 +19,8 @@ use axum::extract::Path as AxumPath;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, LetsEncrypt,
-    NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus,
+    RetryPolicy,
 };
 
 use crate::assets::disguised_not_found;
@@ -31,14 +34,15 @@ pub fn existing_material(acme: &AcmeConfig, dir: &Path) -> Option<AcmeMaterial> 
     material::existing_material(acme, dir)
 }
 
-pub(crate) fn cached_identity(
+pub fn cached_identity(
     acme: &AcmeConfig,
     dir: &Path,
-) -> anyhow::Result<crate::server::tls_state::TlsIdentity> {
+) -> anyhow::Result<crate::server::TlsIdentity> {
     Ok(material::cached_identity(acme, dir)?.1)
 }
 
-pub(crate) fn renewal_at(identity: &crate::server::tls_state::TlsIdentity) -> i64 {
+#[must_use]
+pub fn renewal_at(identity: &crate::server::TlsIdentity) -> i64 {
     material::renewal_at(identity)
 }
 
@@ -50,10 +54,11 @@ pub(crate) fn validate_leaf(
     material::validate_leaf(leaf, names, now)
 }
 
-/// Shared HTTP-01 challenge answers: token -> key authorization.
+/// Pending HTTP-01 tokens and isolated TLS-ALPN-01 identities.
 #[derive(Debug, Default)]
 pub struct ChallengeStore {
     entries: std::sync::RwLock<HashMap<String, String>>,
+    tls: std::sync::RwLock<HashMap<String, Arc<rustls::ServerConfig>>>,
 }
 
 /// Shared challenge store handle (axum `Extension`).
@@ -64,6 +69,14 @@ impl ChallengeStore {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn tls_identity(&self, name: &str) -> Option<Arc<rustls::ServerConfig>> {
+        self.tls
+            .read()
+            .ok()?
+            .get(&name.to_ascii_lowercase())
+            .cloned()
     }
 
     /// Publish one challenge answer (solver seam).
@@ -168,7 +181,7 @@ fn write_restricted(path: &Path, bytes: &[u8], mode: u32) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// Run a real ACME order (HTTP-01) and persist the issued
+/// Run a real ACME order and persist the issued
 /// chain/key plus account credentials under `cert_dir`.
 /// Fail-closed: every failure is an `Err` for the caller to abort
 /// startup with; nothing here warns-and-continues. The caller
@@ -189,7 +202,7 @@ pub(crate) async fn provision_identity(
     cert_dir: &Path,
     challenges: &SharedChallenges,
     renew_after: Option<i64>,
-) -> anyhow::Result<(AcmeMaterial, crate::server::tls_state::TlsIdentity)> {
+) -> anyhow::Result<(AcmeMaterial, crate::server::TlsIdentity)> {
     acme.validate()?;
     if !acme.enabled {
         anyhow::bail!("ACME provisioning requested while acme.enabled is false");
@@ -216,14 +229,11 @@ pub(crate) async fn provision_identity(
         .await
         .map_err(|err| anyhow::anyhow!("ACME new-order failed: {err}"))?;
     // The CA normally acknowledges set_ready *before* its independent
-    // validator fetches HTTP-01. Keep answers until the order reaches Ready,
+    // validator checks the selected response. Keep answers until the order reaches Ready,
     // including between that acknowledgment and the first polling request.
     {
-        let mut answers = PendingAnswers {
-            store: challenges,
-            tokens: Vec::new(),
-        };
-        solve_http01_challenges(&mut order, challenges, &mut answers.tokens, &acme.domains).await?;
+        let mut answers = answers::PendingAnswers::new(challenges);
+        answers.publish(&mut order, acme).await?;
         let status = order
             .poll_ready(&RetryPolicy::default())
             .await
@@ -257,67 +267,6 @@ pub(crate) async fn provision_identity(
     Ok(material)
 }
 
-struct PendingAnswers<'a> {
-    store: &'a SharedChallenges,
-    tokens: Vec<String>,
-}
-
-impl Drop for PendingAnswers<'_> {
-    fn drop(&mut self) {
-        for token in &self.tokens {
-            drop(self.store.remove(token));
-        }
-    }
-}
-
-/// Answer every pending authorization of `order` over HTTP-01:
-/// publish each key authorization into `challenges` (the caller
-/// serves it at `/.well-known/acme-challenge/{token}`), record the
-/// token in `tokens` for later cleanup, and mark it ready.
-async fn solve_http01_challenges(
-    order: &mut instant_acme::Order,
-    challenges: &SharedChallenges,
-    tokens: &mut Vec<String>,
-    names: &[String],
-) -> anyhow::Result<()> {
-    let mut expected: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
-    let mut authorizations = order.authorizations();
-    while let Some(next) = authorizations.next().await {
-        let mut authz = next.map_err(|err| anyhow::anyhow!("ACME authorization failed: {err}"))?;
-        let name = authz.identifier().to_string().to_ascii_lowercase();
-        if !expected.remove(name.as_str()) {
-            anyhow::bail!("ACME server returned an unexpected authorization identifier");
-        }
-        match authz.status {
-            AuthorizationStatus::Valid => continue,
-            AuthorizationStatus::Pending => {}
-            other => {
-                anyhow::bail!("ACME authorization not pending: {other:?}");
-            }
-        }
-        let mut challenge = authz
-            .challenge(ChallengeType::Http01)
-            .ok_or_else(|| anyhow::anyhow!("ACME server offered no HTTP-01 challenge"))?;
-        let token = challenge.token.clone();
-        if token.is_empty() {
-            anyhow::bail!("ACME HTTP-01 challenge without a token");
-        }
-        challenges.insert(
-            token.clone(),
-            challenge.key_authorization().as_str().to_owned(),
-        );
-        tokens.push(token);
-        challenge
-            .set_ready()
-            .await
-            .map_err(|err| anyhow::anyhow!("ACME challenge ready failed: {err}"))?;
-    }
-    if !expected.is_empty() {
-        anyhow::bail!("ACME order omitted a requested authorization identifier");
-    }
-    Ok(())
-}
-
 #[derive(Deserialize)]
 struct AccountDirectory {
     directory: Option<String>,
@@ -325,7 +274,7 @@ struct AccountDirectory {
 
 /// A private/staging account must never silently switch issuer (including when
 /// a currently fresh cache would otherwise postpone the next new order).
-pub(crate) fn check_directory(acme: &AcmeConfig, cert_dir: &Path) -> anyhow::Result<()> {
+pub fn check_directory(acme: &AcmeConfig, cert_dir: &Path) -> anyhow::Result<()> {
     let path = cert_dir.join(ACCOUNT_CREDENTIALS_FILE);
     if !path.try_exists()? {
         return Ok(());

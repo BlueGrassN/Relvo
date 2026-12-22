@@ -50,6 +50,10 @@ message GuardPolicy {
   repeated string sni_whitelist = 10;
   repeated string sni_blacklist = 11;
   bool block_http_bittorrent = 12;
+  // Client must negotiate TLS with a non-empty SNI before any target dial.
+  bool reject_empty_sni = 13;
+  // Exception only for a verified opening HTTP WebSocket upgrade request.
+  bool allow_http_websocket = 14;
   reserved 100 to 199;
   map<string, bytes> pro_extensions = 200;
 }
@@ -62,6 +66,9 @@ message RateLimitSpec {
   // Byte rates are independent. Zero means unlimited in that direction.
   uint64 upload_bytes_per_sec = 4;
   uint64 download_bytes_per_sec = 5;
+  // Recipient-local aggregate across all rules owned by RuleSpec.user_id.
+  uint64 user_upload_bytes_per_sec = 6;
+  uint64 user_download_bytes_per_sec = 7;
   reserved 100 to 199;
   map<string, bytes> pro_extensions = 200;
 }

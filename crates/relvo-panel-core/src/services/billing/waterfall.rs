@@ -40,6 +40,11 @@ pub fn sort_waterfall(grants: &mut [GrantState]) {
     });
 }
 
+/// Select the eligible suffix after sorting the balances for the sample.
+pub(super) fn expired_prefix(grants: &[GrantState], at: DateTime<Utc>) -> usize {
+    grants.partition_point(|grant| grant.expires_at.is_some_and(|end| end <= at))
+}
+
 /// Allocate `amount` across grants in their current (waterfall)
 /// order, mutating `used_bytes`. Returns `(grant_id, allocated)`
 /// pairs for grants that received bytes, plus the unallocatable

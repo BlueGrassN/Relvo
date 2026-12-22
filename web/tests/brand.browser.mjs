@@ -162,7 +162,7 @@ test('brand assets resolve under the panel mount and follow theme and navigation
       ? Promise.resolve(Response.json({ data: {
         generated_at: new Date().toISOString(), nodes: [],
         node_counts: { total: 0, online: 0, offline: 0, drain: 0, paused_quota: 0 },
-        route_counts: { total: 0, active: 0, suspended: 0, expired_suspended: 0, quota_exceeded: 0, suspended_pro: 0 },
+        route_counts: { total: 0, active: 0, suspended: 0, expired_suspended: 0, quota_exceeded: 0, suspended_extension: 0 },
         sync_counts: { total: 0, synced: 0, pending: 0, failed: 0 }
       }})) : native(...args);
   ` });

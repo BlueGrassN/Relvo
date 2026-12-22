@@ -1,5 +1,5 @@
 //! Offline publisher → authenticated hub session. The opt-in fixture is
-//! produced by scripts/test-release.py --check-managed-upgrade with a fresh build-time pin.
+//! provided via `RELVO_UPGRADE_FIXTURE_DIR` with a fresh build-time pin.
 use super::{HubLimits, Payload, Uuid, connect, envelope, make_world, next_payload, now_unix};
 use relvo_crypto::{ed25519, upgrade_signing};
 use relvo_panel_core::hub::upgrade::{MAX_TASK_BYTES, upgrade_task_sign_input};
@@ -47,7 +47,7 @@ async fn rejects_panel_identity_unsigned_and_malformed_upgrades_in_every_send_pa
 }
 
 #[tokio::test]
-#[ignore = "requires the throwaway publisher and signed task from scripts/test-release.py --check-managed-upgrade"]
+#[ignore = "requires a publisher-signed task in RELVO_UPGRADE_FIXTURE_DIR"]
 async fn forwards_offline_release_fixture() {
     let dir = PathBuf::from(std::env::var_os("RELVO_UPGRADE_FIXTURE_DIR").unwrap());
     let input = fs::read(dir.join("relvo-agent.task.pb")).unwrap();

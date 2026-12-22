@@ -12,11 +12,12 @@
 //! mirroring the notify-config redaction precedent.
 
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::dto::SecretString;
 use crate::entity::backup_config;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchedulerInput {
     pub interval_secs: i64,
@@ -24,13 +25,14 @@ pub struct SchedulerInput {
     pub keep_last: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TgInput {
     pub enabled: bool,
     #[serde(default)]
     pub chat_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, write_only)]
     pub bot_token: Option<SecretString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_base: Option<String>,
@@ -38,7 +40,7 @@ pub struct TgInput {
     pub timeout_secs: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct S3Input {
     pub enabled: bool,
@@ -53,6 +55,7 @@ pub struct S3Input {
     #[serde(default)]
     pub access_key_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, write_only)]
     pub secret_access_key: Option<SecretString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_style: Option<bool>,
@@ -60,7 +63,7 @@ pub struct S3Input {
     pub timeout_secs: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WebdavInput {
     pub enabled: bool,
@@ -69,6 +72,7 @@ pub struct WebdavInput {
     #[serde(default)]
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, write_only)]
     pub password: Option<SecretString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_http: Option<bool>,
@@ -81,11 +85,12 @@ pub struct WebdavInput {
 /// always sends every section); an absent section keeps the
 /// stored sink untouched. Secret fields absent or blank keep
 /// the stored secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BackupConfigRequest {
     pub scheduler: SchedulerInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, write_only)]
     pub passphrase: Option<SecretString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telegram: Option<TgInput>,
@@ -95,14 +100,14 @@ pub struct BackupConfigRequest {
     pub webdav: Option<WebdavInput>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct SchedulerView {
     pub interval_secs: i64,
     pub run_on_start: bool,
     pub keep_last: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct TgView {
     /// True when a bot token is stored (secret presence only).
     pub configured: bool,
@@ -119,7 +124,7 @@ pub struct TgView {
     clippy::struct_excessive_bools,
     reason = "presence + enable flags per sink"
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct S3View {
     /// True when a secret key is stored (secret presence only).
     pub configured: bool,
@@ -143,7 +148,7 @@ pub struct S3View {
     clippy::struct_excessive_bools,
     reason = "presence + enable flags per sink"
 )]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct WebdavView {
     /// True when a password is stored (secret presence only).
     pub configured: bool,
@@ -158,8 +163,10 @@ pub struct WebdavView {
 }
 
 /// Redacted config read view returned by GET and PUT.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct BackupConfigView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<crate::backup::scheduler::status::ScheduledBackupStatus>,
     pub scheduler: SchedulerView,
     pub telegram: TgView,
     pub s3: S3View,
@@ -170,6 +177,7 @@ pub struct BackupConfigView {
 pub(super) fn row_to_view(row: &backup_config::Model) -> BackupConfigView {
     let non_blank = |v: &Option<String>| v.as_ref().is_some_and(|s| !s.trim().is_empty());
     BackupConfigView {
+        last_run: None,
         scheduler: SchedulerView {
             interval_secs: row.scheduler_interval_secs,
             run_on_start: row.scheduler_run_on_start,

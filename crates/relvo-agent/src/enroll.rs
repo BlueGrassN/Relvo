@@ -10,12 +10,12 @@
 //!
 //! The token is a one-time, short-lived (15m TTL, panel-issued)
 //! secret: it arrives as [`Zeroizing`] `<String>`, is sent exactly
-//! once, never persisted, and never logged. Success bodies are
-//! accepted bare or in the panel `ApiResponse { data }` envelope.
+//! once, never persisted, and never logged. A successful response
+//! must use the panel's `ApiResponse` envelope with a `data` field.
 //! Redirects are disabled and the response body is size-bounded.
 //! The enrollment JSON fields mirror the panel DTOs because `proto/`
-//! has no enrollment JSON schema. The panel can read the key from
-//! the CSR or the public key field.
+//! has no enrollment JSON schema. The panel issues the certificate
+//! for the key in `ed25519_pubkey`.
 
 pub mod csr;
 pub mod dto;
@@ -329,7 +329,9 @@ pub async fn enroll_with_client_keypair(
     }
     // An HTTPS bootstrap origin can be a CDN. Never infer a control
     // address from it or silently install an identity with no destination.
-    if parsed.agent_endpoints.is_empty() {
+    if parsed.agent_endpoints.is_empty()
+        || parsed.agent_endpoints.len() > relvo_proto::MAX_CONTROL_ENDPOINTS
+    {
         return Err(EnrollError::InvalidResponse);
     }
     let key_pem = private_key_to_pem(&signing_key).map_err(|_| EnrollError::InvalidKey)?;
@@ -341,15 +343,6 @@ pub async fn enroll_with_client_keypair(
         expires_at: parsed.expires_at,
     };
     let identity = build_identity(&persisted, &signing_key, key_pem.as_str())?;
-    if let Some(grant) = parsed.session_grant {
-        if grant.len() > 16384 {
-            return Err(EnrollError::TooLarge);
-        }
-        let bytes = crate::proxy_dial::hex_decode_lower(&grant)
-            .map_err(|_| EnrollError::InvalidResponse)?;
-        let path = config.identity.state_dir_path(base).join("session.grant");
-        persist::write_secret_file(&path, &bytes)?;
-    }
     persist_identity(config, base, &persisted, key_pem.as_bytes())?;
     Ok(identity)
 }
@@ -366,9 +359,6 @@ async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, E
 }
 
 fn parse_enroll_response(body: &[u8]) -> Result<EnrollResponse, EnrollError> {
-    if let Ok(parsed) = serde_json::from_slice::<EnrollResponse>(body) {
-        return Ok(parsed);
-    }
     let enveloped: Enveloped<EnrollResponse> =
         serde_json::from_slice(body).map_err(|_| EnrollError::InvalidResponse)?;
     Ok(enveloped.data)

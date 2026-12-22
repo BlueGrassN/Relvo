@@ -9,7 +9,7 @@ use crate::{
     dto::RouteCreateRequest,
     entity::{route, workspace},
     error::{ApiError, ApiErrorBody, ErrorCode},
-    importer::{ImportContext, ImportOutcome},
+    importer::{ImportContext, ImportItemReport, ImportOutcome, warning},
     services::{
         quota::{QuotaService, map_db},
         route::ports,
@@ -51,6 +51,18 @@ async fn may_preview_placement(
         .is_some())
 }
 
+// Do not expose which permission, policy or directory lookup prevented the
+// check. A parsed row can still be submitted for authoritative validation.
+fn warn_unchecked(report: &mut ImportItemReport, row: &mut PreviewRow) {
+    let issue = warning(
+        "placement_unchecked",
+        "ingress",
+        "Port availability and existing references were not checked for this rule.",
+    );
+    report.warnings.push(issue.clone());
+    row.warnings.push(issue);
+}
+
 pub(super) async fn check(
     state: &AppState,
     subject: &AuthSubject,
@@ -59,21 +71,35 @@ pub(super) async fn check(
     rows: &mut [PreviewRow],
 ) -> Result<(), ApiError> {
     // Any authenticated user can parse a file, even without a usable placement.
-    if outcome.items.is_empty()
-        || (ctx.ingress_group_id.is_none() && ctx.pinned_ingress_node_id.is_none())
+    if outcome.items.is_empty() {
+        return Ok(());
+    }
+    let mut selected = outcome
+        .report
+        .items
+        .iter_mut()
+        .zip(rows)
+        .filter(|(report, _)| report.ok);
+    let mut skip_checks = || {
+        for (report, row) in selected.by_ref() {
+            warn_unchecked(report, row);
+        }
+        Ok(())
+    };
+    if (ctx.ingress_group_id.is_none() && ctx.pinned_ingress_node_id.is_none())
         || !may_preview_placement(state, subject, ctx).await?
     {
-        return Ok(());
+        return skip_checks();
     }
     let Some(group) =
         ports::preview_group(&state.db, ctx.ingress_group_id, ctx.pinned_ingress_node_id).await?
     else {
-        return Ok(());
+        return skip_checks();
     };
     let caps = match QuotaService::resolve_policy(&state.db, ctx.workspace_id).await {
         Ok(caps) => caps,
         Err(error) if matches!(error.code, ErrorCode::QuotaExceeded | ErrorCode::NotFound) => {
-            return Ok(());
+            return skip_checks();
         }
         Err(error) => return Err(error),
     };
@@ -85,12 +111,12 @@ pub(super) async fn check(
         })
     };
     if !outcome.items.iter().any(allowed) {
-        return Ok(());
+        return skip_checks();
     }
     let Some((scope, available)) =
         ports::preview_ports(&state.db, group, ctx.pinned_ingress_node_id).await?
     else {
-        return Ok(());
+        return skip_checks();
     };
     let existing = ports::load_listeners(&state.db).await?;
     let refs: HashSet<String> = route::Entity::find()
@@ -104,17 +130,12 @@ pub(super) async fn check(
         .map_err(map_db)?
         .into_iter()
         .collect();
-    let mut selected = outcome
-        .report
-        .items
-        .iter_mut()
-        .zip(rows)
-        .filter(|(report, _)| report.ok);
     outcome.items.retain(|item| {
         let Some((report, row)) = selected.next() else {
             return false;
         };
         if !allowed(item) {
+            warn_unchecked(report, row);
             return true;
         }
         let Some(error) = placement_error(item, &scope, &available, &existing, &refs) else {
@@ -191,6 +212,6 @@ fn placement_error(
             ("field".into(), field.into()),
         ]
         .into(),
-        request_id: None,
+        request_id: uuid::Uuid::new_v4().to_string(),
     })
 }

@@ -68,6 +68,27 @@ fn endpoint() -> TunnelEndpoint {
 }
 
 #[tokio::test]
+async fn assignment_alone_never_enables_preparation_return_or_udp() {
+    let mut registry = TransportRegistry::new();
+    let session = Arc::new(Session {
+        node: Some(PEER),
+        closed: AtomicBool::new(false),
+    });
+    let factory = Arc::new(Factory(session.clone()));
+    registry.register_assigned_stream(factory.clone()).unwrap();
+    assert!(registry.is_assigned_stream(SCHEME));
+    assert!(!registry.is_assigned_udp(SCHEME));
+    assert_eq!(registry.return_capacity(SCHEME), 0);
+    assert!(factory.prepare_peer(endpoint(), PEER).is_none());
+    assert!(!session.return_valid().await);
+    let (io, _other) = tokio::io::duplex(8);
+    assert!(matches!(
+        session.udp_mux(Box::new(io), true),
+        Err(TransportError::Unsupported)
+    ));
+}
+
+#[tokio::test]
 async fn assigned_registration_rejects_missing_nil_or_different_nodes_and_closes_before_data() {
     let mut registry = TransportRegistry::new();
     for node in [

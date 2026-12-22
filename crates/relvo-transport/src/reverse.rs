@@ -6,6 +6,23 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, Semaphore, oneshot};
 use uuid::Uuid;
 
+/// A parked connection can only be consumed over the exact authenticated
+/// transport that registered it. One node may offer several transports.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ReturnPeer {
+    pub node: Uuid,
+    pub scheme: String,
+}
+impl ReturnPeer {
+    #[must_use]
+    pub fn new(node: Uuid, scheme: &str) -> Self {
+        Self {
+            node,
+            scheme: scheme.to_owned(),
+        }
+    }
+}
+
 pub type Connection = (BoxedStream, Arc<dyn TunnelSession>);
 pub struct Request {
     pub rule: Uuid,
@@ -21,7 +38,7 @@ struct Peer {
 const MAX_PARKED: usize = 256;
 
 struct Directory {
-    peers: Mutex<HashMap<Uuid, std::sync::Weak<Peer>>>,
+    peers: Mutex<HashMap<ReturnPeer, std::sync::Weak<Peer>>>,
     parked: Semaphore,
 }
 
@@ -39,7 +56,7 @@ impl Default for Directory {
 pub struct ReversePool(Arc<Directory>);
 
 impl ReversePool {
-    fn peer(&self, id: Uuid) -> Arc<Peer> {
+    fn peer(&self, id: ReturnPeer) -> Arc<Peer> {
         let mut peers = self
             .0
             .peers
@@ -57,7 +74,7 @@ impl ReversePool {
     }
 
     /// The accepting handler cancels this future on EOF or epoch change.
-    pub async fn offer(&self, id: Uuid) -> Option<Request> {
+    pub async fn offer(&self, id: ReturnPeer) -> Option<Request> {
         // Never queue excess sockets waiting for space. Cancellation and handoff
         // both return the idle permit, independently of ordinary tunnel limits.
         let _permit = self.0.parked.try_acquire().ok()?;
@@ -80,7 +97,7 @@ impl ReversePool {
 
     /// The ingress dial timeout bounds queueing. Retry a lost slot only
     /// before sending a frame, never after user data can be forwarded.
-    pub async fn take(&self, id: Uuid, rule: Uuid) -> Connection {
+    pub async fn take(&self, id: ReturnPeer, rule: Uuid) -> Connection {
         let peer = self.peer(id);
         loop {
             let notified = peer.ready.notified();
@@ -112,12 +129,33 @@ mod tests {
     use std::task::Poll;
 
     #[tokio::test]
+    async fn one_node_cannot_hand_off_a_different_carrier() {
+        let pool = ReversePool::default();
+        let node = Uuid::new_v4();
+        let key = ReturnPeer::new(node, "tls");
+        let rule = Uuid::new_v4();
+        let mut offer = Box::pin(pool.offer(key.clone()));
+        let mut other = Box::pin(pool.take(ReturnPeer::new(node, "assigned"), Uuid::new_v4()));
+        let mut same = Box::pin(pool.take(key, rule));
+        poll_fn(|cx| {
+            assert!(offer.as_mut().poll(cx).is_pending());
+            assert!(other.as_mut().poll(cx).is_pending());
+            assert!(offer.as_mut().poll(cx).is_pending());
+            assert!(same.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(offer.await.unwrap().rule, rule);
+    }
+
+    #[tokio::test]
     async fn idle_budget_is_shared_and_returned_on_cancellation_and_handoff() {
         let pool = ReversePool::default();
         let other = pool.clone();
         let mut offers = Vec::new();
         for id in 1..=MAX_PARKED {
-            let mut offer = Box::pin(pool.offer(Uuid::from_u128(id as u128)));
+            let mut offer =
+                Box::pin(pool.offer(ReturnPeer::new(Uuid::from_u128(id as u128), "tls")));
             poll_fn(|cx| {
                 assert!(offer.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
@@ -128,14 +166,14 @@ mod tests {
         let extra = Uuid::from_u128(MAX_PARKED as u128 + 1);
         tokio::select! {
             biased;
-            result = other.offer(extra) => assert!(result.is_none()),
+            result = other.offer(ReturnPeer::new(extra,"tls")) => assert!(result.is_none()),
             () = std::future::ready(()) => panic!("full pool must reject without waiting"),
         }
         offers.pop();
         assert_eq!(other.0.parked.available_permits(), 1);
 
         let rule = Uuid::new_v4();
-        let mut take = Box::pin(other.take(Uuid::from_u128(1), rule));
+        let mut take = Box::pin(other.take(ReturnPeer::new(Uuid::from_u128(1), "tls"), rule));
         poll_fn(|cx| {
             assert!(take.as_mut().poll(cx).is_pending());
             Poll::Ready(())

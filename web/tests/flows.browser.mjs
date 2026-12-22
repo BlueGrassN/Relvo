@@ -11,14 +11,14 @@ const ruleId = '44444444-4444-4444-8444-444444444444';
 
 test('a member can reuse an ingress when only grant 41 is active', async t => {
   const reads = [];
-  const policy = { id: 'plan', name: 'Active plan', traffic_limit_bytes: 100,
+  const policy = { id: 'policy', name: 'Active policy', traffic_limit_bytes: 100,
     max_rules: 10, max_ports: 5, allow_udp: false, allow_direct: true, reset_cycle: 'none', cutoff_mode: 'graceful_drain',
     allowed_ingress_group_ids: [groupId], allowed_egress_group_ids: [] };
   const grants = Array.from({ length: 41 }, (_, i) => ({ id: 'grant-' + i, workspace_id: workspace,
-    policy_id: policy.id, total_bytes: 100, used_bytes: 0, expires_at: i === 40 ? null : '2001-01-01T00:00:00Z' }));
+    read_only: false, policy_id: policy.id, total_bytes: 100, used_bytes: 0, expires_at: i === 40 ? null : '2001-01-01T00:00:00Z' }));
   const route = { id: ruleId, workspace_id: workspace, ingress_group_id: groupId, lifecycle_state: 'active',
     remark: 'Reusable', protocol: 'tcp', matcher_type: 'port', listen_port_start: 20443, listen_port_end: 20443,
-    targets: [], hops: [], tags: [], traffic_used_bytes: 0 };
+    targets: [{ host: 'example.test', port: 443 }], hops: [], tags: [], traffic_used_bytes: 0 };
   const { visit, run, wait } = await chrome(t, (path, query) => {
     const page = Number(query.get('page') || 1);
     const per_page = Number(query.get('per_page') || 20);
@@ -289,4 +289,63 @@ test('new operator can set up forwarding and check delivery without typing IDs',
   assert.equal(await run('!!document.querySelector(".rt-plus, dialog:modal")'), false);
   assert.equal(await run('document.querySelector(".pt-toolbar").offsetHeight'), 0);
   assert.deepEqual(memberInventoryRequests, []);
+});
+
+test('workspace-wide copy and CSV stay separate from page and search actions', { timeout: 45000 }, async t => {
+  const {visit, click, run, wait, width, send} = await chrome(t, (path, query) => {
+    if (path.endsWith('/auth/me')) return {data:{user_id:workspace,tenant_id:workspace,role:'user',auth_method:'cookie-session',scopes:[]}};
+    if (path.endsWith('/capabilities')) return {data:{capabilities:[]}};
+    const page = (items,total=items.length) => ({data:{items,total,page:1,per_page:Number(query.get('per_page')||20)}});
+    if (path.endsWith('/routes')) return page([{
+      id:ruleId,workspace_id:workspace,ingress_group_id:groupId,ingress_public_addrs:['edge.example.com'],
+      protocol:'tcp',matcher_type:'port',lifecycle_state:'active',listen_port_start:20001,listen_port_end:20001,
+      remark:'Edge rule',targets:[{host:'example.test',port:443}],hops:[],tags:[],traffic_used_bytes:0,
+    }],query.has('q') ? 1 : 201);
+    if (/\/(announcements|quota-grants|quota-policies)$/.test(path)) return page([]);
+  }, 'zh');
+  await width(320, 810);
+  await send("Page.enable");
+  await send('Page.addScriptToEvaluateOnNewDocument',{source:`(() => {
+    const original = window.fetch;
+    window.ports = {reads:[],clipboard:[],downloads:[]};
+    window.fetch = async (...args) => {
+      const request = new Request(...args);
+      const url = new URL(request.url);
+      if (!url.pathname.endsWith('/routes/export-port-table')) return original(...args);
+      ports.reads.push(Object.fromEntries(url.searchParams));
+      if (url.searchParams.get('fmt') === 'csv') {
+        return new Response('host,port_start\\nedge.example.com,20001\\nedge.example.com,20201\\n',
+          {headers:{'content-type':'text/csv; charset=utf-8'}});
+      }
+      return Response.json({data:{total:201,rows:Array.from({length:201},(_,i)=>({
+        host:'edge.example.com',port_start:20001+i,port_end:20001+i,
+      }))}});
+    };
+    Object.defineProperty(navigator, 'clipboard', {value:{writeText: async value=>ports.clipboard.push(value)}});
+    URL.createObjectURL = blob=>{blob.text().then(value=>ports.downloads.push(value));return 'blob:test'};
+    HTMLAnchorElement.prototype.click = () => {};
+  })()`});
+  await visit('/portal','.pt-rule');
+  await click('.pt-bulk summary');
+  await wait('document.querySelector(".pt-bulk[open] [data-all-ports=copy]")');
+  assert.equal(await run('document.documentElement.scrollWidth <= innerWidth'),true);
+  await click('[data-all-ports=copy]');
+  await wait('ports.clipboard.length===1');
+  const lines = (await run('ports.clipboard[0]')).split('\n');
+  assert.equal(lines.length,201);
+  assert.equal(lines[0],'edge.example.com:20001');
+  assert.equal(lines.at(-1),'edge.example.com:20201');
+  await click('.pt-bulk summary');
+  await click('[data-all-ports=csv]');
+  await wait('ports.downloads.length===1');
+  assert.match(await run('ports.downloads[0]'),/edge.example.com,20201/);
+  assert.deepEqual(await run('ports.reads'),['json','csv'].map(fmt=>({fmt,workspace_id:workspace})));
+  await run(`(() => {
+    const input = document.querySelector('.pt-search input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input,'Edge');
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  })()`);
+  await click('.pt-search button[type=submit]');
+  await wait('document.querySelector(".pt-rules bdi") && document.querySelector(".pt-rule")');
+  assert.equal(await run('document.querySelectorAll("[data-all-ports]").length'),0);
 });

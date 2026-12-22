@@ -76,7 +76,9 @@ fn udp_rule(listen: SocketAddr, endpoint: SocketAddr) -> RuleSpec {
             weight: 1,
             ..Default::default()
         }],
+        tunnel_direction: relvo_proto::v1::TunnelDirection::Forward.into(),
         hops: vec![HopSpec {
+            origin: relvo_proto::v1::NodeOrigin::Local.into(),
             node_id: NODE_X.into(),
             scheme: "tls".into(),
             server_name: SERVER.into(),
@@ -88,7 +90,18 @@ fn udp_rule(listen: SocketAddr, endpoint: SocketAddr) -> RuleSpec {
             role: TunnelRole::Ingress.into(),
             ..Default::default()
         }),
-        pro_extensions: [(SIGNED_UDP_MUX_CAPABILITY.into(), b"1".to_vec())].into(),
+        pro_extensions: [
+            (SIGNED_UDP_MUX_CAPABILITY.into(), b"1".to_vec()),
+            (
+                relvo_proto::stage::CAPABILITY.into(),
+                relvo_proto::stage::Stage {
+                    plan: [6; 16],
+                    remaining: 1,
+                }
+                .encode(),
+            ),
+        ]
+        .into(),
         ..minimal_rule(RULE_A, 1)
     }
 }
@@ -107,6 +120,7 @@ async fn managed_udp_gauge_survives_billing_flush_and_reaps_failed_tunnel() {
         full.required_extensions = vec![
             SIGNED_TUNNEL_ROLE_CAPABILITY.into(),
             SIGNED_UDP_MUX_CAPABILITY.into(),
+            relvo_proto::stage::CAPABILITY.into(),
         ];
         sign_full(&mut full, &harness.signing);
         let now = now_unix();
@@ -136,6 +150,8 @@ async fn managed_udp_gauge_survives_billing_flush_and_reaps_failed_tunnel() {
             .unwrap();
         let header = read_header(&mut stream).await.unwrap();
         assert_eq!(header.cmd, FrameCmd::UdpMux);
+        assert_eq!(header.plan, Some([6; 16]));
+        assert_eq!(header.hop_ttl, 1);
         assert_eq!(header.target, "echo.invalid:443");
         udp_mux::ready(&mut stream).await.unwrap();
         client.send_to(b"again", listen).await.unwrap();

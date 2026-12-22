@@ -1,6 +1,14 @@
 //! Cached public HTTPS alongside the cluster-authenticated control listener.
 #[path = "common/mod.rs"]
 mod common;
+#[path = "private_control/continuity.rs"]
+mod continuity;
+#[path = "private_control/handover.rs"]
+mod handover;
+#[path = "private_control/offline.rs"]
+mod offline;
+#[path = "private_control/offsite.rs"]
+mod offsite;
 #[path = "private_control/rotation.rs"]
 mod rotation;
 #[path = "private_control/settings.rs"]
@@ -36,8 +44,11 @@ use uuid::Uuid;
 
 #[test]
 fn private_settings_validate_both_ports_and_the_exact_mount() {
-    let legacy = Config::from_toml("panel_domain='test.example:444'").unwrap();
-    assert_eq!(legacy.effective_agent_endpoints(), Vec::<String>::new());
+    let unconfigured = Config::from_toml("panel_domain='test.example:444'").unwrap();
+    assert_eq!(
+        unconfigured.effective_agent_endpoints(),
+        Vec::<String>::new()
+    );
     let config = "panel_domain='Test.Example.:444'\nsecret_base_path='/a/b'\nprivate_control_listen='127.0.0.1:8443'";
     let cfg = Config::from_toml(config).unwrap();
     assert_eq!(
@@ -52,7 +63,21 @@ fn private_settings_validate_both_ports_and_the_exact_mount() {
         forwarded.effective_agent_endpoints(),
         ["wss://test.example:9443/a/b/agent-ws"]
     );
+    let many = Config::from_toml(&format!(
+        "{config}\nagent_endpoints=['wss://Test.example.:9443/a/b/agent-ws','wss://[2001:db8::1]:8555/a/b/agent-ws','wss://203.0.113.1:443/a/b/agent-ws']"
+    )).unwrap();
+    assert_eq!(
+        many.effective_agent_endpoints(),
+        [
+            "wss://test.example:9443/a/b/agent-ws",
+            "wss://[2001:db8::1]:8555/a/b/agent-ws",
+            "wss://203.0.113.1/a/b/agent-ws",
+        ]
+    );
     for suffix in [
+        "agent_endpoints=['wss://A.:443/a/b/agent-ws','wss://a/a/b/agent-ws']",
+        "agent_endpoints=['wss://a/a/b/agent-ws','wss://bad.node.relvo.internal:9443/a/b/agent-ws']",
+        "agent_endpoints=['wss://a/a/b/agent-ws','wss://0.0.0.0:9443/a/b/agent-ws']",
         "listen='0.0.0.0:8443'",
         "[acme]\nenabled=true\nchallenge_listen='127.0.0.1:8443'",
         "agent_endpoints=['ws://test.example:8443/a/b/agent-ws']",
@@ -97,11 +122,17 @@ impl Panel {
     }
 
     async fn fixture(dir: TempDir, seeded: bool) -> Self {
+        Self::fixture_on(dir, seeded, 0).await
+    }
+
+    async fn fixture_on(dir: TempDir, seeded: bool, private_port: u16) -> Self {
         #[expect(deprecated, reason = "Relvo selects ring")]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = web.local_addr().unwrap();
-        let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let control = TcpListener::bind(("127.0.0.1", private_port))
+            .await
+            .unwrap();
         let private = control.local_addr().unwrap();
         let seed = if seeded {
             format!("private_control_listen='{private}'")
@@ -198,9 +229,13 @@ impl Panel {
         let (_, key) = node_keypair();
         let body = serde_json::from_value(node_create_body(name, &key, None)).unwrap();
         let node = self.nodes().create_node(body).await.unwrap();
+        self.enroll_existing(node.id, name).await
+    }
+
+    async fn enroll_existing(&self, node_id: Uuid, name: &str) -> Arc<EnrolledIdentity> {
         let issued = self
             .nodes()
-            .issue_enroll_token(node.id, &EnrollTokenCreateRequest { ttl_secs: None })
+            .issue_enroll_token(node_id, &EnrollTokenCreateRequest { ttl_secs: None })
             .await
             .unwrap();
         let mut config = AgentConfig::from_toml_str(&format!(
@@ -216,7 +251,7 @@ impl Panel {
         )
         .await
         .unwrap();
-        assert_eq!(identity.node_id, node.id);
+        assert_eq!(identity.node_id, node_id);
         assert_ne!(identity.agent_endpoints, config.agent_endpoints);
         assert_eq!(
             identity.agent_endpoints,

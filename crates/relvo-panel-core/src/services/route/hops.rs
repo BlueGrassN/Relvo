@@ -16,6 +16,8 @@ use crate::dto::route_parts::HopDto;
 /// Internal persisted hop (secrets included; lives only in `hops_json`).
 #[derive(Serialize)]
 struct PersistedHop {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Value>,
     pub hop_index: u32,
     pub node_id: Uuid,
     pub scheme: String,
@@ -36,11 +38,11 @@ struct PersistedHop {
 /// node is temporarily offline. The installed extensions are checked on write.
 pub(super) fn require_assignable(hops: &[HopDto]) -> Result<(), ApiError> {
     for (index, hop) in hops.iter().enumerate() {
-        if !streams::native_scheme(hop)
-            && !streams::extension(hop)
-            && hop.scheme != super::weighted::SCHEME
-        {
+        if !streams::native_scheme(hop) && !crate::state::AssignedStreams::valid_name(&hop.scheme) {
             return Err(validation("hops.scheme", "unsupported managed transport"));
+        }
+        if hop.selection.is_some() && hop.group_id().is_none() {
+            return Err(validation("hops.selection", "invalid placement reference"));
         }
         if hop.node_id.is_nil() {
             return Err(validation(
@@ -63,6 +65,7 @@ pub(super) fn hops_to_value(hops: &[HopDto]) -> Result<Value, ApiError> {
     let persisted: Vec<PersistedHop> = hops
         .iter()
         .map(|h| PersistedHop {
+            selection: h.selection.clone(),
             hop_index: h.hop_index,
             node_id: h.node_id,
             scheme: h.scheme.clone(),
@@ -84,6 +87,11 @@ pub(crate) fn hops_from_value(value: &Value) -> Result<Vec<HopDto>, ApiError> {
     let hops = Vec::<HopDto>::deserialize(value)
         .map_err(|_| validation("hops", "invalid persisted hop list"))?;
     require_assignable(&hops)?;
+    for hop in &hops {
+        if super::scalars::explicit_websocket(hop) {
+            super::scalars::validate_websocket(hop)?;
+        }
+    }
     Ok(hops)
 }
 
@@ -97,22 +105,26 @@ pub(super) async fn hop_egress_groups<C: ConnectionTrait>(
     // Hop node existence + group roles; derive egress groups.
     let mut egress_group_ids: Vec<Uuid> = Vec::new();
     let hop_count = input.hops.len();
+    let planned = streams::planned(input, capabilities.streams);
     for (idx, hop) in input.hops.iter().enumerate() {
         let node = node::Entity::find_by_id(hop.node_id)
             .one(conn)
             .await
             .map_err(map_db)?
             .ok_or_else(|| not_found("node", hop.node_id))?;
-        if (input.protocol == Protocol::Udp
+        if (planned
+            || input.protocol == Protocol::Udp
             || input.direction == crate::dto::enums::TunnelDirection::Reverse)
             && !streams::eligible(&node)
         {
             return Err(validation(
                 "hops.node_id",
-                "signed UDP and return tunnels require an enrolled local hop",
+                "signed paths require an enrolled local hop",
             ));
         }
-        if streams::extension(hop) {
+        if capabilities.streams.supports(&hop.scheme)
+            && input.direction != crate::dto::enums::TunnelDirection::Reverse
+        {
             let listener = capabilities
                 .streams
                 .listener(&node.tunnel_endpoint, &hop.scheme);
@@ -143,6 +155,15 @@ pub(super) async fn hop_egress_groups<C: ConnectionTrait>(
             ));
         }
         if is_last {
+            if let Some(group) = hop.group_id() {
+                if !groups
+                    .iter()
+                    .any(|(id, role)| *id == group && matches!(role.as_str(), "egress" | "hybrid"))
+                {
+                    return Err(validation("hops", "invalid egress group reference"));
+                }
+                return Ok(vec![group]);
+            }
             egress_group_ids = groups
                 .into_iter()
                 .filter(|(_, role)| matches!(role.as_str(), "egress" | "hybrid"))

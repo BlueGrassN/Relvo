@@ -23,22 +23,22 @@ impl CaService {
     /// is in the persisted pair, and snapshot the matching client trust
     /// bundle under the same lock. Node issuance stays on the active root.
     pub fn control_credentials(&self, host: &str) -> Result<(NodeCertificate, String), ApiError> {
-        self.control_credentials_during_move(host, None)
+        self.control_credentials_with_aliases(host, &[])
     }
 
-    pub fn control_credentials_during_move(
+    pub fn control_credentials_with_aliases(
         &self,
         host: &str,
-        previous_host: Option<&str>,
+        aliases: &[&str],
     ) -> Result<(NodeCertificate, String), ApiError> {
         let roots = self.roots.read().map_err(|_| crypto_err())?;
-        let issuer = roots.retiring.as_ref().unwrap_or(&roots.active);
+        let issuer = roots.control_issuer();
         let leaf = issuer
-            .issue_control_server_during_move(
+            .issue_control_server_with_aliases(
                 &self.master_key,
                 &self.cluster_epoch,
                 host,
-                previous_host,
+                aliases,
                 Utc::now(),
             )
             .map_err(|error| {

@@ -33,10 +33,9 @@ pub enum SupervisorError {
     Io(#[from] io::Error),
 }
 
-/// Everything [`super::run`] needs. The caller (binary `main`, or the Pro
-/// agent in a later wave) builds transports, the pipe pool, and the
-/// tunnel factory from the enrolled identity; the supervisor owns
-/// all runtime/conn wiring from there.
+/// Everything [`super::run`] needs. The caller builds transports, the pipe
+/// pool and the tunnel factory from the enrolled identity. The supervisor
+/// connects the runtime to the control session.
 pub struct SupervisorConfig {
     pub agent_config: AgentConfig,
     pub identity: Arc<EnrolledIdentity>,
@@ -47,12 +46,11 @@ pub struct SupervisorConfig {
     /// `--self-test --config` preflight + watchdog health probe.
     /// `None` makes every upgrade task fail closed before download.
     pub config_path: Option<PathBuf>,
-    /// `required_extensions` keys this build understands (e.g. Pro
-    /// extension names); widened into the runtime's snapshot-verify
-    /// set. Empty (community) rejects any snapshot requiring one.
+    /// Keys this build accepts in `required_extensions`. An empty set
+    /// rejects any snapshot that requires an extension.
     pub known_extensions: Vec<String>,
     /// Selector factory consulted for every handler the runtime's
-    /// `RuleManager` mints (e.g. a Pro balancer). `None` = the static
+    /// `RuleManager` creates. With `None`, the static
     /// `RouteDecision` serves as its own selector (current behavior).
     pub selector_factory: Option<Arc<relvo_core::engine::SelectorFactory>>,
     /// The ONE shared CRL verifier: the runtime, the control
@@ -218,42 +216,26 @@ pub(super) fn wrap_tunnel_factory(factory: TunnelFactory) -> TunnelFactory {
     })
 }
 
-/// Spawn the SIGINT/SIGTERM watcher feeding `tx` (shared with the
-/// loop's `watch::Receiver`; a lost wakeup is impossible because the
-/// flag stays set once the first signal lands).
-pub(super) fn spawn_signal_watcher(tx: tokio::sync::watch::Sender<bool>) {
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
-            match term {
-                Ok(mut term) => {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = term.recv() => {}
-                    }
-                }
-                Err(error) => {
-                    warn!(error = %error, "could not install SIGTERM watcher; SIGINT only");
-                    let _ = tokio::signal::ctrl_c().await;
+/// Owned by the supervisor. Dropping it unregisters both signal receivers.
+pub(super) async fn wait_signal() {
+    #[cfg(unix)]
+    {
+        let term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
+        match term {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
                 }
             }
+            Err(error) => {
+                warn!(error = %error, "could not install SIGTERM watcher; SIGINT only");
+                let _ = tokio::signal::ctrl_c().await;
+            }
         }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
-        let _ = tx.send(true);
-    });
-}
-
-pub(super) async fn wait_signal(rx: &mut tokio::sync::watch::Receiver<bool>) {
-    loop {
-        if *rx.borrow() {
-            return;
-        }
-        if rx.changed().await.is_err() {
-            return;
-        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }

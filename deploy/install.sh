@@ -183,7 +183,8 @@ fi
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required"
 command -v awk >/dev/null 2>&1 || die "awk is required"
 command -v wc >/dev/null 2>&1 || die "wc is required for file size checks"
-command -v od >/dev/null 2>&1 || die "od is required for the native architecture check"
+command -v od >/dev/null 2>&1 || command -v hexdump >/dev/null 2>&1 ||
+  die "od or hexdump is required for the native architecture check"
 [ -n "$panel_base" ] || command -v tar >/dev/null 2>&1 || die "tar is required for release tarballs"
 if [ "$verify_only" -eq 0 ] && [ -z "$panel_base" ] && [ "$init" != procd ] && selected relvo-panel; then
   command -v su >/dev/null 2>&1 || die 'su required to populate the panel cache as relvo-panel'
@@ -355,8 +356,13 @@ obtain_binary() { # $1=binary name; sets staged_bin
 # ELF (ET_EXEC or ET_DYN). Check bytes without executing staged packages.
 verify_native_header() {
   _expected_arch=${2:-$arch}
-  _h=$(od -An -v -t u1 -N 20 < "$1") || die 'cannot inspect staged binary'
-  # Numeric octets from od only (intentional field splitting).
+  if command -v od >/dev/null 2>&1; then
+    _h=$(od -An -v -t u1 -N 20 < "$1") || die 'cannot inspect staged binary'
+  else
+    # Small BusyBox installations often provide hexdump without od.
+    _h=$(hexdump -v -n 20 -e '1/1 "%u "' < "$1") || die 'cannot inspect staged binary'
+  fi
+  # Both readers emit decimal octets (intentional field splitting).
   # shellcheck disable=SC2086
   set -- $_h
   [ "$#" -eq 20 ] || die 'invalid native executable header'

@@ -3,6 +3,9 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
+mod websockets;
+pub use websockets::WebSocketListeners;
+
 use crate::raw::RawTransportModule;
 use crate::tls::TlsTransportModule;
 use crate::wss::WssTransportModule;
@@ -22,6 +25,9 @@ pub fn validate_builtin_address(target: &TunnelEndpoint) -> Result<(), Transport
     // The WebSocket Upgrade formats the parsed path (including an implicit slash)
     // back into a URI, which can exceed the URI limit even when the input fits.
     if let Some(path) = &logical.path {
+        if scheme == "cdn_wss" && path.as_str().contains('|') {
+            return Err(crate::raw::invalid("invalid CDN path"));
+        }
         format!("wss://{}{path}", logical.authority)
             .parse::<http::Uri>()
             .map_err(|_| crate::raw::invalid("malformed WebSocket request endpoint"))?;
@@ -81,6 +87,7 @@ struct Registration {
 enum PrivateFactory {
     Tls(Arc<TlsTransportModule>),
     Wss(Arc<WssTransportModule>),
+    Cdn(Arc<crate::cdn_wss::EnrolledCdnWss>),
     AssignedStream,
 }
 impl TransportRegistry {
@@ -127,6 +134,40 @@ impl TransportRegistry {
         self.insert(wss.clone(), Some(PrivateFactory::Wss(wss)));
     }
 
+    /// Change only the operator-owned WebSocket listener path. Reuse the
+    /// same enrolled TLS identity, verifier and optional outer layer.
+    pub fn set_wss_path(&mut self, path: &str) -> Result<(), TransportError> {
+        let Some(PrivateFactory::Tls(tls)) = &self.require("tls")?.private else {
+            return Err(TransportError::Auth(
+                "missing private TLS registration".into(),
+            ));
+        };
+        let wss = Arc::new(WssTransportModule::new(tls.as_ref().clone(), path)?);
+        self.insert(wss.clone(), Some(PrivateFactory::Wss(wss)));
+        Ok(())
+    }
+
+    /// Only the end-to-end authenticated transport can satisfy an assigned
+    /// hop. A standalone WebSocket or CDN certificate is insufficient.
+    pub fn register_enrolled_cdn(&mut self, cdn: crate::cdn_wss::EnrolledCdnWss) {
+        let cdn = Arc::new(cdn);
+        self.insert(cdn.clone(), Some(PrivateFactory::Cdn(cdn)));
+    }
+
+    #[must_use]
+    pub fn has_enrolled_cdn(&self) -> bool {
+        self.factories
+            .get("cdn_wss")
+            .is_some_and(|entry| matches!(entry.private, Some(PrivateFactory::Cdn(_))))
+    }
+
+    /// A plain CDN session cannot carry an assigned route. TLS and WSS
+    /// independently require their private registration in `connect_hop`.
+    #[must_use]
+    pub fn supports_native_route(&self, scheme: &str) -> bool {
+        matches!(scheme, "tls" | "wss") || (scheme == "cdn_wss" && self.has_enrolled_cdn())
+    }
+
     /// Explicit trust boundary for a non-native factory. The assembler must
     /// configure mutual certificate verification (including pins and live
     /// revocation checks) on both ends, return the authenticated node before
@@ -148,6 +189,31 @@ impl TransportRegistry {
         self.factories
             .get(scheme)
             .is_some_and(|entry| matches!(entry.private, Some(PrivateFactory::AssignedStream)))
+    }
+
+    #[must_use]
+    pub fn is_assigned_udp(&self, scheme: &str) -> bool {
+        self.is_assigned_stream(scheme)
+            && self
+                .get(scheme)
+                .is_some_and(|factory| factory.supports_udp_mux())
+    }
+
+    #[must_use]
+    pub fn return_capacity(&self, scheme: &str) -> usize {
+        if scheme == "tls"
+            && self
+                .factories
+                .get(scheme)
+                .is_some_and(|entry| matches!(entry.private, Some(PrivateFactory::Tls(_))))
+        {
+            return 2;
+        }
+        if !self.is_assigned_stream(scheme) {
+            return 0;
+        }
+        self.get(scheme)
+            .map_or(0, |factory| factory.return_capacity().min(8))
     }
 
     /// Replaces any existing registration for the factory's scheme,
@@ -198,7 +264,7 @@ impl TransportRegistry {
     }
 
     /// Connect a hop, authenticating the assigned node. Only entries
-    /// installed by `register_private` or `register_assigned_stream` can verify
+    /// installed by the authenticated registration methods can verify
     /// `expected_node`. Every
     /// other registration (plain `tls`/`wss`, `raw`, `cdn_wss`, custom
     /// factories) fails closed with an authentication error instead of
@@ -215,6 +281,9 @@ impl TransportRegistry {
             }
             Some(PrivateFactory::Wss(wss)) => {
                 Box::pin(wss.connect_peer(target, Some(expected_node))).await
+            }
+            Some(PrivateFactory::Cdn(cdn)) => {
+                Box::pin(cdn.connect_peer(target, expected_node)).await
             }
             Some(PrivateFactory::AssignedStream) => {
                 validate_assigned_address(target, expected_node)?;

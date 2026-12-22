@@ -71,6 +71,9 @@ export function consistentTemplatePreview(
   context: ImportContextInput,
 ): boolean {
   const { rows, items, report } = outcome;
+  // All supported importers return direct drafts. Do not replay a server
+  // assignment, alternate path or hidden credential in a batch request.
+  if (items.some(route => !Array.isArray(route.hops) || route.hops.length !== 0)) return false;
   const warning = report.warnings?.find((entry) => entry.code === 'direct_template');
   if (!isDirectTemplate(format)) {
     return !warning && !isDirectTemplate(outcome.format) && !isDirectTemplate(report.format);
@@ -89,7 +92,7 @@ export function consistentTemplatePreview(
         ? outcome.report.total === 1 && ['tcp', 'udp', 'tcp_udp'].includes(route.protocol)
         : route.protocol === context.default_protocol)
       && row.protocol === route.protocol
-      && route.direction === 'forward' && Array.isArray(route.hops) && route.hops.length === 0
+      && route.direction === 'forward'
       && route.listen_ip_override == null && route.egress_bind_ip_override == null
       && route.matcher_type === 'port' && route.port_map_mode === 'one_to_one'
       && validPort(port) && route.listen_port_end === port && route.matcher_value === String(port)
@@ -131,7 +134,7 @@ export function previewDisplayRows(outcome: ImportPreviewOutcome, format: Import
     const items = outcome.items;
     const indices = submissionPreviewIndices(outcome, format, items);
     if (!indices?.length) return outcome.rows;
-    const rows = outcome.rows.slice();
+    const rows: PreviewRow[] = outcome.rows.slice();
     for (const [position, index] of indices.entries()) {
       const row = rows[index];
       const route = items[position];

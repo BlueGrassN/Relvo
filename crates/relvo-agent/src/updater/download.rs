@@ -11,6 +11,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+
+use crate::enroll::EnrolledIdentity;
 
 use relvo_crypto::Zeroizing;
 
@@ -52,6 +55,7 @@ pub trait PackageFetcher: Send + Sync {
 #[derive(Clone)]
 pub struct ReqwestFetcher {
     client: reqwest::Client,
+    cache: Option<(reqwest::Url, Arc<EnrolledIdentity>)>,
 }
 
 impl ReqwestFetcher {
@@ -65,7 +69,7 @@ impl ReqwestFetcher {
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .map_err(|_| DownloadError::Transport)?;
-        Ok(Self { client })
+        Ok(Self::new(client))
     }
 
     /// Wrap a caller-built client. CONTRACT: the client MUST use
@@ -73,8 +77,65 @@ impl ReqwestFetcher {
     /// manual redirect recheck in `fetch` is defeated.
     #[must_use]
     pub fn new(client: reqwest::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            cache: None,
+        }
     }
+
+    /// Bind the existing package-cache protocol to the exact enrolled
+    /// origin and mount path. Only the original signed URL may request it.
+    pub(crate) fn for_panel(
+        base: &str,
+        identity: Arc<EnrolledIdentity>,
+    ) -> Result<Self, DownloadError> {
+        crate::config::validate_https_origin(base).map_err(|_| DownloadError::UntrustedOrigin)?;
+        let base = reqwest::Url::parse(base).map_err(|_| DownloadError::UntrustedOrigin)?;
+        let mut fetcher = Self::production()?;
+        fetcher.cache = Some((base, identity));
+        Ok(fetcher)
+    }
+}
+
+fn cache_name<'a>(base: &reqwest::Url, url: &'a reqwest::Url) -> Option<&'a str> {
+    if url.origin() != base.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let name = url
+        .path()
+        .strip_prefix(base.path().trim_end_matches('/'))?
+        .strip_prefix("/install/")?;
+    (!name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b)))
+    .then_some(name)
+}
+
+fn signed_request(
+    request: reqwest::RequestBuilder,
+    name: &str,
+    node: uuid::Uuid,
+    key: &relvo_crypto::ed25519::SigningKey,
+    ts: i64,
+) -> reqwest::RequestBuilder {
+    let payload = format!("relvo-pkg-v1|{name}|{ts}");
+    let signature = relvo_crypto::ed25519::sign(key, payload.as_bytes());
+    request
+        .header("x-agent-node-id", node.to_string())
+        .header("x-agent-timestamp", ts.to_string())
+        .header(
+            "x-agent-signature",
+            crate::proxy_dial::hex_encode(&signature),
+        )
 }
 
 impl PackageFetcher for ReqwestFetcher {
@@ -95,6 +156,17 @@ impl PackageFetcher for ReqwestFetcher {
                 let mut req = self.client.get(current.clone());
                 if let Some(token) = &panel_token {
                     req = req.bearer_auth(token.as_str());
+                } else if redirects == 0
+                    && let Some((base, identity)) = &self.cache
+                    && let Some(name) = cache_name(base, &current)
+                {
+                    req = signed_request(
+                        req,
+                        name,
+                        identity.node_id,
+                        &identity.signing_key,
+                        crate::conn::now_unix(),
+                    );
                 }
                 let mut resp = req.send().await.map_err(|_| DownloadError::Transport)?;
                 let status = resp.status();
@@ -128,5 +200,57 @@ impl PackageFetcher for ReqwestFetcher {
                 return Ok(body);
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cache_name, signed_request};
+    use relvo_crypto::ed25519;
+    use reqwest::Url;
+    use uuid::Uuid;
+
+    #[test]
+    fn only_exact_enrolled_package_path_gets_a_node_signature() {
+        let base = Url::parse("https://site.test:4443/panel/").unwrap();
+        for bad in [
+            "https://site.test:4443/install/name",
+            "https://site.test:4443/panel2/install/name",
+            "https://site.test:4443/panel/install/name?query",
+            "https://site.test:4443/panel/install/name%2Fother",
+            "https://site.test:4443/panel/install/.file",
+            "https://site.test:4443/panel/install/name/else",
+            "https://site.test/panel/install/name",
+            "https://other.test:4443/panel/install/name",
+        ] {
+            assert!(cache_name(&base, &Url::parse(bad).unwrap()).is_none());
+        }
+        let package = base.join("install/relvo-agent-linux-amd64").unwrap();
+        let name = cache_name(&base, &package).unwrap();
+        let key = ed25519::generate_keypair().unwrap();
+        let node = Uuid::new_v4();
+        #[expect(deprecated, reason = "Relvo selects the ring provider for musl builds")]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let req = signed_request(
+            reqwest::Client::new().get(package.clone()),
+            name,
+            node,
+            &key,
+            15,
+        )
+        .build()
+        .unwrap();
+        let headers = req.headers();
+        assert_eq!(headers["x-agent-node-id"], node.to_string());
+        assert_eq!(headers["x-agent-timestamp"], "15");
+        let sig =
+            crate::proxy_dial::hex_decode_lower(headers["x-agent-signature"].to_str().unwrap())
+                .unwrap();
+        ed25519::verify(
+            &key.verifying_key(),
+            b"relvo-pkg-v1|relvo-agent-linux-amd64|15",
+            &sig.try_into().unwrap(),
+        )
+        .unwrap();
     }
 }

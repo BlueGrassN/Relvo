@@ -55,6 +55,8 @@ pub struct RouteInput {
     pub port_map_mode: PortMapMode,
     pub direction: TunnelDirection,
     pub hops: Vec<HopDto>,
+    /// Assigned by the route policy only, never by an API request.
+    pub(crate) shared_egress_group: Option<Uuid>,
     pub targets: Vec<TargetDto>,
     pub dns_policy: DnsPolicy,
     pub listen_ip_override: Option<String>,
@@ -68,6 +70,7 @@ pub struct RouteInput {
     pub rate_limit: RateLimitDto,
     pub cutoff_mode_override: Option<CutoffMode>,
     pub multiplier_override_bps: Option<i32>,
+    pub confirm_free_rate: bool,
     pub traffic_limit_bytes: Option<i64>,
     pub traffic_reset_cycle: ResetCycle,
     pub traffic_alert_pct: Option<i32>,
@@ -99,6 +102,7 @@ pub fn input_from_create(req: &RouteCreateRequest) -> RouteInput {
         port_map_mode: req.port_map_mode,
         direction: req.direction,
         hops: req.hops.clone(),
+        shared_egress_group: None,
         targets: req.targets.clone(),
         dns_policy: req.dns_policy,
         listen_ip_override: req.listen_ip_override.clone(),
@@ -112,6 +116,7 @@ pub fn input_from_create(req: &RouteCreateRequest) -> RouteInput {
         rate_limit: req.rate_limit.clone(),
         cutoff_mode_override: req.cutoff_mode_override,
         multiplier_override_bps: req.multiplier_override_bps,
+        confirm_free_rate: req.confirm_free_rate,
         traffic_limit_bytes: req.traffic_limit_bytes,
         traffic_reset_cycle: req.traffic_reset_cycle,
         traffic_alert_pct: req.traffic_alert_pct,
@@ -150,10 +155,25 @@ pub async fn check_stored_guards(db: &sea_orm::DatabaseConnection) -> Result<(),
     Ok(())
 }
 
+/// Set only by the owner of an external assignment, never by route DTOs.
+/// The local reporter stays bound when the listener is released.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExternalReservation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_id: Option<Uuid>,
+    pub reporter: Uuid,
+    pub released: bool,
+}
+
 /// Internal `guard_policy_json` shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, sea_orm::FromJsonQueryResult)]
 #[serde(try_from = "StoredGuard")]
 pub struct PersistedGuard {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) external_reservation: Option<ExternalReservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_egress_group: Option<Uuid>,
     pub guard: GuardDto,
     pub trusted_proxies: Vec<String>,
     pub rate_limit: RateLimitDto,
@@ -166,6 +186,8 @@ pub struct PersistedGuard {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredGuard {
+    external_reservation: Option<ExternalReservation>,
+    shared_egress_group: Option<Uuid>,
     #[serde(default)]
     guard: GuardDto,
     #[serde(default)]
@@ -184,6 +206,8 @@ impl TryFrom<StoredGuard> for PersistedGuard {
             return Err("invalid stored listener range");
         }
         Ok(Self {
+            external_reservation: stored.external_reservation,
+            shared_egress_group: stored.shared_egress_group,
             guard: stored.guard,
             trusted_proxies: stored.trusted_proxies,
             rate_limit: stored.rate_limit,
@@ -202,6 +226,8 @@ pub fn persisted_guard(
     listen_port_end: u32,
 ) -> PersistedGuard {
     PersistedGuard {
+        external_reservation: None,
+        shared_egress_group: None,
         guard: guard.clone(),
         trusted_proxies: trusted_proxies.to_vec(),
         rate_limit: rate_limit.clone(),

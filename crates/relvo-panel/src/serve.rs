@@ -9,17 +9,25 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod control;
+mod quota_alerts;
 mod shutdown;
+pub mod startup;
 #[path = "serve/tls.rs"]
 mod tls;
-pub use tls::{PreparedTls, prepare_tls, resolve_tls_config, resolve_tls_config_with_binding};
+pub use tls::{
+    PreparedTls, prepare_tls, provision_dedicated, resolve_tls_config,
+    resolve_tls_config_with_binding,
+};
 use tracing_subscriber::EnvFilter;
 
-use relvo_panel_core::security::notify::{Notifier, alert_event_from_panel};
+use relvo_panel_core::security::notify::{
+    AlertEvent, DeliveredChannels, Notifier, alert_event_from_panel,
+};
 use relvo_panel_core::security::notify_config::AlertConfig;
 use relvo_panel_core::security::settings::SecuritySettingsService;
 use relvo_panel_core::services::lifecycle::LifecycleService;
 use relvo_panel_core::services::rollup::RollupService;
+use relvo_panel_core::traits::PanelEvent;
 
 use crate::assemble::{self, assemble, bootstrap_admin, read_init_token};
 use crate::config::Config;
@@ -132,7 +140,8 @@ pub async fn run_serve(
         &pkg,
         challenges.clone(),
         shutdown_rx.clone(),
-    );
+    )
+    .layer(config.alert_runtime());
 
     // TLS material: ACME (provisioned/renewed fail-closed) xor an
     // operator-configured cert pair (see `resolve_tls_config`).
@@ -204,9 +213,10 @@ pub async fn run_serve(
 pub fn spawn_matrix_sweep_task(assembled: &assemble::Assembled) -> tokio::task::JoinHandle<()> {
     relvo_panel_core::routes::diag::spawn_matrix_sweep(
         assembled.hub.clone(),
-        Arc::new(relvo_panel_core::routes::diag::HubDiagTaskDispatcher::new(
-            assembled.hub.clone(),
-        )),
+        Arc::new(
+            relvo_panel_core::routes::diag::HubDiagTaskDispatcher::new(assembled.hub.clone())
+                .with_links(&assembled.state.diag_links),
+        ),
     )
 }
 
@@ -220,20 +230,24 @@ pub fn spawn_background_tasks(
     let flusher = assembled.billing.spawn_flusher();
     let lifecycle = LifecycleService::from_state(state);
     let rollup = RollupService::new(state.db.clone());
+    let interfaces = assembled.hub.interface_recorder(state.db.clone());
     let sweep = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(60));
-        ticker.tick().await;
-        loop {
+        let maintenance = async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
             ticker.tick().await;
-            if let Err(err) = lifecycle.run_sweep(chrono::Utc::now()).await {
-                tracing::warn!(error = %err, "lifecycle sweep failed");
+            loop {
+                ticker.tick().await;
+                if let Err(err) = lifecycle.run_sweep(chrono::Utc::now()).await {
+                    tracing::warn!(error = %err, "lifecycle sweep failed");
+                }
+                // Run retention on the same 60s tick. Traffic deltas, batches, and
+                // minute rollups expire after 7 days. Hourly rollups expire after 90 days.
+                if let Err(err) = rollup.run_ttl_cleanup(chrono::Utc::now()).await {
+                    tracing::warn!(error = %err, "traffic TTL cleanup failed");
+                }
             }
-            // Run retention on the same 60s tick. Traffic deltas, batches, and
-            // minute rollups expire after 7 days. Hourly rollups expire after 90 days.
-            if let Err(err) = rollup.run_ttl_cleanup(chrono::Utc::now()).await {
-                tracing::warn!(error = %err, "traffic TTL cleanup failed");
-            }
-        }
+        };
+        tokio::join!(maintenance, interfaces);
     });
     (flusher, sweep)
 }
@@ -255,9 +269,25 @@ pub fn spawn_alert_subscriber(
     tg_bot_token: Option<relvo_crypto::Zeroizing<String>>,
     webhook_secret: Option<relvo_crypto::Zeroizing<String>>,
 ) -> tokio::task::JoinHandle<()> {
-    spawn_alert_subscriber_with(state.clone(), tg_bot_token, webhook_secret, |config| {
-        Notifier::new(config)
-    })
+    spawn_alert_subscriber_with_extension(state, tg_bot_token, webhook_secret, |_| None)
+}
+
+/// Extend the operator alert projection without adding a second subscriber
+/// or changing channel configuration, retry behaviour or secret handling.
+#[must_use]
+pub fn spawn_alert_subscriber_with_extension(
+    state: &relvo_panel_core::state::AppState,
+    tg_bot_token: Option<relvo_crypto::Zeroizing<String>>,
+    webhook_secret: Option<relvo_crypto::Zeroizing<String>>,
+    extension: fn(&PanelEvent) -> Option<AlertEvent>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_alert_subscriber_with(
+        state.clone(),
+        tg_bot_token,
+        webhook_secret,
+        Notifier::new,
+        extension,
+    )
 }
 
 fn spawn_alert_subscriber_with<F>(
@@ -265,6 +295,7 @@ fn spawn_alert_subscriber_with<F>(
     tg_bot_token: Option<relvo_crypto::Zeroizing<String>>,
     webhook_secret: Option<relvo_crypto::Zeroizing<String>>,
     make_notifier: F,
+    extension: fn(&PanelEvent) -> Option<AlertEvent>,
 ) -> tokio::task::JoinHandle<()>
 where
     F: Fn(AlertConfig) -> Result<Notifier, relvo_panel_core::error::ApiError> + Send + 'static,
@@ -274,10 +305,15 @@ where
     let mut rx = state.event_bus.subscribe();
     tokio::spawn(async move {
         let settings_service = SecuritySettingsService::new(state.db.clone());
+        let mut quotas = quota_alerts::QuotaAlerts::default();
         loop {
             match rx.recv().await {
                 Ok(event) => {
-                    let Some(alert) = alert_event_from_panel(&event) else {
+                    if event.event_type == "node_quota_restored" {
+                        quotas.restore(&event);
+                    }
+                    let Some(alert) = alert_event_from_panel(&event).or_else(|| extension(&event))
+                    else {
                         continue;
                     };
                     let settings = match settings_service.get().await {
@@ -292,9 +328,17 @@ where
                         tg_bot_token.clone(),
                         webhook_secret.clone(),
                     );
+                    let mut single = DeliveredChannels::default();
+                    let delivered = quotas.delivery(&event, &config).unwrap_or(&mut single);
+                    if (!config.tg_enabled || delivered.telegram)
+                        && (!config.webhook_enabled || delivered.webhook)
+                        && (!config.smtp_enabled || delivered.smtp)
+                    {
+                        continue;
+                    }
                     match make_notifier(config) {
                         Ok(notifier) => {
-                            let report = notifier.dispatch(&alert).await;
+                            let report = notifier.dispatch_pending(&alert, delivered).await;
                             if !report.is_clean() {
                                 tracing::warn!(
                                     event_type = %alert.event_type,
@@ -313,6 +357,8 @@ where
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    // A missed restoration must not silence a new crossing.
+                    quotas = quota_alerts::QuotaAlerts::default();
                     tracing::warn!(skipped, "alert subscriber lagged; continuing");
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -349,6 +395,7 @@ pub fn spawn_backup_scheduler(
         let mut next_run: Option<tokio::time::Instant> = None;
         // Last successful resolve found no stored passphrase.
         let mut idle = false;
+        let mut config_failed = false;
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -361,19 +408,18 @@ pub fn spawn_backup_scheduler(
             if *shutdown_rx.borrow() {
                 break;
             }
-            let peek =
-                match relvo_panel_core::routes::backup::store::peek_scheduler_updated_at(&state.db)
-                    .await
-                {
-                    Ok(peek) => peek,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "backup config peek failed");
-                        continue;
-                    }
-                };
+            let Ok(peek) =
+                relvo_panel_core::routes::backup::store::peek_scheduler_updated_at(&state.db).await
+            else {
+                config_failed = true;
+                service
+                    .scheduler_config_failed(state.event_bus.as_ref())
+                    .await;
+                continue;
+            };
             let now = tokio::time::Instant::now();
             let changed = last_peek != Some(peek);
-            if !changed {
+            if !changed && !config_failed {
                 if idle {
                     continue;
                 }
@@ -383,15 +429,20 @@ pub fn spawn_backup_scheduler(
                     continue;
                 }
             }
-            let resolved = match relvo_panel_core::routes::backup::resolve_scheduler(&state).await {
-                Ok(resolved) => resolved,
-                Err(err) => {
-                    tracing::warn!(error = %err, "backup config resolve failed");
-                    continue;
-                }
+            let Ok(resolved) = relvo_panel_core::routes::backup::resolve_scheduler(&state).await
+            else {
+                config_failed = true;
+                service
+                    .scheduler_config_failed(state.event_bus.as_ref())
+                    .await;
+                continue;
             };
             // Only a successful resolve advances the peek cache,
             // so a failed resolve retries on the next tick.
+            if config_failed {
+                service.scheduler_config_recovered();
+                config_failed = false;
+            }
             last_peek = Some(peek);
             let Some(resolved) = resolved else {
                 idle = true;
@@ -429,10 +480,11 @@ pub fn spawn_backup_scheduler(
                 resolved.tg,
                 resolved.s3,
                 resolved.webdav,
-            );
-            if let Err(err) = scheduler.run_once(&resolved.passphrase).await {
-                tracing::warn!(error = %err, "scheduled backup failed");
-            }
+            )
+            .with_alerts(state.event_bus.clone());
+            // run_once records the redacted status and alerts for both local
+            // export errors and failed destinations in a successful export.
+            let _ = scheduler.run_once(&resolved.passphrase).await;
         }
     })
 }
@@ -611,17 +663,119 @@ mod tests {
     /// is `Notifier::new`).
     #[tokio::test]
     async fn alert_subscriber_dispatches_quota_alert_to_webhook() {
-        check_webhook_delivery(false).await;
+        check_webhook_delivery(false, "quota_alert").await;
     }
 
     #[tokio::test]
     async fn alert_subscriber_keeps_webhook_when_runtime_telegram_token_is_missing() {
-        check_webhook_delivery(true).await;
+        check_webhook_delivery(true, "quota_alert").await;
     }
 
-    async fn check_webhook_delivery(enable_telegram: bool) {
+    #[tokio::test]
+    async fn alert_subscriber_dispatches_backup_failure_to_webhook() {
+        check_webhook_delivery(false, "scheduled_backup_failed").await;
+    }
+
+    #[tokio::test]
+    async fn alert_subscriber_dispatches_extension_to_webhook() {
+        check_webhook_delivery(false, "example.event").await;
+    }
+
+    #[tokio::test]
+    async fn alert_subscriber_sends_repeated_node_evaluations_only_once() {
+        check_webhook_delivery(false, "node_quota_alert").await;
+    }
+
+    #[tokio::test]
+    async fn alert_subscriber_keeps_successful_delivery_when_another_channel_fails() {
+        check_webhook_delivery(true, "node_quota_alert").await;
+    }
+
+    fn example_alert(event: &PanelEvent) -> Option<AlertEvent> {
+        (event.event_type == "example.event").then(|| AlertEvent {
+            event_type: event.event_type.clone(),
+            title: "Example".into(),
+            message: "Example event".into(),
+            occurred_at_unix: event.occurred_at_unix,
+        })
+    }
+
+    async fn receive_alerts(
+        listener: tokio::net::TcpListener,
+        captured_srv: Arc<StdMutex<Vec<String>>>,
+    ) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let captured = captured_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 8192];
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
+                {
+                    captured
+                        .lock()
+                        .expect("captured lock")
+                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+                    .await;
+            });
+        }
+    }
+
+    async fn publish_webhook_events(state: &relvo_panel_core::state::AppState, event: &str) {
+        let quota = event == "node_quota_alert";
+        let notification = PanelEvent {
+            event_id: uuid::Uuid::new_v4(),
+            event_type: event.to_owned(),
+            actor_id: None,
+            payload: if quota {
+                serde_json::json!({
+                    "node_id": uuid::Uuid::new_v4(),
+                    "action": "alert",
+                    "counted_quota_bytes": "101",
+                    "monthly_traffic_limit_bytes": 100,
+                    "period_end_unix": 1_701_388_800
+                })
+            } else if event == "scheduled_backup_failed" {
+                serde_json::json!({"stage":"delivery","sink":"s3"})
+            } else {
+                serde_json::json!({
+                    "route_id": uuid::Uuid::new_v4(),
+                    "traffic_alert_pct": 80,
+                    "traffic_used_bytes": 42,
+                    "traffic_limit_bytes": 50
+                })
+            },
+            occurred_at_unix: 1_700_000_000,
+        };
+        state
+            .event_bus
+            .publish(notification.clone())
+            .await
+            .expect("publish");
+        if quota {
+            // A fresh event ID and timestamp are assigned on every sweep. Wait
+            // for a following delivery so the second event is definitely handled.
+            let mut repeat = notification;
+            repeat.event_id = uuid::Uuid::new_v4();
+            repeat.occurred_at_unix += 60;
+            state
+                .event_bus
+                .publish(repeat.clone())
+                .await
+                .expect("repeat");
+            repeat.event_id = uuid::Uuid::new_v4();
+            repeat.event_type = "example.event".into();
+            state.event_bus.publish(repeat).await.expect("sentinel");
+        }
+    }
+
+    async fn check_webhook_delivery(enable_telegram: bool, event: &str) {
         use relvo_panel_core::security::entities::security_setting;
-        use relvo_panel_core::traits::PanelEvent;
         use sea_orm::{ActiveModelTrait as _, EntityTrait as _, Set};
         #[expect(deprecated, reason = "Relvo selects the ring provider for musl builds")]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -635,29 +789,7 @@ mod tests {
             .expect("bind fake webhook");
         let addr = listener.local_addr().expect("addr");
         let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let captured_srv = captured.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    return;
-                };
-                let captured = captured_srv.clone();
-                tokio::spawn(async move {
-                    let mut buf = vec![0_u8; 8192];
-                    if let Ok(Ok(n)) =
-                        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
-                    {
-                        captured
-                            .lock()
-                            .expect("captured lock")
-                            .push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                    }
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
-                        .await;
-                });
-            }
-        });
+        let server = tokio::spawn(receive_alerts(listener, captured.clone()));
         let db_url = format!("sqlite://{}?mode=rwc", dir.join("panel.db").display());
         let assembled = assemble(&db_url, "", "", &[], &secret_dir)
             .await
@@ -678,31 +810,33 @@ mod tests {
         active.alert_webhook_enabled = Set(true);
         active.alert_webhook_url = Set(Some(format!("http://{addr}/hook")));
         active.update(&state.db).await.expect("enable webhook");
-        let handle =
-            spawn_alert_subscriber_with(state.clone(), None, None, |mut config: AlertConfig| {
+        let handle = spawn_alert_subscriber_with(
+            state.clone(),
+            None,
+            None,
+            |mut config: AlertConfig| {
                 config.allow_loopback_http = true;
                 Notifier::new(config)
-            });
-        state
-            .event_bus
-            .publish(PanelEvent {
-                event_id: uuid::Uuid::new_v4(),
-                event_type: "quota_alert".to_owned(),
-                actor_id: None,
-                payload: serde_json::json!({"route_id": "r-1", "traffic_used_bytes": 42}),
-                occurred_at_unix: 1_700_000_000,
-            })
-            .await
-            .expect("publish");
+            },
+            example_alert,
+        );
+        publish_webhook_events(&state, event).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
             let hit = captured.lock().expect("captured lock").clone();
-            if hit.iter().any(|b| b.contains("quota_alert")) {
+            let last = if event == "node_quota_alert" {
+                "example.event"
+            } else {
+                event
+            };
+            if hit.iter().any(|b| b.contains(last)) {
+                assert_eq!(hit.iter().filter(|b| b.contains(event)).count(), 1);
+                assert!(hit.iter().all(|b| !b.contains("period_end_unix")));
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "webhook never received quota_alert"
+                "webhook never received {event}"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }

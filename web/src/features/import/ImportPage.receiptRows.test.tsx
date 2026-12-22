@@ -68,7 +68,7 @@ function wireReply(mode: BatchMode, indices: readonly number[] = [1, 0]): BatchR
       : {
         index, ok: false, error: {
           code: 'VALIDATION_FAILED', message: 'synthetic-private-error',
-          params: { field: 'synthetic-private-field' }, request_id: 'synthetic-private-request',
+          details: { field: 'synthetic-private-field' }, request_id: 'synthetic-private-request',
         },
       }),
   };
@@ -235,7 +235,7 @@ describe('original preview row labels in import receipts', () => {
       Object.assign(d.report.items[1], { ok: 'true' });
     } },
     { name: 'accepted report with a contradictory error', change: (d) => {
-      d.report.items[1].error = { code: 'VALIDATION_FAILED', message: 'synthetic-private-error', params: {} };
+      d.report.items[1].error = { code: 'VALIDATION_FAILED', message: 'synthetic-private-error', request_id: 'r2', details: {} };
     } },
     { name: 'missing accepted ref', change: (d) => { delete d.report.items[1].external_ref; } },
     { name: 'mismatched accepted ref', change: (d) => { d.items[0].external_ref = refFor(0); } },

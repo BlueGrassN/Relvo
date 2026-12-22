@@ -28,20 +28,6 @@ fn buckets_for(config: &TcpConfig) -> Arc<RateBuckets> {
     })
 }
 
-/// Direct UDP looks up the current route for every datagram. Keep its
-/// unmetered batch path when neither direction has a limit. Use the staged
-/// config, since the reused pair still holds the previous generation's rates.
-pub(super) fn udp_pair(active: &Active) -> Option<Arc<RateBuckets>> {
-    let config = &active.rule.tcp;
-    if config.rate_buckets.is_none()
-        && config.rate_up_bytes_per_sec == 0
-        && config.rate_down_bytes_per_sec == 0
-    {
-        return None;
-    }
-    active.rates.clone()
-}
-
 /// Arc ownership is derived from the rule's source, not from pointer
 /// identity against a preset. Never hand a caller-owned pair to the retuner.
 pub(super) fn managed_pair(active: &Active) -> Option<&Arc<RateBuckets>> {
@@ -75,9 +61,11 @@ impl RateUpdate {
 pub(super) fn stage(
     previous: Option<&Arc<RateBuckets>>,
     config: &TcpConfig,
+    policy: Option<&Arc<dyn crate::guard::FlowPolicy>>,
 ) -> (Option<Arc<RateBuckets>>, Option<RateUpdate>) {
     if config.rate_buckets.is_none()
         && let Some(pair) = previous
+        && pair.upload.uses(policy)
     {
         return (
             Some(pair.clone()),
@@ -87,6 +75,21 @@ pub(super) fn stage(
                 download_bps: config.rate_down_bytes_per_sec,
                 burst_bytes: config.rate_burst_bytes,
             }),
+        );
+    }
+    if let Some(policy) = policy {
+        let bucket = |rate, upload| {
+            Arc::new(
+                crate::ratelimit::AtomicTokenBucket::new(rate, config.rate_burst_bytes)
+                    .with_policy(policy.clone(), upload),
+            )
+        };
+        return (
+            Some(Arc::new(RateBuckets {
+                upload: bucket(config.rate_up_bytes_per_sec, true),
+                download: bucket(config.rate_down_bytes_per_sec, false),
+            })),
+            None,
         );
     }
     (Some(buckets_for(config)), None)
@@ -109,7 +112,7 @@ mod tests {
             rate_down_bytes_per_sec: 500,
             ..TcpConfig::default()
         };
-        let (reused, pending) = stage(Some(&buckets), &second);
+        let (reused, pending) = stage(Some(&buckets), &second, None);
         let reused = reused.unwrap();
         assert!(Arc::ptr_eq(&buckets, &reused));
         assert!(Arc::ptr_eq(&buckets.upload, &reused.upload));
@@ -124,7 +127,7 @@ mod tests {
     #[test]
     fn first_limit_and_later_updates_reach_the_initially_unlimited_pair() {
         let unlimited = TcpConfig::default();
-        let (pair, pending) = stage(None, &unlimited);
+        let (pair, pending) = stage(None, &unlimited, None);
         let live = pair.unwrap();
         assert!(pending.is_none());
         assert!(live.upload.is_unlimited() && live.download.is_unlimited());
@@ -135,7 +138,7 @@ mod tests {
         };
         for config in [&limited, &unlimited, &limited] {
             let before = live.upload.burst_bytes();
-            let (next, change) = stage(Some(&live), config);
+            let (next, change) = stage(Some(&live), config, None);
             assert!(Arc::ptr_eq(&live, &next.unwrap()));
             assert_ne!(live.upload.rate_for_test(), config.rate_up_bytes_per_sec);
             assert_eq!(live.upload.burst_bytes(), before);

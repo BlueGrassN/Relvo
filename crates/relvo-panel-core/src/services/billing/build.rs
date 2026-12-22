@@ -22,6 +22,7 @@ use crate::dto::enums::BucketType;
 use crate::error::{ApiError, ErrorCode};
 use crate::services::rate_calculator::{MultiplierMode, billed_for_delta_i64, counted_node_bytes};
 use crate::services::rollup::buckets::{local_bucket_start, utc_bucket_start};
+use crate::services::rollup::prune::RollupWindow;
 use crate::services::rollup::store::{NodeRollupAgg, RouteRollupAgg};
 use crate::traits::PanelEvent;
 
@@ -42,8 +43,12 @@ pub(crate) type DeferredDup = (usize, i64, u32);
 pub(crate) type DeferredDups = HashMap<BatchKey, Vec<DeferredDup>>;
 
 pub(crate) struct CalcDelta {
+    pub(super) record_id: Option<Uuid>,
     pub(crate) row: DeltaRow,
     pub(crate) counted: i64,
+    pub(super) node_direction: crate::dto::enums::NodeBillingDirection,
+    pub(super) rate_from: i64,
+    pub(super) direction: crate::services::rate_calculator::BillingDirection,
     pub(crate) period_hour_unix: i64,
 }
 
@@ -130,6 +135,7 @@ pub(super) fn calc_candidate(
     let mut quarantined = Vec::new();
     let mut previous = None;
     let mut hour = Hour::default();
+    let mut price_start = 0;
     for delta in &candidate.samples {
         if let Some(item) = routes.quarantine(&candidate.batch, delta)? {
             quarantined.push(item);
@@ -144,9 +150,18 @@ pub(super) fn calc_candidate(
             previous = Some(key);
             hour = Hour::default();
         }
-        let route = routes.rates(&delta.route_id)?;
+        let period = routes.period(&delta.route_id, delta.period_hour_unix)?;
+        if price_start != period.start {
+            price_start = period.start;
+            // A route price cut never resets the node's independent NIC maximum.
+            hour.incoming = 0;
+            hour.outgoing = 0;
+            hour.billed = 0;
+        }
+        let route = period.terms;
         let (billed_i64, counted_i64) = hour.increment(delta, route, node)?;
         out.push(CalcDelta {
+            record_id: None,
             row: DeltaRow {
                 node_id: candidate.batch.node_id,
                 seq_id: candidate.batch.seq_id,
@@ -164,6 +179,9 @@ pub(super) fn calc_candidate(
                 billed_bytes: billed_i64,
             },
             counted: counted_i64,
+            node_direction: node.billing_direction,
+            rate_from: period.start,
+            direction: route.billing_direction,
             period_hour_unix: delta.period_hour_unix,
         });
     }
@@ -203,23 +221,29 @@ pub(super) fn calc_candidate(
     })
 }
 
+pub(super) type Buckets<T> = HashMap<(Uuid, &'static str, DateTime<Utc>), T>;
+
 fn build_rollups(
     accepted: &[Accepted],
     routes: &Ledger,
     nodes: &HashMap<Uuid, NodeMeta>,
-) -> Result<(Vec<RouteRollupAgg>, Vec<NodeRollupAgg>), ApiError> {
-    let mut route_aggs: HashMap<(Uuid, String, DateTime<Utc>), RouteRollupAgg> = HashMap::new();
-    let mut node_aggs: HashMap<(Uuid, String, DateTime<Utc>), NodeRollupAgg> = HashMap::new();
+) -> Result<(Buckets<RouteRollupAgg>, Buckets<NodeRollupAgg>), ApiError> {
+    let window = RollupWindow::at(routes.now);
+    let mut route_aggs: Buckets<RouteRollupAgg> = HashMap::new();
+    let mut node_aggs: Buckets<NodeRollupAgg> = HashMap::new();
     for acc in accepted {
         let node = nodes
             .get(&acc.node_id)
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound, "reporting node not found"))?;
         for delta in &acc.deltas {
             // Node track: every leg (incl. diag wire bytes).
-            for bucket in [BucketType::Hour, BucketType::Day] {
+            for bucket in [BucketType::Minute, BucketType::Hour, BucketType::Day] {
                 let start = local_bucket_start(delta.period_hour_unix, bucket, node.tz)?;
-                let key = (acc.node_id, bucket_str(bucket).to_owned(), start);
-                let agg = node_aggs.entry(key).or_insert(NodeRollupAgg {
+                if !window.keeps(bucket, start) {
+                    continue;
+                }
+                let key = (acc.node_id, bucket_str(bucket), start);
+                let agg = node_aggs.entry(key).or_insert_with(|| NodeRollupAgg {
                     node_id: acc.node_id,
                     bucket_type: bucket_str(bucket).to_owned(),
                     bucket_start: start,
@@ -235,8 +259,11 @@ fn build_rollups(
             if delta.row.leg_role == "ingress" && routes.live.contains_key(&delta.row.route_id) {
                 for bucket in [BucketType::Minute, BucketType::Hour, BucketType::Day] {
                     let start = utc_bucket_start(delta.period_hour_unix, bucket)?;
-                    let key = (delta.row.route_id, bucket_str(bucket).to_owned(), start);
-                    let agg = route_aggs.entry(key).or_insert(RouteRollupAgg {
+                    if !window.keeps(bucket, start) {
+                        continue;
+                    }
+                    let key = (delta.row.route_id, bucket_str(bucket), start);
+                    let agg = route_aggs.entry(key).or_insert_with(|| RouteRollupAgg {
                         route_id: delta.row.route_id,
                         bucket_type: bucket_str(bucket).to_owned(),
                         bucket_start: start,
@@ -258,10 +285,7 @@ fn build_rollups(
             }
         }
     }
-    Ok((
-        route_aggs.into_values().collect(),
-        node_aggs.into_values().collect(),
-    ))
+    Ok((route_aggs, node_aggs))
 }
 
 /// Per-candidate overflow precheck (transactional merge into the
@@ -269,46 +293,33 @@ fn build_rollups(
 /// rejects only this candidate, leaving sibling batches untouched.
 /// Maps are only replaced on success.
 pub(super) fn try_accept_candidate(
-    acc: &Accepted,
+    accepted: &[Accepted],
     routes: &Ledger,
     nodes: &HashMap<Uuid, NodeMeta>,
     billed_running: &mut HashMap<RouteCounter, i64>,
-    route_map: &mut HashMap<(Uuid, String, DateTime<Utc>), RouteRollupAgg>,
-    node_map: &mut HashMap<(Uuid, String, DateTime<Utc>), NodeRollupAgg>,
+    route_map: &mut Buckets<RouteRollupAgg>,
+    node_map: &mut Buckets<NodeRollupAgg>,
 ) -> Result<(), ApiError> {
-    let (route_aggs, node_aggs) = build_rollups(std::slice::from_ref(acc), routes, nodes)?;
-    let mut route_map2 = route_map.clone();
-    for agg in route_aggs {
-        let key = (agg.route_id, agg.bucket_type.clone(), agg.bucket_start);
-        match route_map2.get_mut(&key) {
-            Some(existing) => {
-                add_checked(&mut existing.raw_in_bytes, agg.raw_in_bytes)?;
-                add_checked(&mut existing.raw_out_bytes, agg.raw_out_bytes)?;
-                add_checked(&mut existing.wire_bytes, agg.wire_bytes)?;
-                add_checked(&mut existing.billed_bytes, agg.billed_bytes)?;
-            }
-            None => {
-                route_map2.insert(key, agg);
-            }
+    let (mut route_aggs, mut node_aggs) = build_rollups(accepted, routes, nodes)?;
+    // Stage only touched keys. No sibling's totals change if a later key
+    // overflows, and an unrelated large microbatch need not be copied.
+    for (key, agg) in &mut route_aggs {
+        if let Some(old) = route_map.get(key) {
+            add_checked(&mut agg.raw_in_bytes, old.raw_in_bytes)?;
+            add_checked(&mut agg.raw_out_bytes, old.raw_out_bytes)?;
+            add_checked(&mut agg.wire_bytes, old.wire_bytes)?;
+            add_checked(&mut agg.billed_bytes, old.billed_bytes)?;
         }
     }
-    let mut node_map2 = node_map.clone();
-    for agg in node_aggs {
-        let key = (agg.node_id, agg.bucket_type.clone(), agg.bucket_start);
-        match node_map2.get_mut(&key) {
-            Some(existing) => {
-                add_checked(&mut existing.nic_rx_bytes, agg.nic_rx_bytes)?;
-                add_checked(&mut existing.nic_tx_bytes, agg.nic_tx_bytes)?;
-                add_checked(&mut existing.counted_quota_bytes, agg.counted_quota_bytes)?;
-            }
-            None => {
-                node_map2.insert(key, agg);
-            }
+    for (key, agg) in &mut node_aggs {
+        if let Some(old) = node_map.get(key) {
+            add_checked(&mut agg.nic_rx_bytes, old.nic_rx_bytes)?;
+            add_checked(&mut agg.nic_tx_bytes, old.nic_tx_bytes)?;
+            add_checked(&mut agg.counted_quota_bytes, old.counted_quota_bytes)?;
         }
     }
-    let mut billed2 = billed_running.clone();
     let mut local_billed: HashMap<RouteCounter, i64> = HashMap::new();
-    for delta in &acc.deltas {
+    for delta in accepted.iter().flat_map(|a| &a.deltas) {
         if delta.row.leg_role == "ingress" && delta.row.billed_bytes > 0 {
             super::history::check_pending_reset(
                 routes,
@@ -324,22 +335,29 @@ pub(super) fn try_accept_candidate(
                 .ok_or_else(|| validation("route billed sum overflow"))?;
         }
     }
-    for (&key, local) in &local_billed {
+    for (&key, local) in &mut local_billed {
         let (id, end) = key;
         let used = match end {
             Some(end) => routes.periods.used((id, end))?,
             None => routes.live.get(&id).map_or(0, |m| m.traffic_used),
         };
-        let running = billed2.get(&key).copied().unwrap_or(0);
+        let running = billed_running.get(&key).copied().unwrap_or(0);
         used.checked_add(running)
             .and_then(|v| v.checked_add(*local))
             .ok_or_else(|| validation("traffic_used overflow"))?;
-        let entry = billed2.entry(key).or_insert(0);
-        *entry += *local;
+        add_checked(local, running)?;
     }
-    *route_map = route_map2;
-    *node_map = node_map2;
-    *billed_running = billed2;
+    if route_map.is_empty() {
+        *route_map = route_aggs;
+    } else {
+        route_map.extend(route_aggs);
+    }
+    if node_map.is_empty() {
+        *node_map = node_aggs;
+    } else {
+        node_map.extend(node_aggs);
+    }
+    billed_running.extend(local_billed);
     Ok(())
 }
 
@@ -364,6 +382,7 @@ pub(crate) fn resolve_deferred_dups(
                     accepted_items: *item_count,
                     accelerated_rule_ids: Vec::new(),
                     quota_near_limit: false,
+                    remaining_bytes: None,
                 })
             } else {
                 match &outcomes[primary_idx] {

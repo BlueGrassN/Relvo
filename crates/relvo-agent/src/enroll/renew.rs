@@ -7,21 +7,23 @@
 //! dialer, tunnel factory, supervisor) picks the new cert up on its
 //! next dial without re-assembly. The signing key never rotates.
 //!
-//! Safety order in [`apply_response`] is strict: validate the
-//! response certificate (assigned-node SAN, SPKI == enrolled
-//! pubkey, CA bundle parses — the exact `build_identity` checks
-//! enrollment uses) BEFORE persisting, persist (0600) BEFORE the
-//! in-memory swap, and retain the old certificate on any failure
-//! (never swap-then-validate).
+//! [`apply_response`] checks the enrolled key and node, both leaf
+//! usages, issuer continuity and validity before writing either
+//! file. Only a successful persist publishes a new identity.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use relvo_crypto::ed25519::private_key_to_pem;
 use relvo_proto::v1::control_envelope::Payload;
 use relvo_proto::v1::{CertRenewResponse, ControlEnvelope};
 
-use super::{EnrollError, EnrolledIdentity, PersistedIdentity, build_identity, persist_identity};
+use rustls::client::{WebPkiServerVerifier, danger::ServerCertVerifier};
+use rustls::pki_types::{ServerName, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+
+use super::{EnrollError, EnrolledIdentity, PersistedIdentity, build_identity, persist};
 use crate::config::AgentConfig;
 
 /// Renewal threshold mirrored from panel-core
@@ -88,35 +90,87 @@ pub fn renewal_envelope(
     }
 }
 
+/// Renewal can add a new root only during the dual-root overlap. The
+/// active root comes first in the panel's bundle. Verify the new leaf
+/// against that issuer in both of its actual transport roles.
+fn validate_rotation(
+    current: &EnrolledIdentity,
+    next: &EnrolledIdentity,
+) -> Result<(), RenewError> {
+    let invalid = |_| RenewError::InvalidResponse;
+    if next.serial_hex() == current.serial_hex()
+        || next.expires_at_unix() <= current.expires_at_unix()
+    {
+        return Err(RenewError::InvalidResponse);
+    }
+    let previous =
+        relvo_crypto::provisioned::ca_roots(&current.ca_bundle_pem()).map_err(invalid)?;
+    let roots = relvo_crypto::provisioned::ca_roots(&next.ca_bundle_pem()).map_err(invalid)?;
+    if roots.len() > 2 || !roots.roots.contains(&previous.roots[0]) {
+        return Err(RenewError::InvalidResponse);
+    }
+    validate_issuer(next, roots)
+}
+
+#[expect(
+    deprecated,
+    reason = "Use the same ring provider as enrollment and private TLS"
+)]
+fn validate_issuer(
+    next: &EnrolledIdentity,
+    mut roots: rustls::RootCertStore,
+) -> Result<(), RenewError> {
+    roots.roots.truncate(1);
+    let roots = Arc::new(roots);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
+        .build()
+        .map_err(|_| RenewError::InvalidResponse)?;
+    let client = WebPkiClientVerifier::builder_with_provider(roots, provider)
+        .build()
+        .map_err(|_| RenewError::InvalidResponse)?;
+    let name = ServerName::try_from(relvo_crypto::ca::node_dns_name(*next.node_id.as_bytes()))
+        .map_err(|_| RenewError::InvalidResponse)?;
+    let now = UnixTime::now();
+    let der = next.certificate_der();
+    server
+        .verify_server_cert(&der, &[], &name, &[], now)
+        .map_err(|_| RenewError::InvalidResponse)?;
+    client
+        .verify_client_cert(&der, &[], now)
+        .map_err(|_| RenewError::InvalidResponse)?;
+    Ok(())
+}
+
 /// Validate → persist → swap a panel `CertRenewResponse` into the
 /// live identity. `config`/`base` locate the state directory for
 /// the 0600 persist (same resolution as enrollment).
 ///
-/// The response's `expires_at_unix` is advisory: the cached
-/// expiry always comes from the validated certificate's own
-/// `not_after`. An empty `ca_bundle_pem` means "CA unchanged"
-/// and reuses the current bundle; a non-empty bundle replaces
-/// it (both forms are validated by `build_identity`).
+/// Use the verified certificate's own expiry. The current protocol
+/// delivers the complete trust bundle on every renewal.
 pub fn apply_response(
     identity: &EnrolledIdentity,
     resp: &CertRenewResponse,
     config: &AgentConfig,
     base: &Path,
 ) -> Result<(), RenewError> {
-    if resp.cert_pem.trim().is_empty() {
+    let _guard = identity
+        .renewal
+        .lock()
+        .map_err(|_| RenewError::InvalidResponse)?;
+    if resp.cert_pem.trim().is_empty()
+        || resp.ca_bundle_pem.trim().is_empty()
+        || resp.cert_pem.len() as u64 > persist::MAX_CERT_BYTES
+        || resp.ca_bundle_pem.len() as u64 > persist::MAX_CERT_BYTES
+    {
         return Err(RenewError::InvalidResponse);
     }
     let key_pem =
         private_key_to_pem(&identity.signing_key).map_err(|_| RenewError::InvalidResponse)?;
-    let ca_bundle_pem = if resp.ca_bundle_pem.trim().is_empty() {
-        identity.ca_bundle_pem().as_str().to_owned()
-    } else {
-        resp.ca_bundle_pem.clone()
-    };
     let candidate = PersistedIdentity {
         node_id: identity.node_id,
         cert_pem: resp.cert_pem.clone(),
-        ca_bundle_pem,
+        ca_bundle_pem: resp.ca_bundle_pem.clone(),
         agent_endpoints: identity.agent_endpoints.clone(),
         expires_at: None,
     };
@@ -125,7 +179,54 @@ pub fn apply_response(
     // BEFORE anything is persisted or swapped.
     let validated = build_identity(&candidate, &identity.signing_key, key_pem.as_str())
         .map_err(|_| RenewError::InvalidResponse)?;
-    persist_identity(config, base, &candidate, key_pem.as_bytes())?;
+    validate_rotation(identity, &validated)?;
+    // Never rewrite the signing key, node ID or independently updated
+    // control endpoints. The expanded trust bundle still accepts the
+    // previous issuer if a restart lands between the two atomic writes.
+    let old_bundle = identity.ca_bundle_pem();
+    let ca = config.identity.ca_path(base);
+    let cert = config.identity.cert_path(base);
+    let changed = old_bundle.as_str() != candidate.ca_bundle_pem;
+    if changed {
+        persist::write_secret_file(&ca, candidate.ca_bundle_pem.as_bytes())?;
+    }
+    if let Err(error) = persist::write_secret_file(&cert, candidate.cert_pem.as_bytes()) {
+        if changed {
+            persist::write_secret_file(&ca, old_bundle.as_bytes())?;
+        }
+        return Err(error.into());
+    }
     identity.swap_cert_from(&validated);
+    Ok(())
+}
+
+/// A panel-signed trust update may add or remove a secondary root. It
+/// cannot replace the issuer of a live leaf without a validated renewal.
+pub(crate) fn apply_trust(
+    identity: &EnrolledIdentity,
+    bundle: &str,
+    config: &AgentConfig,
+    base: &Path,
+) -> Result<(), RenewError> {
+    let _lock = identity
+        .renewal
+        .lock()
+        .map_err(|_| RenewError::InvalidResponse)?;
+    if bundle.len() as u64 > persist::MAX_CERT_BYTES {
+        return Err(RenewError::InvalidResponse);
+    }
+    let roots =
+        relvo_crypto::provisioned::ca_roots(bundle).map_err(|_| RenewError::InvalidResponse)?;
+    let known = relvo_crypto::provisioned::ca_roots(&identity.ca_bundle_pem())
+        .map_err(|_| RenewError::InvalidResponse)?;
+    if roots.len() > 2
+        || roots.roots[0] != known.roots[0]
+        || (roots.len() == 2 && roots.roots[0] == roots.roots[1])
+    {
+        return Err(RenewError::InvalidResponse);
+    }
+    validate_issuer(identity, roots)?;
+    persist::write_secret_file(&config.identity.ca_path(base), bundle.as_bytes())?;
+    identity.swap_trust(bundle.to_owned());
     Ok(())
 }

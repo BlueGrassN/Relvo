@@ -68,10 +68,36 @@ pub(crate) async fn affected_nodes<C: ConnectionTrait>(
             push(m.node_id, &mut ids);
         }
     }
-    for hop in &input.hops {
-        push(hop.node_id, &mut ids);
-    }
+    extend_members(conn, &input.hops, &mut ids).await?;
     Ok(ids)
+}
+
+pub(crate) async fn extend_members<C: ConnectionTrait>(
+    conn: &C,
+    hops: &[crate::dto::HopDto],
+    ids: &mut Vec<Uuid>,
+) -> Result<(), ApiError> {
+    let mut seen: HashSet<_> = ids.iter().copied().collect();
+    let mut groups = HashSet::new();
+    for hop in hops {
+        if let Some(group) = hop.group_id() {
+            groups.insert(group);
+        } else if hop.selection.is_none() && !hop.node_id.is_nil() && seen.insert(hop.node_id) {
+            ids.push(hop.node_id);
+        }
+    }
+    if !groups.is_empty() {
+        for member in node_group_member::Entity::find()
+            .filter(node_group_member::Column::GroupId.is_in(groups))
+            .all(conn)
+            .await?
+        {
+            if seen.insert(member.node_id) {
+                ids.push(member.node_id);
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) async fn bump_nodes<C: ConnectionTrait>(
@@ -97,6 +123,14 @@ pub(crate) fn active_from_input(
     input: &RouteInput,
     id: Uuid,
 ) -> Result<route::ActiveModel, ApiError> {
+    let mut guard = persisted_guard(
+        &input.guard,
+        &input.trusted_proxies,
+        &input.rate_limit,
+        input.listen_port_start,
+        input.listen_port_end,
+    );
+    guard.shared_egress_group = input.shared_egress_group;
     Ok(route::ActiveModel {
         id: Set(id),
         workspace_id: Set(input.workspace_id),
@@ -142,13 +176,7 @@ pub(crate) fn active_from_input(
         outbound_proxy_protocol: Set(crate::services::quota::model::enum_str(
             &input.outbound_proxy_protocol,
         )?),
-        guard_policy_json: Set(persisted_guard(
-            &input.guard,
-            &input.trusted_proxies,
-            &input.rate_limit,
-            input.listen_port_start,
-            input.listen_port_end,
-        )),
+        guard_policy_json: Set(guard),
         multiplier_override_bps: Set(input.multiplier_override_bps),
         traffic_limit_bytes: Set(input.traffic_limit_bytes),
         traffic_used_bytes: Set(0),
@@ -185,9 +213,7 @@ pub(super) async fn create_one<C: ConnectionTrait>(
         .map_err(map_db)?;
     let affected = affected_nodes(conn, input).await?;
     bump_nodes(conn, &affected).await?;
-    if !input.hops.is_empty() {
-        crate::services::billing::meta::ensure_billable(conn, &[id]).await?;
-    }
+    crate::services::billing::meta::ensure_billable(conn, &[id]).await?;
     insert_status_rows(conn, id, &affected).await?;
     Ok(model)
 }
@@ -203,7 +229,9 @@ pub(crate) async fn insert_status_rows<C: ConnectionTrait>(
             node_id: Set(*node_id),
             state: Set("pending".to_owned()),
             last_error: Set(String::new()),
+            reported_version: Set(0),
             applied_version: Set(0),
+            actual_listen_port: Set(None),
             updated_at: Set(Utc::now()),
         }
         .insert(conn)

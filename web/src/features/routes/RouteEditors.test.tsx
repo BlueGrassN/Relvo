@@ -23,7 +23,8 @@ it('offers only certificate-based manual hops and enrolled nodes', () => {
   );
   expect(html).toContain('value="tls" selected=""');
   expect(html).toContain('value="wss"');
-  expect(html).not.toMatch(/value="(?:raw|cdn_wss)"|hop-0-cred|Pending/);
+  expect(html).toContain('value="cdn_wss"');
+  expect(html).not.toMatch(/value="raw"|hop-0-cred|Pending/);
   expect(html).toContain(local.name);
   expect(html).toContain(routes.hops.viaEndpointHint);
   expect(html).toContain(routes.hops.serverNameHint);

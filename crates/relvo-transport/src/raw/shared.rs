@@ -248,8 +248,8 @@ impl SharedStream {
 async fn shutdown_stream(stream: Option<SessionStream>) -> Result<(), TransportError> {
     match stream {
         None => Ok(()),
-        Some(SessionStream::Plain(mut stream, _)) => {
-            tokio::time::timeout(Duration::from_secs(1), stream.shutdown())
+        Some(mut stream @ (SessionStream::Plain(..) | SessionStream::Private(..))) => {
+            tokio::time::timeout(Duration::from_secs(1), stream.io().shutdown())
                 .await
                 .map_err(|_| TransportError::Timeout)??;
             Ok(())
@@ -315,6 +315,12 @@ impl TunnelSession for OneStreamSession {
 
     fn peer_node_id(&self) -> Option<Uuid> {
         self.shared.lock().peer_node_id
+    }
+
+    async fn return_valid(&self) -> bool {
+        let state = self.shared.lock();
+        matches!(state.close, CloseState::Open)
+            && matches!(state.stream.as_ref(), Some(SessionStream::Private(stream, Some(_))) if stream.return_valid())
     }
 
     fn is_multiplexed(&self) -> bool {

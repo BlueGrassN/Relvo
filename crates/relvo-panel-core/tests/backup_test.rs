@@ -338,7 +338,7 @@ async fn backup_pusher_request_construction() {
     let hash = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"; // sha256("hello")
     let amz_date = "20150830T123600Z";
     let canonical = format!(
-        "PUT\n/backups/test.rvbk\n\nhost:mybucket.s3.example.com\nx-amz-content-sha256:{hash}\nx-amz-date:{amz_date}\nhost;x-amz-content-sha256;x-amz-date\n{hash}"
+        "PUT\n/backups/test.rvbk\n\nhost:mybucket.s3.example.com\nx-amz-content-sha256:{hash}\nx-amz-date:{amz_date}\n\nhost;x-amz-content-sha256;x-amz-date\n{hash}"
     );
     assert_eq!(
         s3::canonical_request(
@@ -367,6 +367,12 @@ async fn backup_pusher_request_construction() {
     };
     let sig_key = sign(&sign(&sign(&k_date, b"us-east-1"), b"s3"), b"aws4_request");
     let signature = hmac_hex(&sig_key, sts.as_bytes());
+    // Independent libcurl SigV4 PUT with these fixed example inputs.
+    // In particular, CanonicalHeaders ends with LF before the separator.
+    assert_eq!(
+        signature,
+        "6c038cd56b5ebbaaf46d68ef267effe2258be302f7f64843440dd44f0c323df7"
+    );
     let expected = format!(
         "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={signature}"
     );
@@ -690,7 +696,7 @@ async fn backup_garbage_database_rejected() {
     use relvo_panel_core::services::ca::storage;
     let fx = fixture(None).await;
     let master = storage::load_or_create_master_key(&fx.secret_dir).expect("master");
-    let metadata = b"relvo-backup-v1|epoch-garbage-1".to_vec();
+    let metadata = b"relvo-backup-v2|epoch-garbage-1".to_vec();
     let root_ca = relvo_crypto::ca::RootCa::generate("Relvo Panel Root CA", chrono::Utc::now())
         .expect("root ca");
     let wrap = |der: &[u8]| {
@@ -702,7 +708,7 @@ async fn backup_garbage_database_rejected() {
     let rvca_panel = wrap(&panel_der);
     let garbage = b"this is not a sqlite database file, definitely garbage bytes........".to_vec();
     let manifest = serde_json::json!({
-        "format": 1,
+        "format": 2,
         "created_at_unix": 1_700_000_000,
         "cluster_epoch": "epoch-garbage-1",
         "system_meta_epoch": null,
@@ -715,12 +721,13 @@ async fn backup_garbage_database_rejected() {
         out.extend_from_slice(&u32::try_from(data.len()).expect("len fits").to_be_bytes());
         out.extend_from_slice(data);
     };
-    let mut container = b"RVOL1\n".to_vec();
+    let mut container = b"RVOL2\n".to_vec();
     lp(&mut container, &manifest_json);
     lp(&mut container, &garbage);
     lp(&mut container, &rvca_root);
     lp(&mut container, &rvca_panel);
     lp(&mut container, root_ca.certificate_pem().as_bytes());
+    lp(&mut container, &[]);
     let bundle = relvo_crypto::aead::encrypt_backup(PASS, &metadata, &container).expect("encrypt");
     let mut file = Vec::new();
     lp(&mut file, &metadata);
@@ -774,7 +781,7 @@ async fn backup_activation_helper_swap_and_crash_retry() {
     let conn = open_db(&live).await;
     assert_eq!(system_epoch(&conn).await, new_epoch);
     conn.close().await.expect("close live");
-    // A v1 marker with its staged file missing does not prove an older
+    // A v2 marker with its staged file missing does not prove an older
     // binary committed. In its *first* rename window live is still old.
     let stage = fx
         .svc

@@ -106,6 +106,11 @@ def try_read_cfg_attr(line: str, start: int):
     return expr, k + 1
 
 def inspect_rust_production(lines: list[str]) -> tuple[int, list[str]]:
+    # Only an inner attribute covering the whole file can exclude an external
+    # Rust module. A filename, a comment or an attribute on one item cannot.
+    # The independent checks on the original lines still run for these files.
+    if lines and lines[0] == "#![cfg(test)]":
+        return 0, [""] * len(lines)
     state = "prod"  # prod | pending_item | in_block
     pending_is_use = False
     pending_saw_ident = False

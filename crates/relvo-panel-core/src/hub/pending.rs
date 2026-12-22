@@ -10,6 +10,7 @@
 //! (`seq <= last_seen`, seq != 0) are dropped before delivery.
 
 mod port;
+pub(crate) use port::PortReport;
 pub use port::{PortOutcome, PortWait};
 
 use std::collections::HashMap;

@@ -52,21 +52,21 @@ describe('UDP forwarding', () => {
     }
   });
 
-  it.each(['udp', 'tcp_udp'] as const)('rejects hard cut on %s and while switching to TCP', protocol => {
+  it.each(['udp', 'tcp_udp'] as const)('supports hard cut on %s and while switching to TCP', protocol => {
     const direct = { ...localRule(), protocol, hops: [], cutoff_mode_override: 'hard_cut' as const };
     direct.targets[0].host = '192.0.2.1';
     const saved: RouteResponse = {
       ...buildCreatePayload(direct), id: id(9), lifecycle_state: 'active', traffic_used_bytes: 0,
     };
     for (const variant of ['admin', 'portal'] as const) {
-      expect(validateRouteForm(direct, variant)).toEqual({ cutoff_mode_override: 'udpHardCut' });
+      expect(validateRouteForm(direct, variant)).toEqual({});
       const edit = routeFormFromResponse(saved);
       edit.cutoff_mode_override = '';
       expect(validateRouteForm(edit, variant, undefined, saved)).toEqual({});
       expect(buildUpdatePayload(edit, routeFormFromResponse(saved)).cutoff_mode_override).toBeNull();
       edit.cutoff_mode_override = 'hard_cut';
       edit.protocol = 'tcp';
-      expect(validateRouteForm(edit, variant, undefined, saved)).toEqual({ cutoff_mode_override: 'udpHardCutTransition' });
+      expect(validateRouteForm(edit, variant, undefined, saved)).toEqual({});
       edit.cutoff_mode_override = 'graceful_drain';
       expect(validateRouteForm(edit, variant, undefined, saved)).toEqual({});
       expect(buildUpdatePayload(edit, routeFormFromResponse(saved)).cutoff_mode_override).toBe('graceful_drain');
@@ -76,7 +76,12 @@ describe('UDP forwarding', () => {
 
   it('does not silently convert unsupported hops or mixed transport to TCP', () => {
     const form = localRule();
-    for (const hop of [{ scheme: 'raw' }, { scheme: 'cdn_wss' }, { scheme: 'other' },
+    form.hops[0].scheme = 'cdn_wss';
+    form.hops[0].endpoint = 'edge.example:443/link';
+    expect(validateRouteForm(form, 'admin')).toEqual({});
+    expect(buildCreatePayload(form)).toMatchObject({ protocol: 'udp',
+      hops: [{ scheme: 'cdn_wss', endpoint: 'edge.example:443/link' }, { scheme: 'tls' }] });
+    for (const hop of [{ scheme: 'raw' }, { scheme: 'other' },
       { origin: 'peer' as const }]) {
       const draft = { ...form, hops: [{ ...form.hops[0], ...hop }, form.hops[1]] };
       expect(udpTunnelIssue(draft)).toBe('errors.mode');
@@ -88,10 +93,25 @@ describe('UDP forwarding', () => {
     expect(udpTunnelIssue({ ...form, direction: 'reverse' })).toBe('errors.mode');
   });
 
-  it('explains native listeners and proxy restrictions in both locales', () => {
+  it.each(['auto', 'v2'] as const)('uses trusted %s input and v2 output on a UDP tunnel', inbound => {
+    const f = localRule();
+    const configured: RouteFormState = {
+      ...f, inbound_proxy_protocol: inbound, outbound_proxy_protocol: 'v2', trusted_proxies_text: '192.0.2.6',
+    };
+    expect(validateRouteForm(configured, 'admin')).toEqual({});
+    const patch = { inbound_proxy_protocol: inbound, outbound_proxy_protocol: 'v2', trusted_proxies: ['192.0.2.6'] };
+    expect(buildCreatePayload(configured)).toMatchObject(patch);
+    expect(buildUpdatePayload(configured, f)).toEqual(patch);
+    expect(buildUpdatePayload(f, configured)).toEqual({
+      inbound_proxy_protocol: 'off', outbound_proxy_protocol: 'off', trusted_proxies: [],
+    });
+  });
+
+  it('explains native listeners without banning supported UDP headers in both locales', () => {
     for (const locale of [en, zh]) {
       const message = locale.errors.SIGNED_TUNNEL_UDP_UNAVAILABLE;
-      for (const term of ['UDP', 'TLS', 'WSS', 'PROXY']) expect(message).toContain(term);
+      for (const term of ['UDP', 'TLS', 'WSS']) expect(message).toContain(term);
+      expect(message).not.toContain('PROXY');
     }
   });
 });

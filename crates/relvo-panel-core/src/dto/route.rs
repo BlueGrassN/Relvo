@@ -25,10 +25,26 @@ use crate::error::ApiErrorBody;
 
 pub use super::route_parts::{GuardDto, HopDto, RateLimitDto, TargetDto};
 
+/// Dry-run admission result. No port is reserved and no configuration
+/// generation is published. Only authorized node administrators see IDs.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RoutePreviewResponse {
+    pub hop_count: usize,
+    pub max_hops: u8,
+    pub affected_node_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affected_node_ids: Option<Vec<Uuid>>,
+    pub listen_port_start: u32,
+    pub listen_port_end: u32,
+}
+
 /// Route creation body, blueprint §5 `ROUTE` plus proto listen-port range.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RouteCreateRequest {
+    /// Required when this request explicitly sets the multiplier to zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_free_rate: bool,
     pub workspace_id: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress_group_id: Option<Uuid>,
@@ -107,6 +123,9 @@ pub struct RouteCreateRequest {
 #[serde(deny_unknown_fields)]
 #[allow(clippy::option_option)] // omitted, clear, or replace
 pub struct RouteUpdateRequest {
+    /// Required when this request explicitly sets the multiplier to zero.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirm_free_rate: bool,
     /// If supplied, reject an edit based on stale configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_config_revision: Option<String>,
@@ -248,11 +267,31 @@ pub struct RouteUpdateRequest {
     pub listen_port_end: Option<u32>,
 }
 
+/// Restrictions in addition to the caller's own permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteManagement {
+    /// The path requires unavailable capabilities. Pause, delete, extension
+    /// and accounting operations retain their usual lifecycle checks.
+    Unavailable,
+    /// Only the owning service can change this assignment.
+    Managed,
+    /// The owner released the listener. Only explicit deletion is permitted.
+    Released,
+}
+
 /// Route view, blueprint §5 `ROUTE`. Hop secrets are never emitted
 /// (see `HopDto`).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RouteResponse {
+    /// Omitted for ordinary routes. Hidden plans have empty hops and targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(inline)]
+    pub management: Option<RouteManagement>,
+    /// Resolved after route authorization on paginated lists. Never an editable field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingress_public_addrs: Vec<String>,
     /// Opaque revision of editable fields, independent of traffic counters.
     #[serde(default)]
     pub config_revision: String,
@@ -328,7 +367,14 @@ pub struct RouteNodeStatusResponse {
     pub state: SyncState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Current generation required by the panel.
+    pub desired_version: u64,
+    /// Generation of the last report, including an unsuccessful one.
+    pub reported_version: u64,
+    /// Last generation the node actually activated. Zero until first success.
     pub applied_version: u64,
+    /// Current editable configuration, independent of transfer counters.
+    pub config_revision: String,
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_listen_port: Option<u32>,
@@ -430,11 +476,18 @@ mod tests {
 
     #[test]
     fn hop_secret_never_serialized_or_debugged() {
-        let req: RouteCreateRequest = serde_json::from_str(&route_create_json()).expect("de");
+        let mut req: RouteCreateRequest = serde_json::from_str(&route_create_json()).expect("de");
         let json = serde_json::to_string(&req).expect("ser");
         assert!(!json.contains("deadbeefcafe"), "{json}");
         assert!(!json.contains("tunnel_credential"), "{json}");
+        let group = Uuid::new_v4();
+        req.hops[0].selection = Some(serde_json::json!({
+            "group_id": group,
+            "metadata": "never-log-selection-values"
+        }));
         let rendered = format!("{:?}", req.hops[0]);
+        assert!(rendered.contains(&group.to_string()));
+        assert!(!rendered.contains("never-log-selection-values"));
         assert!(!rendered.contains("deadbeefcafe"), "{rendered}");
         assert!(rendered.contains("[REDACTED]"));
     }
@@ -451,6 +504,8 @@ mod tests {
     #[test]
     fn route_response_round_trip() {
         let route = RouteResponse {
+            management: None,
+            ingress_public_addrs: vec!["access.example".into()],
             config_revision: String::new(),
             id: Uuid::nil(),
             workspace_id: Uuid::nil(),
@@ -515,6 +570,9 @@ mod tests {
             node_id: Uuid::nil(),
             state: SyncState::Synced,
             last_error: None,
+            desired_version: 9,
+            reported_version: 9,
+            config_revision: "config".into(),
             applied_version: 9,
             updated_at: DateTime::from_timestamp(1_700_000_000, 0).expect("ts"),
             actual_listen_port: Some(8443),
@@ -552,7 +610,7 @@ mod tests {
                         code: crate::error::ErrorCode::ValidationFailed,
                         message: "invalid matcher".to_string(),
                         params: std::collections::HashMap::new(),
-                        request_id: Some("req-batch-1".to_string()),
+                        request_id: "req-batch-1".to_string(),
                     }),
                 },
             ],

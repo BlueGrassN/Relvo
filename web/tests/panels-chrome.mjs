@@ -29,9 +29,9 @@ export async function chrome(t, serve, defaultLocale = 'en') {
     res.setHeader('Content-Type', 'application/json');
     let body = '';
     for await (const data of req) body += data;
-    const data = await serve(path, url.searchParams, req.method, body);
+    const data = await serve(path, url.searchParams, req.method, body, res);
     if (data === undefined) res.statusCode = 404;
-    res.end(JSON.stringify(data ?? {}));
+    res.end(JSON.stringify(data === undefined ? {} : data));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -85,7 +85,11 @@ export async function chrome(t, serve, defaultLocale = 'en') {
     if (reply.exceptionDetails) throw new Error(expression + ' — ' + reply.exceptionDetails.exception.description);
     return reply.result.value;
   };
-  const wait = (expr) => until(() => run('Boolean(' + expr + ')'), expr);
+  const wait = (expr) => until(() => run('Boolean(' + expr + ')').catch(error => {
+    // A reload may invalidate the execution context between two checks.
+    if (/^Inspected target navigated or closed|^Execution context was destroyed/.test(error.message)) return false;
+    throw error;
+  }), expr);
   const width = (width, height = 840) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
   const shot = async (name) => {
     if (!process.env.PANEL_SHOTS) return;
@@ -101,7 +105,9 @@ export async function chrome(t, serve, defaultLocale = 'en') {
     const button = 'document.querySelector(' + JSON.stringify(selector) + ')';
     await wait(button);
     const { x, y } = await run(`((button) => {
-      button.scrollIntoView({ block: 'center', behavior: 'instant' });
+      // Centering an already visible popover item scrolls its anchor and shifts
+      // the popover after measurement, so the click can hit another action.
+      button.scrollIntoView({ block: button.closest(':popover-open') ? 'nearest' : 'center', behavior: 'instant' });
       const rect = button.getBoundingClientRect();
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
     })(${button})`);

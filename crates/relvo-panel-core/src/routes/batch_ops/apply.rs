@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::endpoint::Egress;
+use super::endpoint::{Egress, switch_error};
 use crate::dto::enums::TunnelDirection;
 use crate::dto::ops::{BatchOpKind, BatchOpsRequest};
 use crate::dto::route::RouteUpdateRequest;
@@ -95,11 +95,8 @@ fn build_patch(
             let mut new_hops = input.hops.clone();
             let last = new_hops
                 .last_mut()
-                .ok_or_else(|| validation("hops", "direct route has no egress hop to switch"))?;
-            if input.direction == TunnelDirection::Forward {
-                egress.assign(last, p.egress_endpoint.as_deref())?;
-            }
-            last.node_id = egress.id;
+                .ok_or_else(|| switch_error("egress_direct", "direct route has no egress hop"))?;
+            egress.assign(input, last, p.egress_endpoint.as_deref())?;
             patch.hops = Some(new_hops);
         }
         BatchOpKind::SetTags => {
@@ -119,6 +116,32 @@ fn build_patch(
         BatchOpKind::Suspend | BatchOpKind::Resume => {}
     }
     Ok(patch)
+}
+
+/// A preview must apply exactly the same transformation as the write.
+pub(super) fn edit_input(
+    req: &BatchOpsRequest,
+    input: &mut RouteInput,
+    route_id: Uuid,
+    sort_map: &HashMap<Uuid, i32>,
+    derived_group: Option<Uuid>,
+    destination: Option<&Egress>,
+) -> Result<(), ApiError> {
+    let patch = build_patch(req, input, route_id, sort_map, derived_group, destination)?;
+    apply_patch(input, &patch);
+    // Both reverse switches dial the pinned ingress. Let reverse::bind
+    // derive its registered listener and identity under the placement locks.
+    if input.direction == TunnelDirection::Reverse
+        && matches!(
+            req.op,
+            BatchOpKind::SwitchIngress | BatchOpKind::SwitchEgress
+        )
+        && let [hop] = input.hops.as_mut_slice()
+    {
+        hop.endpoint.clear();
+        hop.server_name.clear();
+    }
+    Ok(())
 }
 
 /// One item inside the caller's transaction. `Ok(None)` = lifecycle
@@ -147,26 +170,10 @@ async fn apply_in_txn(
         .edit_in_txn(
             txn,
             route_id,
-            None,
+            req.expected_revisions.get(&route_id).map(String::as_str),
+            false,
             async |_, _| Ok(()),
-            |input| {
-                let patch =
-                    build_patch(req, input, route_id, sort_map, derived_group, destination)?;
-                apply_patch(input, &patch);
-                // Both reverse switches dial the pinned ingress. Let reverse::bind
-                // derive its registered listener and identity under the placement locks.
-                if input.direction == TunnelDirection::Reverse
-                    && matches!(
-                        req.op,
-                        BatchOpKind::SwitchIngress | BatchOpKind::SwitchEgress
-                    )
-                    && let [hop] = input.hops.as_mut_slice()
-                {
-                    hop.endpoint.clear();
-                    hop.server_name.clear();
-                }
-                Ok(())
-            },
+            |input| edit_input(req, input, route_id, sort_map, derived_group, destination),
         )
         .await
         .map(Some)

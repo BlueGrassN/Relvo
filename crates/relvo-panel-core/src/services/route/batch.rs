@@ -10,7 +10,7 @@ use super::{RouteService, ports, validate};
 use crate::dto::enums::BatchMode;
 use crate::dto::route::{BatchRouteItemResult, BatchRoutesRequest, BatchRoutesResponse};
 use crate::entity::route;
-use crate::error::{ApiError, ApiErrorBody};
+use crate::error::ApiError;
 use crate::services::quota::{begin_immediate, map_db};
 
 impl RouteService {
@@ -24,13 +24,13 @@ impl RouteService {
         let prepared = validate::prepare_listener(
             txn,
             &mut input,
-            &[],
+            validate::Source::Batch(listeners),
             None,
             &self.capabilities,
-            Some(listeners),
         )
         .await?;
         let model = helpers::create_one(txn, &input).await?;
+        self.stage_change(txn, None, &model, "created").await?;
         listeners
             .inserted(txn, ports::listener(&model, prepared.scope)?)
             .await?;
@@ -93,12 +93,7 @@ impl RouteService {
                                 index: idx,
                                 route_id: None,
                                 ok: false,
-                                error: Some(ApiErrorBody {
-                                    code: err.code,
-                                    message: err.message,
-                                    params: err.params,
-                                    request_id: err.request_id,
-                                }),
+                                error: Some(err.body()),
                             });
                         }
                     }

@@ -11,9 +11,7 @@ import type { components } from '../../api/generated';
  * (`LoginRequest {email, password}`, `MeResponse {user_id, role,
  * tenant_id?, scopes, auth_method}`, empty `LogoutRequest`) and
  * `routes/auth.rs` (`POST /auth/login|logout`, `GET /auth/me`,
- * `GET /capabilities`). `src/api/generated.ts` currently types the
- * capabilities body but leaves login/me bodies untyped
- * (`content?: never`). The shared request adapter handles the wire cast.
+ * `GET /capabilities`). The CLI exports the matching OpenAPI definitions.
  *
  * First-setup: there is deliberately NO init/bootstrap REST endpoint
  * (`dto/auth.rs` header; bootstrap is CLI-only in

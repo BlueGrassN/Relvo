@@ -5,10 +5,12 @@ use std::sync::{Arc, RwLock};
 
 use rustls::ServerConfig;
 
-pub(crate) struct TlsIdentity {
-    pub(crate) config: Arc<ServerConfig>,
-    pub(crate) not_before: i64,
-    pub(crate) not_after: i64,
+/// Complete, validated TLS generation, including the fingerprint of the actual DER leaf.
+pub struct TlsIdentity {
+    pub fingerprint: String,
+    pub config: Arc<ServerConfig>,
+    pub not_before: i64,
+    pub not_after: i64,
 }
 
 #[derive(Clone)]
@@ -43,15 +45,61 @@ impl LiveCertificate {
 
 pub(crate) enum TlsSource {
     Static(Arc<ServerConfig>),
+    Manual(LiveCertificate),
     Acme(LiveCertificate),
+    Alpn(Option<LiveCertificate>, crate::acme::SharedChallenges),
     Private(LiveCertificate),
 }
 
+/// Read-only public certificate metadata for administration endpoints.
+/// The observer never exposes a signing key or a private listener identity.
+#[derive(Clone)]
+pub struct WebCertificate {
+    live: LiveCertificate,
+    managed: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct WebCertificateStatus {
+    pub managed: bool,
+    pub fingerprint: String,
+    pub not_before: i64,
+    pub not_after: i64,
+}
+impl WebCertificate {
+    #[must_use]
+    pub fn status(&self) -> WebCertificateStatus {
+        let snapshot = self.live.snapshot();
+        WebCertificateStatus {
+            managed: self.managed,
+            fingerprint: snapshot.fingerprint.clone(),
+            not_before: snapshot.not_before,
+            not_after: snapshot.not_after,
+        }
+    }
+}
+
 impl TlsSource {
+    pub(super) fn web_certificate(&self) -> Option<WebCertificate> {
+        let (live, managed) = match self {
+            Self::Acme(live) | Self::Alpn(Some(live), _) => (live, true),
+            Self::Manual(live) => (live, false),
+            _ => return None,
+        };
+        Some(WebCertificate {
+            live: live.clone(),
+            managed,
+        })
+    }
+
     pub(crate) fn for_handshake(&self, now: i64) -> Option<(Arc<ServerConfig>, Option<i64>)> {
         match self {
             Self::Static(config) => Some((config.clone(), None)),
-            Self::Acme(live) | Self::Private(live) => {
+            Self::Alpn(None, _) => None,
+            Self::Acme(live)
+            | Self::Manual(live)
+            | Self::Private(live)
+            | Self::Alpn(Some(live), _) => {
                 let pair = live.snapshot();
                 (pair.not_before <= now && now < pair.not_after)
                     .then(|| (pair.config.clone(), Some(pair.not_after)))
@@ -80,6 +128,7 @@ mod tests {
     fn expired_acme_state_cannot_begin_another_handshake_and_swap_is_whole() {
         let previous = config();
         let live = LiveCertificate::new(TlsIdentity {
+            fingerprint: String::new(),
             config: previous.clone(),
             not_before: 20,
             not_after: 40,
@@ -93,6 +142,7 @@ mod tests {
 
         let renewed = config();
         live.publish(TlsIdentity {
+            fingerprint: String::new(),
             config: renewed.clone(),
             not_before: 35,
             not_after: 80,

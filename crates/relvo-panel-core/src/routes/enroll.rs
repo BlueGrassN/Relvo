@@ -55,7 +55,6 @@ use crate::state::AppState;
 /// deliberately not behind session/CSRF middleware at any mount.
 pub async fn enroll_handler(
     State(state): State<AppState>,
-    hub: Option<axum::Extension<std::sync::Arc<crate::hub::Hub>>>,
     Json(req): Json<EnrollRequest>,
 ) -> Result<Json<ApiResponse<EnrollResponse>>, ApiError> {
     // 1. Key shape first: a malformed key must not burn the token.
@@ -100,10 +99,6 @@ pub async fn enroll_handler(
         cert_pem: issued.cert_pem,
         ca_bundle_pem: issued.ca_bundle_pem,
         agent_endpoints: state.control_endpoints(),
-        session_grant: hub
-            .and_then(|hub| hub.session_data(node_id))
-            .filter(|(_, bytes)| !bytes.is_empty())
-            .map(|(_, bytes)| crate::services::auth::sha256::hex_encode(&bytes)),
         expires_at: DateTime::from_timestamp(issued.expires_at_unix, 0),
     })))
 }

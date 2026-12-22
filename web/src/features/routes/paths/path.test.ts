@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildCreatePayload, emptyRouteForm, routeFormFromResponse, type RouteFormState } from '../routeForm';
+import { buildCreatePayload, emptyRouteForm, routeFormFromResponse } from '../routeForm';
 import type { NodeGroupResponse, NodeResponse, RouteResponse } from '../routesApi';
 import { parsePaths, nameIssue, catalogScope } from './catalog';
 import { draftIssue, setupIssue } from './readiness';
@@ -9,7 +9,8 @@ import { effectivePath, pathIssue, pathPatch, protectedPath, reuseSelection, sam
 const id = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0');
 const node = (n: number): NodeResponse => ({
   id: id(n), name: 'Node ' + n, status: 'online', origin: 'local', billing_timezone: 'UTC',
-  tunnel_endpoint: { addr: 'node' + n + '.example', port: 8443 },
+  tunnel_endpoint: { addr: 'node' + n + '.example', port: 8443,
+    tunnel_listens: [{ scheme: 'wss', addr: 'node' + n + '.example', port: 9443 }] },
 });
 const group = (n: number, role: string): NodeGroupResponse => ({
   id: id(n), name: role + n, role, billing_direction: 'both', multiplier_mode: 'ingress_only',
@@ -33,6 +34,21 @@ const persisted: RouteResponse = {
 };
 
 describe('managed tunnel inventory and route creation', () => {
+  it('round-trips manual WebSocket paths and honours a configured template allowance', () => {
+    const cdn = { ...nodeLeg(exit, 'cdn_wss'), endpoint: 'edge.example:443/link?x=1' };
+    const route = { ...path, legs: [nodeLeg(relay), cdn] };
+    expect(inventoryIssue(route, inventory)).toBeNull();
+    expect(parsePaths([route])).toEqual([route]);
+    expect(parsePaths.bind(null, [{ ...route, legs: [{ ...cdn, automatic: true }] }])).toThrow();
+    const form = { ...emptyRouteForm(workspace), ...pathPatch({scope, path:route}) };
+    expect(form.hops[1]).toMatchObject({scheme: 'cdn_wss', endpoint: cdn.endpoint, server_name: ''});
+    expect(reuseSelection({ ...persisted, ...buildCreatePayload(form) }, inventory)?.path.legs[1]).toEqual(cdn);
+    const longer = { ...route, legs: [nodeLeg(relay), nodeLeg(extra), nodeLeg(node(6)), cdn] };
+    expect(() => parsePaths([longer])).toThrow();
+    expect(parsePaths([longer], 4)).toEqual([longer]);
+    expect(() => parsePaths([route], 1)).toThrow();
+  });
+
   it('requires a hex encoding of the 32-byte public key when inventory includes enrollment data', () => {
     const key = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
     expect(eligible({ ...entry, ed25519_pubkey: key.toUpperCase() })).toBe(true);
@@ -90,7 +106,7 @@ describe('managed tunnel inventory and route creation', () => {
     expect(persisted.hops).toMatchObject([
       { node_id: relay.id, hop_index: 0, scheme: 'tls', endpoint: 'node2.example:8443',
         server_name: '00000000000040008000000000000002.node.relvo.internal' },
-      { node_id: exit.id, hop_index: 1, scheme: 'wss', endpoint: 'node3.example:8443',
+      { node_id: exit.id, hop_index: 1, scheme: 'wss', endpoint: 'node3.example:9443',
         server_name: '00000000000040008000000000000003.node.relvo.internal' },
     ]);
     expect(persisted).toMatchObject({ ingress_group_id: id(100), pinned_ingress_node_id: entry.id, protocol: 'tcp' });
@@ -105,7 +121,7 @@ describe('managed tunnel inventory and route creation', () => {
       expect(pathIssue(form, next, inventory, persisted)).toBeNull();
       expect(unchangedHops(form, persisted)).toBe(false);
       expect(form.hops[0]).toEqual(draft.hops[0]);
-      expect(form.hops[1]).toMatchObject({ node_id: alternate.id, endpoint: 'node4.example:8443',
+      expect(form.hops[1]).toMatchObject({ node_id: alternate.id, endpoint: 'node4.example:9443',
         server_name: '00000000000040008000000000000004.node.relvo.internal' });
       expect(effectivePath(original).legs.at(-1)?.nodeId).toBe(exit.id);
       expect(persisted.hops[1].node_id).toBe(exit.id);
@@ -160,15 +176,14 @@ describe('managed tunnel inventory and route creation', () => {
   it('reuses a signed UDP rule over local TLS and WSS and rechecks every protocol restriction', () => {
     const udp = { ...draft, protocol: 'udp' as const };
     expect(pathIssue(udp, selection, inventory)).toBeNull();
+    expect(pathIssue({ ...udp, cutoff_mode_override: 'hard_cut' }, selection, inventory)).toBeNull();
     const saved = { ...persisted, protocol: 'udp' as const };
     const copy = reuseSelection(saved, inventory)!;
     expect(copy.path.legs.map(leg => leg.transport)).toEqual(['tls', 'wss']);
     expect(pathIssue(udp, selection, { ...inventory, nodes: [] }, saved)).toBeNull();
-    const invalid: Partial<RouteFormState>[] = [{ targets: [...draft.targets, ...draft.targets] }, { trusted_proxies_text: '192.0.2.1' },
-      { cutoff_mode_override: 'hard_cut' }, { inbound_proxy_protocol: 'v2_only' }, { outbound_proxy_protocol: 'udp_dgram' }];
-    for (const patch of invalid) {
-      expect(pathIssue({ ...udp, ...patch }, selection, inventory)).toBe('errors.udpOptions');
-    }
+    expect(pathIssue({ ...udp, targets: [...draft.targets, ...draft.targets] }, selection, inventory)).toBe('errors.udpOptions');
+    expect(pathIssue({ ...udp, inbound_proxy_protocol: 'auto', trusted_proxies_text: '192.0.2.1',
+      outbound_proxy_protocol: 'v2' }, selection, inventory)).toBeNull();
   });
 
   it('rejects incompatible protocols, workspace changes, server pin clearing and silent path changes', () => {

@@ -2,7 +2,9 @@
 //! `/api/v1/nodes` paths so panel assembly can merge it directly;
 //! `AppState` is supplied by the assembly layer.
 
+mod ca;
 pub mod handlers;
+pub mod user_rates;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -16,6 +18,7 @@ pub struct PublicInstallBase(pub String);
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/security/ca", get(ca::status).post(ca::advance))
         .route(
             "/api/v1/nodes",
             get(handlers::list_nodes).post(handlers::create_node),
@@ -25,6 +28,10 @@ pub fn router() -> Router<AppState> {
             get(handlers::get_node)
                 .patch(handlers::update_node)
                 .delete(handlers::delete_node),
+        )
+        .route(
+            "/api/v1/nodes/{id}/user-rates/{user_id}",
+            get(user_rates::get).put(user_rates::set),
         )
         .route("/api/v1/nodes/{id}/drain", post(handlers::drain_node))
         .route("/api/v1/nodes/{id}/resume", post(handlers::resume_node))

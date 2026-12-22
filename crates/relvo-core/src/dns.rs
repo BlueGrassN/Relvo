@@ -10,6 +10,7 @@ use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use moka::Expiry;
 use moka::future::Cache;
 pub use relvo_proto::v1::DnsPolicy;
+use tokio::sync::{Mutex, OnceCell};
 
 /// Canonical cache/lookup key for a target host: one trailing root dot is
 /// removed and ASCII case is folded. This is the single normalization used by
@@ -126,7 +127,8 @@ impl Expiry<String, CachedAddresses> for DnsExpiry {
 /// Resolves egress destinations using system DNS configuration and caches raw
 /// candidates up to their DNS expiry. Each caller's policy is applied anew.
 pub struct DnsResolver {
-    resolver: TokioResolver,
+    resolver: OnceCell<TokioResolver>,
+    config_error: Mutex<Option<(Instant, NetError)>>,
     addresses: Cache<String, CachedAddresses>,
 }
 
@@ -136,21 +138,64 @@ impl DnsResolver {
         Self::from_builder(builder)
     }
 
-    /// Uses a configured upstream resolver with the same destination checks.
-    pub fn from_builder(
-        mut builder: ResolverBuilder<TokioRuntimeProvider>,
-    ) -> Result<Self, DnsError> {
-        // Query both families so a forbidden answer in one family cannot
-        // mask a usable answer in the other.
-        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
-        let resolver = builder.build().map_err(DnsError::ResolverConfig)?;
-        Ok(Self {
-            resolver,
+    /// Agents can resume signed IP-only forwarding before the host has
+    /// provisioned DNS. Read the host configuration on the first hostname.
+    /// No alternate upstream is contacted when that configuration is absent.
+    #[must_use]
+    pub fn deferred_system() -> Self {
+        Self::with_resolver(None)
+    }
+
+    fn with_resolver(resolver: Option<TokioResolver>) -> Self {
+        Self {
+            resolver: OnceCell::new_with(resolver),
+            config_error: Mutex::new(None),
             addresses: Cache::builder()
                 .max_capacity(4096)
                 .expire_after(DnsExpiry)
                 .build(),
-        })
+        }
+    }
+
+    /// Uses a configured upstream resolver with the same destination checks.
+    pub fn from_builder(builder: ResolverBuilder<TokioRuntimeProvider>) -> Result<Self, DnsError> {
+        Self::build(builder)
+            .map(|resolver| Self::with_resolver(Some(resolver)))
+            .map_err(DnsError::ResolverConfig)
+    }
+
+    fn build(
+        mut builder: ResolverBuilder<TokioRuntimeProvider>,
+    ) -> Result<TokioResolver, NetError> {
+        // Query both families so a forbidden answer in one family cannot
+        // mask a usable answer in the other.
+        builder.options_mut().ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
+        builder.build()
+    }
+
+    async fn configured(&self) -> Result<&TokioResolver, DnsError> {
+        self.resolver
+            .get_or_try_init(|| async {
+                // A burst of first connections shares one file read. Rate-limit
+                // failed initialization while the host network is coming up.
+                let mut failure = self.config_error.lock().await;
+                if let Some((at, error)) = &*failure
+                    && at.elapsed() < Duration::from_secs(5)
+                {
+                    return Err(DnsError::ResolverConfig(error.clone()));
+                }
+                let result = tokio::task::spawn_blocking(|| {
+                    TokioResolver::builder_tokio().and_then(Self::build)
+                })
+                .await
+                .unwrap_or_else(|error| Err(std::io::Error::other(error).into()));
+                *failure = result
+                    .as_ref()
+                    .err()
+                    .map(|error| (Instant::now(), error.clone()));
+                result.map_err(DnsError::ResolverConfig)
+            })
+            .await
     }
 
     /// Returns checked socket addresses to connect to directly.
@@ -188,10 +233,11 @@ impl DnsResolver {
         }
 
         let host = normalize_target_host(host);
+        let resolver = self.configured().await?;
         let result = self
             .addresses
             .try_get_with_by_ref(&host, async {
-                let lookup = self.resolver.lookup_ip(host.as_str()).await?;
+                let lookup = resolver.lookup_ip(host.as_str()).await?;
                 Ok(CachedAddresses {
                     ips: lookup.iter().collect(),
                     expires_at: lookup.valid_until(),
@@ -339,4 +385,54 @@ fn check_port(port: u16, block_port_25: bool) -> Result<(), DnsError> {
         return Err(DnsError::Port25Blocked);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ip_only_forwarding_does_not_require_or_relax_dns_configuration() {
+        let dns = DnsResolver::deferred_system();
+        let missing = NetError::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        *dns.config_error.lock().await = Some((Instant::now(), missing));
+        let allowed = dns
+            .resolve_and_validate("198.18.0.1", 8443, DnsPolicy::System, true, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            allowed,
+            vec!["198.18.0.1:8443".parse::<SocketAddr>().unwrap()]
+        );
+        for (target, port) in [
+            ("198.18.0.1", 25),
+            ("127.0.0.1", 443),
+            ("169.254.169.254", 443),
+        ] {
+            assert!(
+                dns.resolve_and_validate(target, port, DnsPolicy::System, true, true)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            dns.resolve_and_validate("test.invalid", 443, DnsPolicy::System, true, true)
+                .await,
+            Err(DnsError::ResolverConfig(_))
+        ));
+        assert!(dns.resolver.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn recovered_host_dns_is_loaded_once_for_concurrent_users() {
+        let dns = DnsResolver::deferred_system();
+        let missing = NetError::from(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(6))
+            .expect("clock supports the retry window");
+        *dns.config_error.lock().await = Some((expired, missing));
+        let (left, right) = tokio::join!(dns.configured(), dns.configured());
+        assert!(std::ptr::eq(left.unwrap(), right.unwrap()));
+        assert!(dns.config_error.lock().await.is_none());
+    }
 }

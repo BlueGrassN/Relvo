@@ -8,41 +8,48 @@ use std::sync::Arc;
 
 mod grants;
 mod ingress;
-pub(super) use grants::Ledger;
+mod selection;
+pub(super) type Provider = Option<Box<dyn super::GrantProvider>>;
 pub(super) use ingress::Ingress;
 
+use relvo_core::TunnelEndpoint;
 use relvo_core::dns::valid_target_host;
 use relvo_core::port_range::expand_rule_ports;
 use relvo_core::tunnel_server::{EgressPolicy, ShouldSendPp};
-use relvo_core::{ResolvedHop, TunnelEndpoint};
 use relvo_proto::v1::{
     CutoffMode, DnsPolicy, EgressRulePolicy, MatcherType, RouteLifecycleState, RuleSpec,
     TunnelDirection, TunnelRole,
 };
 use relvo_proto::{SIGNED_GRANT_CAPABILITY, SIGNED_PEER_CAPABILITY};
-use relvo_transport::frame::{FrameCmd, NextHopSpec, RvFrameHeader};
+use relvo_transport::frame::{FrameCmd, RvFrameHeader};
 use uuid::Uuid;
 
 use super::RuntimeConfig;
-use super::compile::Disposition;
+use super::compile::{Disposition, ProxyModes};
 use super::policy::tunnel_endpoint_of;
 use super::route::{build_hops, target_endpoint};
 use crate::snapshot::Snapshot;
+use relvo_transport::reverse::ReturnPeer;
 
 #[derive(Default)]
 pub(super) struct SignedRoutes {
+    epoch: String,
+    version: u64,
     pub(super) grants: Arc<grants::Grants>,
+    pub(super) channels: HashMap<Uuid, [u8; 32]>,
     receivers: HashMap<Uuid, Receiver>,
-    pub(super) return_entries: HashMap<Uuid, Uuid>,
-    pub(super) return_exits: HashMap<Uuid, (Uuid, TunnelEndpoint)>,
+    pub(super) return_entries: HashMap<Uuid, ReturnPeer>,
+    pub(super) return_exits: HashMap<ReturnPeer, (Uuid, TunnelEndpoint)>,
     rejected: HashMap<Uuid, &'static str>,
 }
 
 struct Receiver {
+    selector: Option<Arc<dyn relvo_core::TargetSelector>>,
+    stage: Option<relvo_proto::stage::Stage>,
     cmd: FrameCmd,
+    sends_proxy: bool,
     scheme: String,
     peers: HashSet<Uuid>,
-    suffix: Vec<NextHopSpec>,
     destination: Destination,
 }
 
@@ -56,10 +63,26 @@ enum Destination {
 }
 
 impl SignedRoutes {
-    pub(super) fn new(config: &RuntimeConfig, snapshot: &Snapshot, ledger: &mut Ledger) -> Self {
-        let mut routes = Self::default();
+    pub(super) fn new(
+        config: &RuntimeConfig,
+        snapshot: &Snapshot,
+        provider: &mut Provider,
+    ) -> Self {
+        let mut routes = Self {
+            epoch: snapshot.cluster_epoch.clone(),
+            version: snapshot.config_version,
+            ..Self::default()
+        };
         let mut grants = grants::Grants::default();
-        ledger.prune();
+        if provider.is_none() {
+            *provider = config
+                .grant_factory
+                .as_ref()
+                .map(|make| make(&config.state_dir));
+        }
+        if let Some(provider) = provider {
+            provider.begin();
+        }
         let recipient = config.node_id.to_string();
         // The dedicated peer runtime holds a transport trusting a different
         // certificate authority. It may not execute *any* other rule, even
@@ -80,16 +103,28 @@ impl SignedRoutes {
             {
                 continue;
             }
-            let prepared = receiver_for(config, &recipient, spec, snapshot.egress.get(&id))
-                .and_then(|receiver| {
-                    if spec.pro_extensions.contains_key(SIGNED_GRANT_CAPABILITY) {
-                        grants.stage(config, &snapshot.cluster_epoch, id, spec, ledger)?;
-                    }
-                    if spec.tunnel_direction == i32::from(TunnelDirection::Reverse) {
-                        routes.register_return(config, id, spec)?;
-                    }
-                    Ok(receiver)
-                });
+            let mut channel = None;
+            let prepared = receiver_for(
+                config,
+                &recipient,
+                spec,
+                snapshot.egress.get(&id),
+                &mut channel,
+            )
+            .and_then(|receiver| {
+                if spec.pro_extensions.contains_key(SIGNED_GRANT_CAPABILITY) {
+                    grants.stage(config, &snapshot.cluster_epoch, id, spec, provider)?;
+                }
+                if spec.tunnel_direction == i32::from(TunnelDirection::Reverse) {
+                    routes.register_return(config, id, spec)?;
+                }
+                Ok(receiver)
+            });
+            if prepared.is_ok()
+                && let Some(key) = channel
+            {
+                routes.channels.insert(id, key);
+            }
             match prepared {
                 Ok(Some(receiver)) => {
                     routes.receivers.insert(id, receiver);
@@ -114,16 +149,17 @@ impl SignedRoutes {
         let [hop] = spec.hops.as_slice() else {
             return Err("reverse requires a single local exit");
         };
-        if hop.scheme != "tls"
+        let extension = config.assigned_reverse.contains(&hop.scheme);
+        if (!extension && hop.scheme != "tls")
             || hop.grant_id.is_some()
             || hop.proof.is_some()
             || !hop.via_endpoint.is_empty()
             || !hop.pinned_spki_sha256.is_empty()
-            || !hop.pro_extensions.is_empty()
+            || (!extension && !hop.pro_extensions.is_empty())
             || spec.targets.len() != 1
             || spec.pro_extensions.contains_key(SIGNED_PEER_CAPABILITY)
         {
-            return Err("invalid reverse TLS placement");
+            return Err("invalid reverse transport placement");
         }
         let assignment = spec
             .tunnel_assignment
@@ -131,8 +167,12 @@ impl SignedRoutes {
             .ok_or("missing return assignment")?;
         let local = assignment.role == i32::from(TunnelRole::Ingress);
         let ingress = if local {
-            if !config.tunnel_listens.iter().any(|cfg| cfg.scheme == "tls") {
-                return Err("reverse ingress requires a TLS listener");
+            if !config
+                .tunnel_listens
+                .iter()
+                .any(|cfg| cfg.scheme == hop.scheme)
+            {
+                return Err("reverse ingress requires the assigned transport listener");
             }
             config.node_id
         } else {
@@ -142,7 +182,7 @@ impl SignedRoutes {
             Uuid::parse_str(peer).map_err(|_| "invalid return peer")?
         };
         let endpoint = TunnelEndpoint {
-            scheme: "tls".into(),
+            scheme: hop.scheme.clone(),
             endpoint: hop.endpoint.clone(),
             server_name: Some(hop.server_name.clone()),
             via_endpoint: None,
@@ -155,14 +195,23 @@ impl SignedRoutes {
         if local {
             self.return_entries.insert(
                 id,
-                Uuid::parse_str(&hop.node_id).map_err(|_| "invalid exit id")?,
+                ReturnPeer::new(
+                    Uuid::parse_str(&hop.node_id).map_err(|_| "invalid exit id")?,
+                    &hop.scheme,
+                ),
             );
         } else {
             // One dial target per node pair. The v1 registration carries a rule
             // ID as a hint only. The actual request selects the authorized rule.
-            self.return_exits.entry(ingress).or_insert((id, endpoint));
+            self.return_exits
+                .entry(ReturnPeer::new(ingress, &hop.scheme))
+                .or_insert((id, endpoint));
         }
         Ok(())
+    }
+
+    pub(super) fn belongs_to(&self, generation: &Snapshot) -> bool {
+        self.version == generation.config_version && self.epoch == generation.cluster_epoch
     }
 
     pub(super) fn disposition(&self, id: Uuid) -> Disposition {
@@ -173,6 +222,14 @@ impl SignedRoutes {
         } else {
             Disposition::Ingress
         }
+    }
+
+    pub(super) fn stage(&self, id: Uuid) -> Option<relvo_proto::stage::Stage> {
+        self.receivers.get(&id)?.stage
+    }
+
+    pub(super) fn selector(&self, id: Uuid) -> Option<&dyn relvo_core::TargetSelector> {
+        self.receivers.get(&id)?.selector.as_deref()
     }
 
     pub(super) fn relay(
@@ -216,11 +273,13 @@ impl SignedRoutes {
     ) -> Option<&Receiver> {
         let receiver = self.receivers.get(&frame.rule_id)?;
         (frame.cmd == receiver.cmd
-            && self.grants.permits(frame)
+            && self.grants.permits(frame, receiver.sends_proxy)
             && receiver.scheme == scheme
             && receiver.peers.contains(&peer?)
-            && receiver.suffix == frame.remaining_hops)
-            .then_some(receiver)
+            && receiver.stage.map(|s| s.plan) == frame.plan
+            // The dispatcher consumes the incoming edge before consulting us.
+            && receiver.stage.is_none_or(|s| s.remaining == frame.hop_ttl))
+        .then_some(receiver)
     }
 
     pub(super) fn role_counts(&self) -> (usize, usize) {
@@ -231,19 +290,6 @@ impl SignedRoutes {
             .count();
         (relays, self.receivers.len() - relays)
     }
-}
-
-fn next_hop(hop: &ResolvedHop) -> Result<NextHopSpec, &'static str> {
-    Ok(NextHopSpec {
-        next_node_id: hop.node_id,
-        scheme_code: match hop.scheme.as_str() {
-            "tls" => 2,
-            "wss" => 3,
-            _ => return Err("signed tunnel roles only permit TLS and WSS"),
-        },
-        endpoint: hop.endpoint.clone(),
-        via_endpoint: hop.via_endpoint.clone(),
-    })
 }
 
 fn validate_mode(spec: &RuleSpec) -> Result<(), &'static str> {
@@ -260,73 +306,44 @@ fn validate_mode(spec: &RuleSpec) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn check_signed_hops(
-    config: &RuntimeConfig,
-    role: TunnelRole,
-    spec: &RuleSpec,
-    hops: &[ResolvedHop],
-) -> Result<(), &'static str> {
-    use relvo_proto::weighted::WEIGHTED_TLS;
-    if hops
-        .iter()
-        .any(|h| h.pro_extensions.contains_key(WEIGHTED_TLS))
-        && (hops.len() != 1
-            || role != TunnelRole::Ingress
-            || config.selector_factory.is_none()
-            || !config.known_extensions.contains(WEIGHTED_TLS)
-            || spec.tunnel_direction != i32::from(TunnelDirection::Forward)
-            || spec.protocol != i32::from(relvo_proto::v1::Protocol::Tcp)
-            || spec.targets.len() != 1
-            || !spec.pro_extensions.is_empty()
-            || relvo_core::tcp::WeightedExits::from_hop(&hops[0])?.contains(config.node_id))
-    {
-        return Err("invalid weighted TLS assignment");
-    }
-    // The separately signed grant never substitutes for hop authentication.
-    for hop in hops {
-        if hop.tunnel_credential.is_some() {
-            return Err("signed tunnels require certificate-only authentication");
-        }
-        if !matches!(hop.scheme.as_str(), "tls" | "wss") {
-            if !config.known_extensions.contains(&hop.scheme) {
-                return Err("unsupported private tunnel transport");
-            }
-            relvo_transport::registry::validate_assigned_address(
-                &tunnel_endpoint_of(hop),
-                hop.node_id,
-            )
-            .map_err(|_| "invalid assigned tunnel endpoint or server name")?;
-        }
-    }
-    Ok(())
-}
-
 fn receiver_for(
     config: &RuntimeConfig,
     recipient: &str,
     spec: &RuleSpec,
     egress: Option<&EgressRulePolicy>,
+    channel: &mut Option<[u8; 32]>,
 ) -> Result<Option<Receiver>, &'static str> {
     let assignment = spec
         .tunnel_assignment
         .as_ref()
         .ok_or("missing signed tunnel role")?;
     let role = relvo_proto::validate_tunnel_assignment(spec, recipient)?;
+    let stage = relvo_proto::stage::Stage::for_recipient(spec, role)?;
     validate_mode(spec)?;
+    let sends_proxy = ProxyModes::from_spec(spec)?.sends_header();
     let hops = build_hops(spec).map_err(|_| "invalid hop in signed route")?;
-    check_signed_hops(config, role, spec, &hops)?;
+    let selector = selection::check_signed_hops(config, role, spec, &hops)?;
+    if let (Some(verified), Some(plan)) = (selector.as_ref(), stage)
+        && spec.protocol == i32::from(relvo_proto::v1::Protocol::Udp)
+        && verified.datagram_plan() == Some(plan.plan)
+    {
+        *channel = verified.datagram_authority();
+    }
     if (role == TunnelRole::Egress) != egress.is_some() {
         return Err("signed tunnel role and egress policy disagree");
     }
     if role == TunnelRole::Ingress {
         return Ok(None);
     }
-    let index = assignment
-        .hop_index
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or("missing signed hop position")?;
-    let local = hops.get(index).ok_or("invalid signed hop position")?;
+    let (local, rest) = hops.split_first().ok_or("missing local receiver")?;
     let reverse = spec.tunnel_direction == i32::from(TunnelDirection::Reverse);
+    if !reverse
+        && !config
+            .websocket_listeners
+            .accepts(&local.scheme, &local.endpoint)
+    {
+        return Err("signed WebSocket path or audience differs from local listener");
+    }
     if !reverse
         && !config
             .tunnel_listens
@@ -341,8 +358,6 @@ fn receiver_for(
         .map(|p| Uuid::parse_str(p))
         .collect::<Result<HashSet<_>, _>>()
         .map_err(|_| "invalid signed predecessor")?;
-    let rest = &hops[index + 1..];
-    let suffix = rest.iter().map(next_hop).collect::<Result<Vec<_>, _>>()?;
     let [target] = spec.targets.as_slice() else {
         return Err("signed tunnel requires one target");
     };
@@ -374,23 +389,25 @@ fn receiver_for(
         }
         TunnelRole::Egress => {
             let policy = egress.ok_or("signed egress has no egress policy")?;
-            egress_destination(spec, target, policy, targets)?
+            egress_destination(spec, target, policy, targets, sends_proxy)?
         }
         _ => return Err("invalid signed receiver role"),
     };
     Ok(Some(Receiver {
+        selector,
+        stage,
+        sends_proxy,
         cmd: if spec.protocol == i32::from(relvo_proto::v1::Protocol::Udp) {
             FrameCmd::UdpMux
         } else {
             FrameCmd::TcpConnect
         },
         scheme: if reverse {
-            relvo_core::tunnel_server::RETURN_TLS.into()
+            relvo_core::tunnel_server::return_scheme(&local.scheme)
         } else {
             local.scheme.clone()
         },
         peers,
-        suffix,
         destination,
     }))
 }
@@ -400,6 +417,7 @@ fn egress_destination(
     target: &relvo_proto::v1::TargetSpec,
     policy: &EgressRulePolicy,
     targets: HashMap<String, u16>,
+    sends_proxy: bool,
 ) -> Result<Destination, &'static str> {
     if policy.rule_id != spec.rule_id
         || policy.lifecycle_state != spec.lifecycle_state
@@ -433,8 +451,7 @@ fn egress_destination(
                     rule: policy.clone(),
                     target: endpoint,
                     egress_bind_ip: bind_ip,
-                    proxy: (policy.outbound_proxy_proto != 0 && policy.outbound_proxy_proto != 1)
-                        .then_some(ShouldSendPp),
+                    proxy: sends_proxy.then_some(ShouldSendPp),
                 },
             )
         })

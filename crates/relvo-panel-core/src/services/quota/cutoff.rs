@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QuerySelect};
 use uuid::Uuid;
 
-use crate::entity::{quota_grant, quota_policy};
+use crate::entity::{quota_grant, quota_policy, route};
 use crate::services::billing::waterfall::{GrantState, sort_waterfall};
 
 use crate::dto::enums::CutoffMode;
@@ -92,4 +92,29 @@ pub(crate) async fn load<C: ConnectionTrait>(
         }
     }
     Ok(result)
+}
+
+/// Snapshot projection and periodic reconciliation must classify the same
+/// active rows, including independent rule and workspace exhaustion.
+pub(crate) fn exhausted<'a>(
+    routes: impl Iterator<Item = &'a route::Model>,
+    cutoffs: &HashMap<Uuid, Workspace>,
+) -> Vec<crate::hub::flow::Exhausted> {
+    routes
+        .filter(|r| r.lifecycle_state == crate::dto::enums::RouteLifecycleState::Active)
+        .filter_map(|model| {
+            let workspace_exhausted = cutoffs
+                .get(&model.workspace_id)
+                .is_some_and(|w| !w.has_capacity);
+            let rule_exhausted = model
+                .traffic_limit_bytes
+                .is_some_and(|n| model.traffic_used_bytes >= n);
+            (workspace_exhausted || rule_exhausted).then_some(crate::hub::flow::Exhausted {
+                workspace: model.workspace_id,
+                route: model.id,
+                workspace_exhausted,
+                rule_exhausted,
+            })
+        })
+        .collect()
 }

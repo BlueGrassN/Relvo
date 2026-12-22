@@ -27,6 +27,7 @@ export function canOpenPage(path: string, me: MeResponse | null, items: readonly
     default: {
       // Unlisted plugin routes default to the administrative console.
       const item = items.find((entry) => entry.path === path);
+      if (item?.availableTo && !item.availableTo(me)) return false;
       if (item?.parentId === 'nodes' || item?.parentId === 'routes') return operator;
       return item?.group === 'portal' || canManageSecurity(me);
     }

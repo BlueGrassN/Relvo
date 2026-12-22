@@ -1,11 +1,18 @@
 //! Refuse a wrong-unit upgrade before creating a backup or restarting anything.
 use std::{fs, io::Read, os::unix::fs::MetadataExt, path::Path};
 
+use super::InitSystem;
 use crate::service::control;
 
-pub(super) fn verify(name: &str, binary: &Path, config: &Path) -> Result<(), &'static str> {
-    let pid = control::main_pid(name).map_err(|_| "the matching systemd agent is not running")?;
-    let mismatch = "running systemd agent does not match this executable and --config path";
+pub(super) fn verify(
+    name: &str,
+    binary: &Path,
+    config: &Path,
+    init: InitSystem,
+) -> Result<u32, &'static str> {
+    let pid =
+        control::main_pid(name, init).map_err(|_| "the matching managed agent is not running")?;
+    let mismatch = "running managed agent does not match this executable and --config path";
     let installed = fs::metadata(binary).map_err(|_| mismatch)?;
     for path in ["/proc/self/exe".to_owned(), format!("/proc/{pid}/exe")] {
         let live = fs::metadata(path).map_err(|_| mismatch)?;
@@ -22,5 +29,5 @@ pub(super) fn verify(name: &str, binary: &Path, config: &Path) -> Result<(), &'s
     {
         return Err(mismatch);
     }
-    Ok(())
+    Ok(pid)
 }

@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use ipnet::IpNet;
 use relvo_proto::v1::{EgressRulePolicy, RouteLifecycleState};
 use thiserror::Error;
+pub use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::dns::is_ssrf_forbidden_ip;
@@ -13,14 +14,16 @@ use crate::traits::{ConnPermit, TrafficInterceptor};
 use crate::types::{ConnectionContext, CoreError};
 
 mod occupancy;
+mod users;
+pub use users::UserBudgets;
 
 pub use occupancy::{GuardOccupancy, GuardPermit, MAX_TRACKED_IPS};
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Error, PartialEq, Eq)]
 pub enum GuardError {
     #[error("invalid source IP or CIDR: {0}")]
     InvalidSourceNetwork(String),
-    #[error("source IP {0} denied by policy")]
+    #[error("source denied by policy")]
     SourceDenied(IpAddr),
     #[error("connection limit reached")]
     ConnectionLimitReached,
@@ -38,6 +41,14 @@ pub enum GuardError {
     Port25Blocked,
     #[error("destination port 0 is invalid")]
     ZeroDestinationPort,
+}
+
+// Source addresses are available to the typed caller, never to routine
+// error reports, including the Debug chain of a wrapping error.
+impl std::fmt::Debug for GuardError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
 }
 
 impl From<GuardError> for CoreError {
@@ -98,21 +109,15 @@ impl SourceIpPolicy {
     }
 }
 
-fn parse_source_network(entry: &str) -> Result<IpNet, GuardError> {
+/// Parse an address as the data plane sees it, including IPv4-mapped IPv6.
+pub fn parse_source_network(entry: &str) -> Result<IpNet, GuardError> {
     let invalid = || GuardError::InvalidSourceNetwork(entry.to_owned());
     let network: IpNet = if entry.contains('/') {
         entry.parse().map_err(|_| invalid())?
     } else {
         IpNet::from(entry.parse::<IpAddr>().map_err(|_| invalid())?)
     };
-    // A CIDR contained within the mapped IPv6 range denotes the same IPv4 network.
-    if let IpNet::V6(v6) = network
-        && v6.prefix_len() >= 96
-        && let Some(v4) = v6.network().to_ipv4_mapped()
-    {
-        return IpNet::new(IpAddr::V4(v4), v6.prefix_len() - 96).map_err(|_| invalid());
-    }
-    Ok(network)
+    Ok(relvo_transport::proxy_proto::canonical_network(network))
 }
 
 /// Optional concurrency limits for `GuardModule`. `None` leaves that tier
@@ -123,6 +128,64 @@ pub struct GuardConfig {
     pub max_concurrent_per_ip: Option<NonZeroU32>,
 }
 
+/// Optional application policy shared by the rule's admission and pacing paths.
+/// The caller retains the returned permit until the flow or association ends.
+#[async_trait]
+pub trait FlowPolicy: Send + Sync + std::fmt::Debug {
+    fn unlimited(&self, _upload: bool) -> bool {
+        false
+    }
+
+    /// Opt in only when a live UDP association has no revocation, activity
+    /// or reply callbacks and neither direction needs a per-packet debit.
+    /// Admission and policy replacement still run for each association.
+    fn allows_udp_batch(&self) -> bool {
+        false
+    }
+
+    async fn admit(&self, ip: IpAddr, datagram: bool) -> Result<Box<dyn ConnPermit>, CoreError>;
+
+    /// Debit at least one and at most `bytes`. Exact requests debit the entire block.
+    async fn debit(&self, upload: bool, bytes: usize, exact: bool) -> usize;
+
+    /// Return unused capacity from a partial I/O reservation.
+    fn refund(&self, upload: bool, bytes: usize);
+}
+
+/// Local adapter for listeners delivered by an operator-provided socket backend.
+/// Only the destination port of a signed, direct target may be adjusted.
+pub trait ListenerAdapter: std::fmt::Debug + Send + Sync {
+    fn configure_tcp(&self, socket: &std::net::TcpListener) -> std::io::Result<()>;
+    fn configure_udp(&self, socket: &std::net::UdpSocket) -> std::io::Result<()>;
+    fn local_tcp(&self, stream: &tokio::net::TcpStream) -> std::io::Result<std::net::SocketAddr>;
+    fn read_udp(
+        &self,
+        socket: &tokio::net::UdpSocket,
+        buffer: &mut [u8],
+    ) -> std::io::Result<(usize, std::net::SocketAddr, std::net::SocketAddr)>;
+    fn reply_socket(
+        &self,
+        listener: &Arc<tokio::net::UdpSocket>,
+        local: std::net::SocketAddr,
+    ) -> std::io::Result<Arc<tokio::net::UdpSocket>>;
+    fn target_port(&self, destination: std::net::SocketAddr, base: u16) -> std::io::Result<u16>;
+}
+
+/// Synchronous ingress decisions based on a prepared local policy. The
+/// packet path must never wait for an external resolver or control request.
+pub trait Inspector: std::fmt::Debug + Send + Sync {
+    fn allows_source(&self, ip: IpAddr) -> bool;
+    /// Return None to request the next bytes of the bounded TCP prefix.
+    /// If no bytes are needed, return a decision on the initial empty slice.
+    fn allows_prefix(&self, ctx: &ConnectionContext, prefix: &[u8]) -> Option<bool>;
+}
+
+/// Optional local observer of newly granted TCP or UDP ingress permits.
+/// No socket, payload, credentials, or destination are available here.
+pub trait SourceObserver: std::fmt::Debug + Send + Sync {
+    fn admitted(&self, rule: Uuid, source: IpAddr, datagram: bool);
+}
+
 /// Community ingress interceptor: immutable policy paired with live permit counts.
 /// Updated policies can share the previous count ledger without relaxing either limit.
 #[derive(Debug, Default)]
@@ -130,6 +193,10 @@ pub struct GuardModule {
     sources: SourceIpPolicy,
     config: GuardConfig,
     occupancy: Arc<GuardOccupancy>,
+    pub(crate) policy: Option<Arc<dyn FlowPolicy>>,
+    pub(crate) listener: Option<Arc<dyn ListenerAdapter>>,
+    inspector: Option<Arc<dyn Inspector>>,
+    observer: Option<(Uuid, Arc<dyn SourceObserver>)>,
 }
 
 impl GuardModule {
@@ -160,6 +227,56 @@ impl GuardModule {
             sources,
             config,
             occupancy,
+            policy: None,
+            inspector: None,
+            observer: None,
+            listener: None,
+        }
+    }
+
+    pub fn set_source_observer(&mut self, rule: Uuid, observer: Arc<dyn SourceObserver>) {
+        self.observer = Some((rule, observer));
+    }
+
+    pub fn set_listener(&mut self, listener: Arc<dyn ListenerAdapter>) {
+        self.listener = Some(listener);
+    }
+
+    #[must_use]
+    pub fn with_inspector(mut self, inspector: Arc<dyn Inspector>) -> Self {
+        self.inspector = Some(inspector);
+        self
+    }
+
+    #[must_use]
+    pub fn with_flow_policy(mut self, policy: Arc<dyn FlowPolicy>) -> Self {
+        self.policy = Some(policy);
+        self
+    }
+
+    pub(crate) async fn admit(&self, ip: IpAddr, datagram: bool) -> Result<GuardPermit, CoreError> {
+        let mut permit = self.try_acquire_ip(ip)?;
+        if let Some(policy) = &self.policy {
+            permit.extra = Some(policy.admit(ip.to_canonical(), datagram).await?);
+        }
+        if let Some((rule, observer)) = &self.observer {
+            observer.admitted(*rule, ip.to_canonical(), datagram);
+        }
+        Ok(permit)
+    }
+
+    pub(crate) fn same_policy(&self, other: &Self) -> bool {
+        if !match (&self.listener, &other.listener) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        } {
+            return false;
+        }
+        match (&self.policy, &other.policy) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
         }
     }
 
@@ -185,7 +302,16 @@ impl GuardModule {
     /// live session to make room must run this first, so a packet from
     /// a denied source can never displace an admitted session.
     pub fn check_source(&self, ip: IpAddr) -> Result<(), GuardError> {
-        self.sources.check(ip)
+        let ip = ip.to_canonical();
+        self.sources.check(ip)?;
+        if self
+            .inspector
+            .as_ref()
+            .is_some_and(|inspector| !inspector.allows_source(ip))
+        {
+            return Err(GuardError::SourceDenied(ip));
+        }
+        Ok(())
     }
 
     /// Acquires a permit for one canonical source IP without I/O. Enforces
@@ -195,7 +321,7 @@ impl GuardModule {
     /// decrements both the global and the per-IP count.
     pub fn try_acquire_ip(&self, ip: IpAddr) -> Result<GuardPermit, GuardError> {
         let ip = ip.to_canonical();
-        self.sources.check(ip)?;
+        self.check_source(ip)?;
         self.occupancy.acquire(ip, self.config)
     }
 
@@ -217,12 +343,25 @@ impl GuardModule {
 
 #[async_trait]
 impl TrafficInterceptor for GuardModule {
+    fn listener(&self) -> Option<&dyn ListenerAdapter> {
+        self.listener.as_deref()
+    }
+    fn inspector(&self) -> Option<&dyn Inspector> {
+        self.inspector.as_deref()
+    }
+
     async fn check_and_acquire(
         &self,
         ctx: &ConnectionContext,
         _first_packet: Option<&[u8]>,
     ) -> Result<Box<dyn ConnPermit>, CoreError> {
-        Ok(Box::new(self.try_acquire_ip(ctx.client_addr)?))
+        Ok(Box::new(
+            self.admit(
+                ctx.client_addr,
+                ctx.protocol == relvo_proto::v1::Protocol::Udp,
+            )
+            .await?,
+        ))
     }
 }
 

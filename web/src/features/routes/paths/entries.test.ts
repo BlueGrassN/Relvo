@@ -44,9 +44,9 @@ describe('node based tunnels', () => {
   it('requires TLS at the managed listener and never silently changes a legacy transport or address', () => {
     expect(inventoryIssue(path, inventory)).toBeNull();
     const leg = nodeLeg(nodes[2], 'wss');
-    expect(leg).toMatchObject({ transport: 'wss', endpoint: '[2001:db8::3]:22000', automatic: true });
-    expect(inventoryIssue({ ...path, legs: [leg] }, inventory)).toBe('errors.tls');
-    expect(inventoryIssue({ ...path, legs: [{ ...leg, automatic: false }] }, inventory)).toBe('errors.tls');
+    expect(leg).toMatchObject({ transport: 'wss', endpoint: '', automatic: false });
+    expect(inventoryIssue({ ...path, legs: [leg] }, inventory)).toBe('errors.address');
+    expect(inventoryIssue({ ...path, legs: [{ ...leg, endpoint: '[2001:db8::3]:22000' }] }, inventory)).toBe('errors.tls');
     const custom = { ...leg, automatic: false, endpoint: 'legacy.example:8443' };
     expect(inventoryIssue({ ...path, legs: [custom] }, inventory)).toBeNull();
     expect(inventoryIssue(path, { ...inventory, pending: true })).toBe('loading');

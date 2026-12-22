@@ -38,9 +38,9 @@ it('preserves the status of a bodyless deletion and the server error metadata', 
   transport.mockResolvedValueOnce(new Response(null, { status: 204 }));
   await expect(deleteWithStatus('/item')).resolves.toMatchObject({ status: 204 });
   expect(transport.mock.lastCall![0].method).toBe('DELETE');
-  const error = { code: 'CONFLICT', message: 'stale', request_id: 'r1', params: { field: 'name' } };
+  const error = { code: 'CONFLICT', message: 'stale', request_id: 'r1', details: { field: 'name' } };
   transport.mockResolvedValueOnce(Response.json(error, { status: 409 }));
   await expect(apiRequest('PATCH', '/item', { body: {} })).rejects.toMatchObject({
-    status: 409, code: 'CONFLICT', requestId: 'r1', params: error.params,
+    status: 409, code: 'CONFLICT', requestId: 'r1', params: error.details,
   });
 });

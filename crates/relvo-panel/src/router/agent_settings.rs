@@ -23,32 +23,35 @@ use std::net::{IpAddr, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+/// Additional advertised address routed to the same private mTLS listener.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Address {
+pub(crate) struct AgentAlternate {
     pub host: String,
     pub port: u16,
 }
 
-#[derive(Serialize)]
-struct AgentSettings {
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentAddress {
+    pub host: String,
+    pub port: u16,
+    /// In dial order after the primary, up to 63 distinct additional addresses.
+    #[serde(default)]
+    pub alternates: Vec<AgentAlternate>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(crate) struct AgentSettings {
     host: String,
     port: u16,
+    alternates: Vec<AgentAlternate>,
     configured: bool,
     suggested_ip: Option<String>,
 }
 
-impl Address {
-    pub(crate) fn endpoint(&self, base: &str) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        format!("wss://{host}:{}{base}/agent-ws", self.port)
-    }
-
-    pub(crate) fn from_endpoint(endpoint: &str) -> Option<Self> {
+impl AgentAlternate {
+    fn parse(endpoint: &str) -> Option<Self> {
         let url = reqwest::Url::parse(endpoint).ok()?;
         let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
         Some(Self {
@@ -56,11 +59,66 @@ impl Address {
             port: url.port_or_known_default()?,
         })
     }
+}
+
+impl AgentAddress {
+    pub(crate) fn hosts(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.host.as_str()).chain(self.alternates.iter().map(|a| a.host.as_str()))
+    }
+
+    pub(crate) fn endpoints(&self, base: &str) -> Vec<String> {
+        std::iter::once((&self.host, self.port))
+            .chain(self.alternates.iter().map(|a| (&a.host, a.port)))
+            .map(|(name, port)| {
+                let host = if name.contains(':') {
+                    format!("[{name}]")
+                } else {
+                    name.clone()
+                };
+                let port = if port == 443 {
+                    String::new()
+                } else {
+                    format!(":{port}")
+                };
+                format!("wss://{host}{port}{base}/agent-ws")
+            })
+            .collect()
+    }
+
+    pub(crate) fn from_endpoints(endpoints: &[String]) -> Option<Self> {
+        let (first, rest) = endpoints.split_first()?;
+        let primary = AgentAlternate::parse(first)?;
+        Some(Self {
+            host: primary.host,
+            port: primary.port,
+            alternates: rest
+                .iter()
+                .map(|e| AgentAlternate::parse(e))
+                .collect::<Option<_>>()?,
+        })
+    }
+
+    pub(crate) fn normalize(&mut self, config: &crate::config::Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.alternates.len() < relvo_proto::MAX_CONTROL_ENDPOINTS,
+            "too many addresses"
+        );
+        self.host = config.control_host(&self.host, self.port)?;
+        let mut seen = std::collections::HashSet::from([(self.host.clone(), self.port)]);
+        for alternate in &mut self.alternates {
+            alternate.host = config.control_host(&alternate.host, alternate.port)?;
+            anyhow::ensure!(
+                seen.insert((alternate.host.clone(), alternate.port)),
+                "duplicate address"
+            );
+        }
+        Ok(())
+    }
 
     pub(crate) async fn load(db: &DatabaseConnection) -> anyhow::Result<Option<Self>> {
         let stmt = Statement::from_string(
             db.get_database_backend(),
-            "SELECT host, port FROM agent_control WHERE id=1",
+            "SELECT host, port, alternates FROM agent_control WHERE id=1",
         );
         let Some(row) = db.query_one_raw(stmt).await? else {
             return Ok(None);
@@ -68,6 +126,7 @@ impl Address {
         Ok(Some(Self {
             host: row.try_get("", "host")?,
             port: row.try_get::<i32>("", "port")?.try_into()?,
+            alternates: serde_json::from_str(&row.try_get::<String>("", "alternates")?)?,
         }))
     }
 
@@ -76,9 +135,9 @@ impl Address {
         // Both SQLite and PostgreSQL accept numbered $ parameters.
         txn.execute_raw(Statement::from_sql_and_values(
             db.get_database_backend(),
-            "INSERT INTO agent_control(id, host, port) VALUES (1, $1, $2)
-             ON CONFLICT(id) DO UPDATE SET host=excluded.host, port=excluded.port",
-            [self.host.clone().into(), i32::from(self.port).into()],
+            "INSERT INTO agent_control(id, host, port, alternates) VALUES (1, $1, $2, $3)
+             ON CONFLICT(id) DO UPDATE SET host=excluded.host, port=excluded.port, alternates=excluded.alternates",
+            [self.host.clone().into(), i32::from(self.port).into(), serde_json::json!(self.alternates).to_string().into()],
         ))
         .await?;
         AuditService::record_in(
@@ -89,7 +148,7 @@ impl Address {
             None,
             None,
             OUTCOME_SUCCESS,
-            Some(serde_json::json!({"host":self.host,"port":self.port})),
+            Some(serde_json::json!(self)),
         )
         .await?;
         txn.commit().await?;
@@ -114,9 +173,9 @@ fn suggested_ip() -> Option<String> {
 }
 
 pub(crate) struct Request {
-    pub address: Address,
+    pub address: AgentAddress,
     pub save_as: Option<Uuid>,
-    pub reply: oneshot::Sender<Result<Address, ApiError>>,
+    pub reply: oneshot::Sender<Result<AgentAddress, ApiError>>,
 }
 
 pub(crate) fn router() -> Router<AppState> {
@@ -133,26 +192,25 @@ async fn current(
     AuthSubjectExtractor(actor): AuthSubjectExtractor,
 ) -> Response {
     require_security_admin(&state.authorizer, &actor, None).await?;
-    let active = state
-        .control_endpoints()
-        .first()
-        .and_then(|url| Address::from_endpoint(url));
+    let active = AgentAddress::from_endpoints(&state.control_endpoints());
     let configured = active.is_some();
     // A failed bind at boot disables enrollment but keeps the saved
     // values visible so the admin can correct or retry the address.
     let address = match active {
         Some(active) => active,
-        None => Address::load(&state.db)
+        None => AgentAddress::load(&state.db)
             .await
             .map_err(|_| ApiError::internal("Cannot read Agent settings"))?
-            .unwrap_or_else(|| Address {
+            .unwrap_or_else(|| AgentAddress {
                 host: String::new(),
                 port: 9443,
+                alternates: Vec::new(),
             }),
     };
     Ok(Json(ApiResponse::new(AgentSettings {
         host: address.host,
         port: address.port,
+        alternates: address.alternates,
         configured,
         suggested_ip: suggested_ip(),
     })))
@@ -163,7 +221,7 @@ async fn apply(
     AuthSubjectExtractor(actor): AuthSubjectExtractor,
     method: Method,
     commands: Option<Extension<mpsc::Sender<Request>>>,
-    Json(address): Json<Address>,
+    Json(address): Json<AgentAddress>,
 ) -> Response {
     require_security_admin(&state.authorizer, &actor, None).await?;
     let Some(Extension(commands)) = commands else {
@@ -187,6 +245,7 @@ async fn apply(
     Ok(Json(ApiResponse::new(AgentSettings {
         host: address.host,
         port: address.port,
+        alternates: address.alternates,
         configured: !state.control_endpoints().is_empty(),
         suggested_ip: suggested_ip(),
     })))

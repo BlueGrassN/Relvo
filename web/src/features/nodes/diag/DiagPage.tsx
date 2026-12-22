@@ -1,7 +1,7 @@
 import { Activity, Gauge, Radio, Route, Waves } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useLocation, useSearchParams } from 'react-router';
+import { Link, useLocation, useSearchParams } from 'react-router';
 import { usePanelEvents } from '../../../app/PanelEvents';
 import { useSession } from '../../../features/auth/useSession';
 import { NetworkSwitch } from '../NetworkTools';
@@ -13,7 +13,8 @@ import { canRunThroughput } from './forms';
 import { ReachabilitySection, SegmentSection } from './Forms';
 import { ProgressError, ReachabilityCard, RttMatrix, SegmentChain, ThroughputGauge } from './Results';
 import { ThroughputSection } from './Throughput';
-import type { Edge } from './edges';
+import { DiagnosticResultContext, type Measurement } from './resultExtension';
+import { edgeTransport } from './edges';
 import '../network.css';
 import './diag.css';
 
@@ -49,22 +50,34 @@ function useDiagnosticRun() {
 }
 
 export function DiagPage() {
+  const { me, capabilities } = useSession();
+  const actor = [me?.user_id, me?.tenant_id, me?.role, me?.auth_method, me?.scopes, canRunThroughput(capabilities)];
+  return <Diagnostics key={JSON.stringify(actor)} />;
+}
+
+function Diagnostics() {
+  const Extension = useContext(DiagnosticResultContext);
   const { t } = useTranslation('diag');
   const [searchParams] = useSearchParams();
-  const { capabilities } = useSession();
+  const { me, capabilities } = useSession();
   const { subscribe, connected } = usePanelEvents();
-  const canThroughput = canRunThroughput(capabilities);
+  const operator = me?.role === 'super_admin';
+  const canThroughput = operator && me.scopes.includes('speedtest:run') && canRunThroughput(capabilities);
   const { state } = useLocation();
-  const [selection, setSelection] = useState<DiagTab>(state?.probingNodeId ? 'reachability' : 'segment');
+  const [selection, setSelection] = useState<DiagTab>(operator && state?.probingNodeId ? 'reachability' : 'segment');
   const tab = selection === 'throughput' && !canThroughput ? 'segment' : selection;
   const segment = useDiagnosticRun();
   const throughput = useDiagnosticRun();
-  const [measurement, setMeasurement] = useState<{ edge: Edge; pending: boolean } | null>(null);
+  const [measurement, setMeasurement] = useState<Measurement & { pending: boolean } | null>(null);
   const [probe, setProbe] = useState<Probe | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const latest = useRef<Partial<Record<DiagTab, string>>>({});
   const run = tab === 'segment' ? segment.run : tab === 'throughput' ? throughput.run : null;
   const progress = run?.progress ?? null;
+  const measured = measurement?.edge.observed && progress?.stage === 'completed' && tab === 'throughput'
+    ? measurement.edge.observed(progress.segments) : undefined;
+  const missingPath = tab === 'throughput' && !!measurement?.edge.observed && progress?.stage === 'completed' && !measured;
+  const result = measurement && measured ? { ...measurement, edge: { ...measurement.edge, ...measured } } : measurement;
   const hasResult = tab === 'reachability' ? !!probe : !!progress;
 
   useEffect(() => subscribe((event) => {
@@ -92,6 +105,7 @@ export function DiagPage() {
       <header className="rv-page-head">
         <div>
           <h1 className="rv-title">{t('title')}</h1>
+          {operator && <Link to="/dashboard#node-latency" state={{ viewMode: 'admin' }} className="text-sm text-primary">{t('matrix.links')}</Link>}
         </div>
         {typeof EventSource !== 'undefined' && (
           <span className="rv-badge net-status" role="status" data-status={connected ? 'online' : 'drain'}>
@@ -106,20 +120,27 @@ export function DiagPage() {
             <NetworkSwitch<DiagTab> label={t('title')} current={tab} onChange={setSelection} options={[
               { value: 'segment', label: t('tabs.segment'), icon: Route },
               ...(canThroughput ? [{ value: 'throughput' as const, label: t('tabs.throughput'), icon: Gauge }] : []),
-              { value: 'reachability', label: t('tabs.reachability'), icon: Radio },
+              ...(operator ? [{ value: 'reachability' as const, label: t('tabs.reachability'), icon: Radio }] : []),
             ]} />
           </div>
           <div className="net-params">
             {tab === 'segment' && (
               <SegmentSection key={searchParams.get('rule_id')} ruleIdParam={searchParams.get('rule_id') ?? ''}
-                onSubmitTask={onSubmitTask('segment')} onStart={onStart} onError={onError} />
+                onReset={() => {
+                  delete latest.current.segment;
+                  segment.clear();
+                  setNotice(null);
+                }}
+                onSubmitTask={onSubmitTask('segment')} onStart={id => { onStart(id); segment.begin(id); }}
+                onError={(error,id) => { if (latest.current.segment === id) segment.clear(); onError(error,id); }} />
             )}
             {tab === 'throughput' && canThroughput && (
-              <ThroughputSection pending={measurement?.pending ?? false}
-                onStart={(id, edge) => {
+              <ThroughputSection pending={Boolean(measurement?.pending || (progress && !progress.completed && !run?.timedOut))}
+                onStart={test => {
+                  const id = test.parameters.task_id;
                   onStart(id);
                   throughput.begin(id);
-                  setMeasurement({ edge, pending: true });
+                  setMeasurement({ ...test, pending: true });
                 }}
                 onSubmitTask={(id, response) => {
                   if (latest.current.throughput !== id) return;
@@ -157,24 +178,29 @@ export function DiagPage() {
           ) : (
             <div className="rv-enter space-y-4 p-5" aria-live="polite">
               {run?.timedOut && !progress?.completed && <p role="alert" className="text-danger">{t('live.timeout')}</p>}
-              <ProgressError progress={progress} />
+              <ProgressError progress={progress} member={!operator} />
               {progress && progress.maxSeq < 0 && !run?.timedOut && <p role="status">{t('live.waiting')}</p>}
               {tab === 'throughput' && measurement && (
                 <div className="net-test-result">
-                  <span>{measurement.edge.source.name} → {measurement.edge.target.name}</span>
-                  <span className="rv-badge">{measurement.edge.scheme.toUpperCase()}</span>
+                  <strong>{t(measurement.edge.path ? 'throughput.whole' : 'throughput.edge')}</strong>
+                  <span>{measurement.edge.path ? measured?.endpoint ?? measurement.edge.endpoint : measurement.edge.source.name + ' → ' + measurement.edge.target.name}</span>
+                  <span className="rv-badge">{edgeTransport(measurement.edge)}</span>
                 </div>
               )}
-              {tab === 'throughput' && !progress?.error && <ThroughputGauge progress={progress} />}
+              {missingPath && <p role="alert" className="text-danger">{t('throughput.incomplete')}</p>}
+              {tab === 'throughput' && !progress?.error && !missingPath && <ThroughputGauge progress={progress} />}
               {tab === 'reachability' && <ReachabilityCard result={probe?.result ?? null} />}
-              {progress && progress.maxSeq >= 0 && (tab === 'segment' || progress.segments.length > 0) && (
-                <SegmentChain segments={progress.segments} completed={progress.completed} />
+              {progress && progress.maxSeq >= 0 && (tab === 'segment' || (!measurement?.edge.path && progress.segments.length > 0)) && (
+                <SegmentChain member={!operator} segments={progress.segments} completed={progress.completed} />
               )}
             </div>
           )}
         </section>
       </div>
-      {run && run.matrix.length > 0 && (
+      {Extension && canThroughput && <div hidden={tab !== 'throughput'}>
+        <Extension measurement={measurement?.pending || missingPath ? null : result} progress={throughput.run?.progress ?? null} />
+      </div>}
+      {operator && tab === 'segment' && run && run.matrix.length > 0 && (
         <details className="net-matrix">
           <summary>{t('matrix.segments')}</summary>
           <RttMatrix rows={run.matrix} />

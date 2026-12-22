@@ -1,3 +1,5 @@
+import { AlertChannelTest } from './AlertChannelTest';
+import { CaRotationSettings } from './CaRotationSettings';
 import { AgentConnectionSettings } from './AgentConnectionSettings';
 import { PageActions } from '../../app/PageActions';
 import { Link } from 'react-router';
@@ -141,12 +143,14 @@ function SecuritySettingsForm({ initial }: { initial: SecuritySettings }) {
                 onChange={(e) => edit('alert_tg_api_base', e.target.value)} />
             </FormField>
           </div>
+          <AlertChannelTest key={JSON.stringify(initial)} channel="telegram" blocked={dirty || mutation.isPending} />
         </AlertChannel>
         <AlertChannel icon={Webhook} label={t('settings.accountSecurity.webhook')} enabled={webhookEnabled} toggle={value => edit('alert_webhook_enabled', value)} pending={mutation.isPending}>
           <FormField id="acct-webhook-url" label={t('settings.accountSecurity.alertWebhookUrl')}>
             <input id="acct-webhook-url" type="url" placeholder="https://" required={webhookEnabled} className="rv-field" value={webhookUrl ?? ''} disabled={mutation.isPending}
               onChange={(e) => edit('alert_webhook_url', e.target.value)} />
           </FormField>
+          <AlertChannelTest key={JSON.stringify(initial)} channel="webhook" blocked={dirty || mutation.isPending} />
         </AlertChannel>
         <AlertChannel icon={Mail} label={t('settings.accountSecurity.smtp')} enabled={smtpEnabled} toggle={value => edit('alert_smtp_enabled', value)} pending={mutation.isPending}>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -167,6 +171,7 @@ function SecuritySettingsForm({ initial }: { initial: SecuritySettings }) {
                 onChange={(e) => edit('alert_smtp_to', e.target.value)} />
             </FormField>
           </div>
+          <AlertChannelTest key={JSON.stringify(initial)} channel="smtp" blocked={dirty || mutation.isPending} />
         </AlertChannel>
       </section>
       {(dirty || mutation.isSuccess || mutation.isError) && (
@@ -207,6 +212,7 @@ export function SettingsPage() {
         </PageActions>
       </header>
       <AgentConnectionSettings key={me?.user_id} />
+      <CaRotationSettings key={JSON.stringify([me?.user_id, me?.tenant_id])} />
       {policy.isPending ? <p className="account-body" role="status">{t('settings.accountSecurity.loading')}</p>
         : policy.isError ? <div className="account-body">
           <RequestError error={policy.error} retry={() => void policy.refetch()} />

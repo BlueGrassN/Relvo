@@ -1,8 +1,10 @@
-import { useId, useMemo, useState } from 'react';
+import { Download } from 'lucide-react';
+import { useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { DataTable, type DataTableColumn } from '@/components/shared/DataTable';
 import {
   PREVIEW_ROW_FILTERS,
+  conflictingRow,
   errorKeyForCode,
   groupPreviewRows,
   summarizeRows,
@@ -12,8 +14,10 @@ import {
   type PreviewRow,
   type PreviewRowFilter,
 } from './importLogic';
+import { downloadCsv, previewCsv, previewStatus } from './importResults';
 
 const PREVIEW_ROWS_PER_PAGE = 20;
+const ROW_HEIGHT = 64;
 
 export interface ImportPreviewTableProps {
   rows: readonly PreviewRow[];
@@ -35,7 +39,10 @@ export interface ImportPreviewTableProps {
 export function ImportPreviewTable({ rows, fileWarnings, total, accepted, rejected }: ImportPreviewTableProps) {
   const { t } = useTranslation('import');
   // ImportPage keys this by preview generation so filter, page and selection never carry over.
-  const [{ filter, page }, setView] = useState<{ filter: PreviewRowFilter; page: number }>({ filter: 'all', page: 1 });
+  const [{ filter, page, offset }, setView] = useState<{ filter: PreviewRowFilter; page: number; offset: number }>({
+    filter: 'all', page: 1, offset: 0,
+  });
+  const viewport = useRef<HTMLDivElement>(null);
   const fileWarningsId = useId();
   const filterName = useId();
 
@@ -51,17 +58,28 @@ export function ImportPreviewTable({ rows, fileWarnings, total, accepted, reject
 
   const rowsByFilter = useMemo(() => groupPreviewRows(rows), [rows]);
   const matchingRows = rowsByFilter[filter];
+  const virtual = matchingRows.length > 100;
   const pageRows = useMemo(
-    () => matchingRows.slice((page - 1) * PREVIEW_ROWS_PER_PAGE, page * PREVIEW_ROWS_PER_PAGE),
-    [matchingRows, page],
+    () => matchingRows.slice(offset, offset + PREVIEW_ROWS_PER_PAGE),
+    [matchingRows, offset],
   );
+  const detailColumn = useMemo(() => matchingRows.some(row => !row.ok || row.warnings.length || row.limits), [matchingRows]);
+  function scroll(top: number, bottom: boolean) {
+    const row = Math.max(0, Math.floor(top / ROW_HEIGHT));
+    const target = Math.min(Math.max(row - 3, 0), matchingRows.length - PREVIEW_ROWS_PER_PAGE);
+    const next = bottom ? Math.ceil(matchingRows.length / PREVIEW_ROWS_PER_PAGE)
+      : Math.floor(row / PREVIEW_ROWS_PER_PAGE) + 1;
+    if (next !== page || target !== offset) setView({ filter, page: next, offset: target });
+  }
   const summary = useMemo(() => summarizeRows(rows), [rows]);
 
   const detailFor = (row: PreviewRow): string => {
     if (!row.ok && row.error) {
+      const number = conflictingRow(row);
+      if (number !== undefined) return t('previewTable.duplicateRow', { number });
       const rowKey = rowErrorKey(row.error, fileWarningCounts.has('warnings.direct_template'));
       const base = rowKey ? t(rowKey)
-        : t(errorKeyForCode(row.error.code), row.error.params?.field ? { field: row.error.params.field } : {});
+        : t(errorKeyForCode(row.error.code), row.error.details?.field ? { field: row.error.details.field } : {});
       return row.error.request_id ? `${base} (${row.error.request_id})` : base;
     }
     const labels: string[] = [];
@@ -88,7 +106,7 @@ export function ImportPreviewTable({ rows, fileWarnings, total, accepted, reject
         r.ok ? (
           <span className="rv-badge whitespace-nowrap bg-accent/10 text-accent">✓ {t('previewTable.accepted')}</span>
         ) : (
-          <span className="rv-badge whitespace-nowrap bg-danger/10 text-danger">✗ {t('previewTable.rejected')}</span>
+          <span className="rv-badge whitespace-nowrap bg-danger/10 text-danger">✗ {t(previewStatus(r))}</span>
         ),
     },
     { key: 'name', header: t('previewTable.columns.name'), render: (r) => r.remark ?? '—' },
@@ -117,7 +135,15 @@ export function ImportPreviewTable({ rows, fileWarnings, total, accepted, reject
 
   return (
     <section aria-label={t('preview')} className="rv-enter rv-card imp-panel">
-      <h2 className="imp-heading">{t('preview')}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="imp-heading">{t('preview')}</h2>
+        {rows.length > 0 && (
+          <button type="button" className="rv-btn imp-preview-download"
+            onClick={() => downloadCsv('import-preview.csv', previewCsv(rows, fileWarningCounts.has('warnings.direct_template'), t))}>
+            <Download size={16} aria-hidden />{t('export.preview')}
+          </button>
+        )}
+      </div>
       <p role="status" className="text-sm text-muted-foreground">
         {t('previewTable.summary.total', { count: total ?? summary.total })} ·{' '}
         {t('previewTable.summary.accepted', { count: accepted ?? summary.accepted })} ·{' '}
@@ -136,7 +162,7 @@ export function ImportPreviewTable({ rows, fileWarnings, total, accepted, reject
       <fieldset hidden={!rowsByFilter.warnings.length && !rowsByFilter.rejected.length} className="space-y-1">
         <legend className="text-sm font-medium">{t('previewTable.filters.label')}</legend>
         <div className="imp-radios">
-          {PREVIEW_ROW_FILTERS.map((option) => (
+          {PREVIEW_ROW_FILTERS.filter(option => option !== 'conflicts' || rowsByFilter.conflicts.length).map((option) => (
             <label key={option} className="flex items-center gap-1.5 text-sm">
               <input
                 type="radio"
@@ -144,7 +170,7 @@ export function ImportPreviewTable({ rows, fileWarnings, total, accepted, reject
                 value={option}
                 checked={filter === option}
                 className="accent-primary"
-                onChange={() => setView({ filter: option, page: 1 })}
+                onChange={() => setView({ filter: option, page: 1, offset: 0 })}
               />
               {t(`previewTable.filters.${option}`, { count: rowsByFilter[option].length })}
             </label>
@@ -152,14 +178,20 @@ export function ImportPreviewTable({ rows, fileWarnings, total, accepted, reject
         </div>
       </fieldset>
       <DataTable<PreviewRow>
+        key={filter}
         selectable={false}
-        columns={columns.filter(({ key }) => key !== 'detail' || pageRows.some(row => !row.ok || row.warnings.length || row.limits))}
+        viewport={virtual ? { ref: viewport, offset, rowHeight: ROW_HEIGHT, onScroll: scroll } : undefined}
+        columns={columns.filter(({ key }) => key !== 'detail' || detailColumn)}
         data={pageRows}
         rowKey={(row) => String(row.index)}
         page={page}
         perPage={PREVIEW_ROWS_PER_PAGE}
         total={matchingRows.length}
-        onPageChange={(nextPage) => setView((view) => ({ ...view, page: nextPage }))}
+        onPageChange={(nextPage) => {
+          const start = (nextPage - 1) * PREVIEW_ROWS_PER_PAGE;
+          if (virtual && viewport.current) viewport.current.scrollTop = start * ROW_HEIGHT;
+          else setView({ filter, page: nextPage, offset: start });
+        }}
         empty={filter === 'all' ? t('previewTable.summary.total', { count: 0 }) : t('previewTable.filters.empty')}
       />
       {pageRows.length > 0 && (

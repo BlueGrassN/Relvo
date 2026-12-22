@@ -25,7 +25,19 @@ fn fixture(assigned: bool) -> (FullSnapshot, SignedDeltaBatch) {
     };
     let mut required = vec![];
     if assigned {
+        r.protocol = relvo_proto::v1::Protocol::Tcp.into();
+        r.tunnel_direction = relvo_proto::v1::TunnelDirection::Forward.into();
+        r.pro_extensions.insert(
+            relvo_proto::stage::CAPABILITY.into(),
+            relvo_proto::stage::Stage {
+                plan: [7; 16],
+                remaining: 0,
+            }
+            .encode(),
+        );
+        required.push(relvo_proto::stage::CAPABILITY.into());
         r.hops.push(HopSpec {
+            origin: relvo_proto::v1::NodeOrigin::Local.into(),
             node_id: C.into(),
             scheme: "tls".into(),
             ..Default::default()
@@ -81,8 +93,8 @@ fn direct_and_assigned_full_delta_have_pinned_hashes_in_both_encoders() {
         ),
         (
             true,
-            "003b3a3a25418c3467b8451d965a4bbea095142ab8e3d3cbf879aacadae6e132",
-            "a34f31cbb18658579eee6814bf4cf8dca28a0ca17128f325d9f7cf63cbc60902",
+            "39b1e884f5570ae0d71450353171bcb48f8663227a46e26a067ec27e508aa315",
+            "d59b5d99d9f8fe83b38db407f9cdc527f77795f48057a9f364346f64482ad4df",
         ),
     ] {
         let (mut full, mut delta) = fixture(roles);
@@ -132,10 +144,21 @@ fn presence_recipient_role_position_and_predecessors_are_all_signed() {
             Err(SnapshotVerifyError::SnapshotHashMismatch)
         ));
     }
+    for i in [0, 16] {
+        let mut changed = full.clone();
+        changed.rules[0]
+            .pro_extensions
+            .get_mut(relvo_proto::stage::CAPABILITY)
+            .unwrap()[i] ^= 1;
+        assert!(matches!(
+            verify_full(&changed, &pubkey, &options, 500),
+            Err(SnapshotVerifyError::SnapshotHashMismatch)
+        ));
+    }
     full.rules[0].tunnel_assignment = None;
     assert!(matches!(
         verify_full(&full, &pubkey, &options, 500),
-        Err(SnapshotVerifyError::SnapshotHashMismatch)
+        Err(SnapshotVerifyError::MissingTransportCapability)
     ));
 }
 
@@ -159,8 +182,15 @@ fn valid_signature_without_critical_marker_is_insufficient_for_full_and_delta() 
         verify_delta(&delta, &panel_key, &verify_options, 5),
         Err(SnapshotVerifyError::MissingTunnelCapability)
     ));
+    full.required_extensions = vec![SIGNED_TUNNEL_ROLE_CAPABILITY.into()];
+    panel::sign_full(&signer, &mut full, 5);
+    assert!(matches!(
+        verify_full(&full, &panel_key, &verify_options, 5),
+        Err(SnapshotVerifyError::MissingTransportCapability)
+    ));
     full.required_extensions = vec![
         "not-a-standard-capability".into(),
+        relvo_proto::stage::CAPABILITY.into(),
         SIGNED_TUNNEL_ROLE_CAPABILITY.into(),
     ];
     panel::sign_full(&signer, &mut full, 5);

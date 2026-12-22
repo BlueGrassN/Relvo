@@ -62,7 +62,12 @@ for (const refreshAccount of [false, true]) {
       if (refreshAccount) await run(advanceClock);
       for (let round = 1; round <= 2; round++) {
         await run(focus);
-        await delay(round === 1 && refreshAccount ? 1450 : 650);
+        // Verify membership after all three requests finish, including a delayed session refresh.
+        // Keep the exact counts below so duplicate directory or account reads still fail.
+        for (let i = 0; i < 200; i++) {
+          if (groups >= round && authReads >= Number(refreshAccount) && members >= round * 3) break;
+          await delay(25);
+        }
         assert.equal(groups, round);
         assert.equal(authReads, Number(refreshAccount));
         assert.ok(members >= round * 3);

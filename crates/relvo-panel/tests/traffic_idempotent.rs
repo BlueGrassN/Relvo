@@ -372,7 +372,31 @@ async fn ws_hub_traffic_ack_idempotent_over_real_socket() {
         report.items.reverse(); // same distribution, different wire ordering
     }
 
+    // Browser credentials, even for the administrator, cannot submit
+    // counters. Only the authenticated control session above can write them.
     let operator = panel.login().await;
+    let (status, error) = rest_post_authed(
+        &panel,
+        &operator,
+        "/api/v1/traffic/batches",
+        serde_json::json!({
+            "node_id": n_in, "seq_id": 42, "reported_at_unix": latest, "items":[{
+                "route_id": route, "leg_role": "ingress", "raw_in_bytes": 999,
+                "raw_out_bytes": 0, "wire_rx_bytes": 999, "wire_tx_bytes": 0,
+                "diag_bytes": 0, "period_hour_unix": latest,
+            }]
+        }),
+    )
+    .await;
+    // The asset catch-all only accepts GET. The outer API error layer
+    // wraps its method rejection, and GET itself must return JSON.
+    assert_eq!(status, reqwest::StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(error["code"], "BAD_REQUEST");
+    assert!(error["request_id"].is_string());
+    assert!(error["details"].is_object());
+    let (status, error) = rest_get_authed(&panel, &operator, "/api/v1/traffic/batches").await;
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(error["code"], "NOT_FOUND");
     let (status, body) = rest_get_authed(
         &panel,
         &operator,

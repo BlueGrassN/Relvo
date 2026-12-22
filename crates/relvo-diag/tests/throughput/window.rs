@@ -3,7 +3,29 @@ use relvo_core::metrics::RuleMetrics;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, duplex};
 
-const PREFIX: &[u8] = b"\xe1\x01\x01\x00\x00\x00\x04a";
+fn sample_window() -> Window {
+    let mut window = Window::new(
+        &relvo_proto::v1::DiagThroughputPermit {
+            protocol: "tcp".into(),
+            streams: 1,
+            duration_secs: 1,
+            payload_bytes: 1024,
+            probe_id: "a".into(),
+            ..Default::default()
+        },
+        std::sync::Arc::default(),
+    )
+    .unwrap();
+    // Exercise the block parser with a deliberately small byte fixture.
+    window.bytes = 4;
+    window
+}
+
+fn prefix() -> Vec<u8> {
+    let mut request = offer(&sample_window()).unwrap();
+    request.push(0);
+    request
+}
 
 async fn exchange(bytes: &[u8]) -> (Result<u32, CoreError>, Vec<u8>) {
     let metrics = RuleMetrics::default();
@@ -14,7 +36,12 @@ async fn exchange(bytes: &[u8]) -> (Result<u32, CoreError>, Vec<u8>) {
         deadline: Instant::now() + Duration::from_secs(1),
         metrics: &metrics,
     };
-    let result = receive(&transfer, &mut server, PREFIX, 4).await;
+    let window = sample_window();
+    let result = async {
+        let lane = accept(&transfer, &mut server, &offer(&window)?, &window).await?;
+        receive(&transfer, &mut server, &lane, None).await
+    }
+    .await;
     drop(server);
     let mut response = Vec::new();
     client.read_to_end(&mut response).await.unwrap();
@@ -31,8 +58,8 @@ async fn exchange(bytes: &[u8]) -> (Result<u32, CoreError>, Vec<u8>) {
 
 #[tokio::test]
 async fn forged_prefixes_never_receive_ready() {
-    for offset in [0, 1, 6, 7] {
-        let mut wrong = PREFIX.to_vec();
+    for offset in 0..prefix().len() {
+        let mut wrong = prefix();
         wrong[offset] ^= 1;
         let (result, response) = exchange(&wrong).await;
         assert!(result.is_err());
@@ -48,11 +75,11 @@ async fn only_confirm_an_exactly_terminated_bounded_upload() {
         b"\0\x04a",
         b"\0\x04abcd\0\x01a",
     ] {
-        let (result, response) = exchange(&[PREFIX, suffix].concat()).await;
+        let (result, response) = exchange(&[prefix().as_slice(), suffix].concat()).await;
         assert!(result.is_err());
         assert_eq!(response, [READY]);
     }
-    let (result, response) = exchange(&[PREFIX, b"\0\x04abcd\0\0"].concat()).await;
+    let (result, response) = exchange(&[prefix().as_slice(), b"\0\x04abcd\0\0"].concat()).await;
     assert_eq!(result.unwrap(), 4);
     assert_eq!(response, [READY, 0, 0, 0, 4]);
 }

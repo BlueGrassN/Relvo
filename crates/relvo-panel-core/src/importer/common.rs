@@ -116,7 +116,7 @@ pub(crate) fn err_item(
         code: err.code,
         message: err.message.to_string(),
         params,
-        request_id: None,
+        request_id: uuid::Uuid::new_v4().to_string(),
     };
     ImportItemReport {
         index,

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDown, ArrowUp, ArrowUpDown, Inbox, LoaderCircle } from 'lucide-react';
 import { applyRowClick } from './selection';
@@ -30,6 +30,15 @@ export interface DataTableProps<Row> {
   empty?: ReactNode;
   /** Hide selection controls on read-only lists. */
   selectable?: boolean;
+  /** Exclude restricted rows from both checkbox and Shift-range selection. */
+  isRowSelectable?: (row: Row) => boolean;
+  /** For large read-only lists, data contains only a fixed-height window. */
+  viewport?: {
+    ref: RefObject<HTMLDivElement | null>;
+    offset: number;
+    rowHeight: number;
+    onScroll: (top: number, bottom: boolean) => void;
+  };
   /**
    * Controlled selection; omit for internal state.
    * Persistence semantics (deliberate): selection is NOT cleared on
@@ -67,6 +76,8 @@ export function DataTable<Row>({
   error,
   empty,
   selectable = true,
+  isRowSelectable,
+  viewport,
   selectedKeys,
   onSelectionChange,
   sort,
@@ -84,10 +95,18 @@ export function DataTable<Row>({
   }, [page, data]);
 
   const orderedKeys = useMemo(() => data.map((row, index) => rowKey(row, index)), [data, rowKey]);
+  const selectionKeys = useMemo(() => isRowSelectable
+    ? orderedKeys.filter((_, index) => isRowSelectable(data[index]))
+    : orderedKeys, [orderedKeys, data, isRowSelectable]);
   const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const spacer = (count: number) => viewport && count > 0 ? (
+    <tr aria-hidden="true" className="rv-spacer">
+      <td colSpan={columns.length + Number(selectable)} style={{ height: count * viewport.rowHeight }} />
+    </tr>
+  ) : null;
 
   const applySelection = (key: string, shiftKey: boolean) => {
-    const result = applyRowClick(selected, anchor, key, orderedKeys, shiftKey);
+    const result = applyRowClick(selected, anchor, key, selectionKeys, shiftKey);
     setAnchor(result.anchor);
     if (selectedKeys === undefined) setInternalSelected(result.selected);
     onSelectionChange?.(result.selected);
@@ -100,8 +119,11 @@ export function DataTable<Row>({
 
   return (
     <div className="rv-card overflow-hidden">
-      <div className="overflow-x-auto">
-        <table className="rv-table" aria-busy={loading}>
+      <div ref={viewport?.ref} className={viewport ? 'overflow-x-auto rv-window' : 'overflow-x-auto'}
+        tabIndex={viewport ? 0 : undefined}
+        onScroll={viewport ? ({ currentTarget: el }) =>
+          viewport.onScroll(el.scrollTop, el.scrollTop + el.clientHeight >= el.scrollHeight - 1) : undefined}>
+        <table className="rv-table" aria-busy={loading} aria-rowcount={viewport ? total + 1 : undefined}>
           <thead>
             <tr>
               {selectable && <th scope="col" className="w-10">
@@ -138,6 +160,7 @@ export function DataTable<Row>({
             </tr>
           </thead>
           <tbody>
+            {viewport && spacer(viewport.offset)}
             {loading ? (
               <tr>
                 <td colSpan={columns.length + Number(selectable)} className="text-muted-foreground">
@@ -166,15 +189,19 @@ export function DataTable<Row>({
             ) : (
               data.map((row, index) => {
                 const key = orderedKeys[index] ?? String(index);
-                const isSelected = selected.has(key);
+                const allowed = !isRowSelectable || isRowSelectable(row);
+                const isSelected = allowed && selected.has(key);
                 return (
                   <tr
                     key={key}
+                    aria-rowindex={viewport ? viewport.offset + index + 2 : undefined}
+                    style={viewport ? { height: viewport.rowHeight } : undefined}
                     aria-selected={selectable ? isSelected : undefined}
                   >
                     {selectable && <td>
                       <input
                         type="checkbox"
+                        disabled={!allowed}
                         checked={isSelected}
                         aria-label={t('table.selectRow')}
                         className="block size-4"
@@ -186,13 +213,14 @@ export function DataTable<Row>({
                     </td>}
                     {columns.map((column) => (
                       <td key={column.key}>
-                        {column.render(row)}
+                        {viewport && column.key !== columns[0].key ? <div>{column.render(row)}</div> : column.render(row)}
                       </td>
                     ))}
                   </tr>
                 );
               })
             )}
+            {viewport && spacer(total - viewport.offset - data.length)}
           </tbody>
         </table>
       </div>

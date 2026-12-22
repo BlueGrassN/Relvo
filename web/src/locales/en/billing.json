@@ -9,11 +9,10 @@
     "scope": "You are acting as a super administrator. Rules and grants belong to this workspace. Quota policies are shared across workspaces.",
     "target": "Target workspace {{workspace}}",
     "failed": "Could not load entry rules. Reload to try again.",
-    "unavailable": "This workspace has no active entry you can reuse. Ask your administrator to set up a first rule that fits your plan."
+    "unavailable": "This workspace has no active entry you can reuse. Ask your administrator to set up a first rule that follows the quota policy."
   },
   "quota": {
-    "managed": "Managed by the issuer. Workspace permissions still apply.",
-    "unlimited": "Unlimited",
+    "readOnly": "This allocation is read-only.",
     "used": "Quota Used",
     "limit": "Total Quota",
     "remaining": "Quota Remaining",
@@ -60,7 +59,7 @@
       "trafficLimitBytes": "Traffic limit (bytes)",
       "workspaceMissing": "No workspace selected for this session; grant creation is unavailable.",
       "grantIdentity": "Grant {{grant}} · Workspace {{workspace}} · Policy {{policy}}",
-      "grantWarning": "Permanently remove grant {{grant}} from workspace {{workspace}}? This removes the package and its remaining allowance. If this is the last grant, workspace grant limits no longer apply. Individual route limits still apply.",
+      "grantWarning": "Permanently remove grant {{grant}} from workspace {{workspace}}? This removes the remaining allowance from this grant. If this is the last grant, workspace grant limits no longer apply. Individual route limits still apply.",
       "resetWarning": "Reset usage for grant {{grant}} in workspace {{workspace}}?",
       "removeGrant": "Remove grant",
       "confirmRemove": "Confirm removal",
@@ -103,7 +102,7 @@
   },
   "tracks": {
     "ingressOnly": "User traffic counts ingress only",
-    "nodeNic": "Node traffic comes from the network interface"
+    "nodeNic": "Node usage counts forwarded traffic at each hop"
   },
   "formula": {
     "base": "Base Bytes",

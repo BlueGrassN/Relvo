@@ -38,7 +38,7 @@ describe('traffic chart', () => {
   });
 
   it('shows measured zeros and suppresses unavailable tracks', async () => {
-    const sample = { bucket: '2026-06-30T00:00:00Z', billed: 0, wire: 0, nicCounted: 0 };
+    const sample = { bucket: '2026-06-30T00:00:00Z', billed: 0, wire: 0, forwardRx: 2, forwardTx: 5, nicCounted: 0 };
     const admin = await renderChart('en', { points: [sample] });
     const portal = await renderChart('en', { points: [sample], admin: false });
     const minute = await renderChart('en', { points: [sample], bucket: 'minute' });
@@ -49,6 +49,9 @@ describe('traffic chart', () => {
     }
     expect(admin).toContain(en.dashboard.chart.nicCounted);
     expect(portal).not.toContain(en.dashboard.chart.nicCounted);
-    expect(minute).not.toContain(en.dashboard.chart.nicCounted);
+    expect(minute).toContain(en.dashboard.chart.nicCounted);
+    expect(minute).toContain(en.dashboard.chart.forwardRx);
+    expect(minute).toContain(en.dashboard.chart.forwardTx);
+    expect(portal).not.toContain(en.dashboard.chart.forwardRx);
   });
 });

@@ -78,7 +78,9 @@ fn service_state(spec: &PanelServiceSpec) -> String {
 /// Panel config path the rendered units pass explicitly (deploy
 /// parity: `install.sh` creates it empty-if-absent; empty TOML =
 /// built-in defaults).
-const PANEL_CONFIG_PATH: &str = "/etc/relvo/relvo-panel.toml";
+fn service_config(spec: &PanelServiceSpec) -> String {
+    format!("/etc/relvo/{}.toml", spec.name)
+}
 
 /// systemd unit content. `CAP_NET_BIND_SERVICE` is unconditional
 /// (Ambient + Bounding, deploy parity): the panel may be
@@ -97,7 +99,7 @@ LimitNOFILE=1048576\nReadWritePaths={state}\n\n\
 [Install]\nWantedBy=multi-user.target\n",
         description = spec.description,
         binary = spec.binary_path,
-        config = PANEL_CONFIG_PATH,
+        config = service_config(spec),
         user = spec.user,
         group = spec.group,
         state = state,
@@ -113,14 +115,16 @@ pub fn render_openrc(spec: &PanelServiceSpec) -> String {
     } else {
         ""
     };
+    // `OpenRC` opens logs as the unprivileged service user. Ensure the
+    // file exists before dropping privileges, including after rotation.
     format!(
         "#!/sbin/openrc-run\numask 077\nname=\"{name}\"\ndescription=\"{description}\"\n\
 command=\"{binary}\"\ncommand_args=\"--config {config}\"\ncommand_user=\"{user}:{group}\"\n\
-pidfile=\"/run/{name}.pid\"\ndirectory=\"{state}\"\ncommand_background=true\noutput_log=\"/var/log/{name}.log\"\nerror_log=\"/var/log/{name}.log\"\n{cap}",
+pidfile=\"/run/{name}.pid\"\ndirectory=\"{state}\"\ncommand_background=true\noutput_log=\"/var/log/{name}.log\"\nerror_log=\"/var/log/{name}.log\"\n{cap}start_pre() {{\n\tcheckpath -f -m 0600 -o \"$command_user\" \"$output_log\"\n}}\n",
         name = spec.name,
         description = spec.description,
         binary = spec.binary_path,
-        config = PANEL_CONFIG_PATH,
+        config = service_config(spec),
         user = spec.user,
         group = spec.group,
         state = service_state(spec),
@@ -285,7 +289,18 @@ impl PanelCommandRunner for ProdPanelCommandRunner {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .map_err(|_| PanelServiceError::CommandSpawn)?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(
+                        program.as_str(),
+                        "useradd" | "groupadd" | "adduser" | "addgroup"
+                    )
+                {
+                    PanelServiceError::Io(error.kind())
+                } else {
+                    PanelServiceError::CommandSpawn
+                }
+            })?;
         let mut capped = out.stdout;
         capped.truncate(64 * 1024);
         Ok((
@@ -421,8 +436,8 @@ impl PanelPathSet {
         self.state_dir.join(&spec.name)
     }
     #[must_use]
-    fn config_path(&self) -> PathBuf {
-        self.etc_dir.join("relvo-panel.toml")
+    fn config_path(&self, spec: &PanelServiceSpec) -> PathBuf {
+        self.etc_dir.join(format!("{}.toml", spec.name))
     }
     #[must_use]
     pub fn log_path(&self, spec: &PanelServiceSpec) -> PathBuf {
@@ -566,44 +581,22 @@ impl<R: PanelCommandRunner, P: PanelPrivilegeProbe> PanelServiceManager<R, P> {
 
     /// Ensure the rendered unit's service user exists (FHS layout
     /// only; procd runs as root by convention). Mirrors the agent
-    /// `ServiceManager`: argv-array runner calls only, second
-    /// `useradd` form as fallback, loud failure otherwise.
+    /// `ServiceManager` and the install script on shadow and `BusyBox` hosts.
     #[cfg(unix)]
     fn ensure_service_user(&self, spec: &PanelServiceSpec) -> Result<(), PanelServiceError> {
         if self.init == InitSystem::Procd || !self.is_fhs_layout() {
             return Ok(());
         }
         self.require_root()?;
-        let exists = self.runner.run(&["id".to_owned(), spec.user.clone()])?.0 == Some(0);
-        if exists {
-            return Ok(());
-        }
-        let primary = vec![
-            "useradd".to_owned(),
-            "--system".to_owned(),
-            "--no-create-home".to_owned(),
-            "--shell".to_owned(),
-            "/usr/sbin/nologin".to_owned(),
-            "-U".to_owned(),
-            spec.user.clone(),
-        ];
-        if self.runner.run(&primary)?.0 == Some(0) {
-            return Ok(());
-        }
-        let fallback = vec![
-            "useradd".to_owned(),
-            "-r".to_owned(),
-            "-M".to_owned(),
-            "-s".to_owned(),
-            "/sbin/nologin".to_owned(),
-            "-g".to_owned(),
-            spec.group.clone(),
-            spec.user.clone(),
-        ];
-        if self.runner.run(&fallback)?.0 == Some(0) {
-            return Ok(());
-        }
-        Err(PanelServiceError::CommandFailed)
+        validate_spec_name(&spec.user)?;
+        validate_spec_name(&spec.group)?;
+        relvo_sys_io::service_account::ensure(
+            &spec.user,
+            &spec.group,
+            &PanelServiceError::Io(std::io::ErrorKind::NotFound),
+            PanelServiceError::CommandFailed,
+            |argv| self.runner.run(argv).map(|out| out.0),
+        )
     }
 
     /// Keep the shared parent traversable. Each service owns only its state directory.
@@ -664,8 +657,8 @@ impl<R: PanelCommandRunner, P: PanelPrivilegeProbe> PanelServiceManager<R, P> {
         fs::create_dir_all(self.paths.spec_state_dir(spec))?;
         #[cfg(unix)]
         self.chown_service_dirs(spec)?;
-        ensure_default_config(&self.paths.config_path())?;
-        let staged = self.paths.bin_dir.join(".relvo-panel.new");
+        ensure_default_config(&self.paths.config_path(spec))?;
+        let staged = self.paths.bin_dir.join(format!(".{}.new", spec.name));
         fs::copy(source_binary, &staged)?;
         #[cfg(unix)]
         apply_mode(&staged, 0o755)?;
@@ -709,7 +702,7 @@ impl<R: PanelCommandRunner, P: PanelPrivilegeProbe> PanelServiceManager<R, P> {
         }
         if purge {
             ignore_missing(fs::remove_dir_all(self.paths.spec_state_dir(spec)))?;
-            ignore_missing(fs::remove_file(self.paths.config_path()))?;
+            ignore_missing(fs::remove_file(self.paths.config_path(spec)))?;
             ignore_missing(fs::remove_file(self.paths.binary_path(spec)))?;
         }
         Ok(())
@@ -794,6 +787,50 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn named_install_and_purge_leave_the_default_instance_untouched() {
+        let spec = PanelServiceSpec {
+            name: "relvo-panel-east".into(),
+            binary_path: "/usr/local/bin/relvo-panel-east".into(),
+            ..PanelServiceSpec::default()
+        };
+        let base = PanelServiceSpec::default();
+        for init in [InitSystem::Systemd, InitSystem::OpenRc, InitSystem::Procd] {
+            let root = std::env::temp_dir().join(format!("relvo-{}", uuid::Uuid::new_v4()));
+            let paths = PanelPathSet::for_init(&root, init);
+            let original = [
+                paths.binary_path(&base),
+                paths.config_path(&base),
+                paths.unit_path(&base, init),
+                paths.spec_state_dir(&base).join("panel.db"),
+            ];
+            for path in &original {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "existing").unwrap();
+            }
+            let executable = root.join("input");
+            fs::write(&executable, "candidate").unwrap();
+            apply_mode(&executable, 0o755).unwrap();
+            let unit = paths.unit_path(&spec, init);
+            let config = paths.config_path(&spec);
+            let manager = PanelServiceManager::new(Supervisor::default(), Root, paths, init);
+            manager.install(&spec, &executable).unwrap();
+            assert!(config.is_file());
+            assert!(
+                fs::read_to_string(&unit)
+                    .unwrap()
+                    .contains("/etc/relvo/relvo-panel-east.toml")
+            );
+            manager.uninstall(&spec, true).unwrap();
+            assert!(!unit.exists() && !config.exists());
+            for path in &original {
+                assert_eq!(fs::read_to_string(path).unwrap(), "existing");
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn procd_rejects_conflicting_state_before_installing_a_unit() {
         let root = std::env::temp_dir().join(format!("relvo-{}", uuid::Uuid::new_v4()));
@@ -803,7 +840,7 @@ mod tests {
             paths.spec_state_dir(&spec),
             root.join("etc/relvo/relvo-panel")
         );
-        assert!(render_procd(&spec).contains("cwd \"/etc/relvo/relvo-panel\""));
+        assert!(render_procd(&spec).contains("\"$NAME\" \"/etc/relvo/relvo-panel\" \"$PROG\""));
         let alternate = root.join("var/lib/relvo/relvo-panel");
         fs::create_dir_all(&alternate).unwrap();
         fs::write(alternate.join("panel.db"), b"database").unwrap();
@@ -883,7 +920,12 @@ mod tests {
         assert!(openrc.contains("command_user=\"relvo-panel:relvo-panel\""));
         assert!(openrc.contains("command_args=\"--config /etc/relvo/relvo-panel.toml\""));
         assert!(openrc.contains("umask 077\n"));
+        assert!(openrc.contains(
+            "start_pre() {\n\tcheckpath -f -m 0600 -o \"$command_user\" \"$output_log\"\n}"
+        ));
         let procd = render_procd(&spec);
+        assert!(procd.contains("cd \"$1\" && shift && exec \"$@\""));
+        assert!(!procd.contains("procd_set_param cwd"));
         assert!(procd.contains("\"--config\" \"/etc/relvo/relvo-panel.toml\""));
         assert!(!procd.contains("command_user="));
     }
@@ -971,3 +1013,7 @@ mod tests {
         assert_eq!(logs_argv("relvo-panel", InitSystem::OpenRc), None);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "service/account_tests.rs"]
+mod account_tests;

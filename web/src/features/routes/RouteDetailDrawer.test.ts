@@ -25,6 +25,7 @@ vi.mock('react-i18next', () => ({
 vi.mock('@/lib/boot', () => ({
   getBootConfig: () => ({ secretBasePath: '', apiBasePath: '/api/v1' }),
 }));
+vi.mock('@/app/PanelEvents', () => ({ usePanelEvents: () => ({ subscribe: () => () => {} }) }));
 vi.mock('@/components/shared/HopChainBadge', () => ({ HopChainBadge: () => null }));
 
 import { ApiClientError } from '../../api/client';
@@ -100,6 +101,38 @@ describe('route usage history', () => {
 });
 
 describe('live route detail drawer', () => {
+  it.each(['suspended', 'suspended_extension'] as const)('keeps %s withheld paths out of edit and resume', (state) => {
+    const client = new QueryClient();
+    client.setQueryData(routeDetailQueryOptions(ID).queryKey, {
+      ...row(ID, state, 'owned'), management: 'unavailable', hops: [], targets: [],
+    });
+    const markup = drawer(client);
+    expect(markup).toContain('management.unavailable');
+    expect(markup).toContain('lifecycle.' + state);
+    expect(markup).not.toContain('actions.resume');
+    expect(markup).not.toContain('actions.edit');
+    expect(markup).not.toContain('drawer.diagnose');
+    for (const action of ['delete', 'extend', 'adjustTraffic']) expect(markup).toContain('actions.' + action);
+    client.clear();
+  });
+
+  it.each(['managed', 'released'] as const)('only offers deletion after release (%s)', (management) => {
+    const client = new QueryClient();
+    for (const hidden of [true, false]) {
+      const rule = row(ID, 'active', 'controlled');
+      client.setQueryData(routeDetailQueryOptions(ID).queryKey, {
+        ...rule, management, targets: hidden ? [] : rule.targets,
+      });
+      const markup = drawer(client);
+      expect(markup).toContain('management.' + management);
+      for (const action of ['edit', 'resume', 'suspend', 'extend', 'adjustTraffic']) {
+        expect(markup).not.toContain('actions.' + action);
+      }
+      expect(markup.includes('actions.delete')).toBe(management === 'released');
+    }
+    client.clear();
+  });
+
   it('subscribes only while open and follows pause, resume and edit invalidations', async () => {
     const client = new QueryClient();
     const options = routeDetailQueryOptions(ID);
@@ -178,11 +211,19 @@ describe('live route detail drawer', () => {
       listen_port_start: port,
       listen_port_end: port + 1,
     });
-    // The status endpoint repeats the configured start for both rows.
+    // Only the current listener can report a port. Ignore a stale failed observation.
     const statuses: RouteNodeStatusResponse[] = [
       {
         route_id: ID, node_id: 'receiver-node', state: 'synced', applied_version: 2,
-        updated_at: '2026-01-01T00:00:01Z', actual_listen_port: port,
+        updated_at: '2026-01-01T00:00:01Z', actual_listen_port: null,
+      },
+      {
+        route_id: ID, node_id: 'bound-node', state: 'bound', applied_version: 2,
+        updated_at: '2026-01-01T00:00:03Z', actual_listen_port: 48101,
+      },
+      {
+        route_id: ID, node_id: 'ready-node', state: 'received', applied_version: 2,
+        updated_at: '2026-01-01T00:00:04Z', actual_listen_port: port,
       },
       {
         route_id: ID, node_id: 'failed-node', state: 'failed', applied_version: 2,
@@ -198,11 +239,15 @@ describe('live route detail drawer', () => {
     expect(overview).toContain('47101-47102');
     expect(nodeStatus).not.toContain('47101');
     expect(nodeStatus).toContain('drawer.listenerNotVerified');
+    expect(nodeStatus).toContain('drawer.observedPort');
+    expect(nodeStatus).toContain('48101');
+    expect(nodeStatus).toContain('syncState.bound');
+    expect(nodeStatus).toContain('syncState.received');
     expect(nodeStatus).toContain('syncState.synced');
     expect(nodeStatus).toContain('syncState.failed');
     expect(nodeStatus).toContain('drawer.statusUpdatedAt');
     expect(renderedTimes(nodeStatus)).toEqual([
-      '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z',
+      '2026-01-01T00:00:01Z', '2026-01-01T00:00:03Z', '2026-01-01T00:00:04Z', '2026-01-01T00:00:02Z',
     ]);
     expect(nodeStatus).toContain('drawer.syncReason');
     expect(nodeStatus).toContain('AddrInUse: port already in use');

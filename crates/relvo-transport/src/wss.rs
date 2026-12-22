@@ -110,6 +110,10 @@ pub struct WssTransportModule {
 }
 
 impl WssTransportModule {
+    pub(crate) fn listener_path(&self) -> &PathAndQuery {
+        &self.path
+    }
+
     pub fn new(tls: TlsTransportModule, path: &str) -> TransportResult<Self> {
         let path = parse_path(path)?;
         Ok(Self { tls, path })

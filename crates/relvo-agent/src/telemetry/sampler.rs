@@ -7,10 +7,8 @@
 //!
 //! Sampler contract (spec): only non-zero drained counters produce an
 //! item, every item carries its `leg_role`, and `period_hour_unix` is
-//! the first drain time in Unix seconds, even after retries.
-//! Core atomics do not carry packet timestamps; this sampler cannot split an
-//! undrained interval or a long-lived relay total by byte arrival time. Only
-//! counters actually recorded by each data path are reported.
+//! the accepted write time in Unix seconds for payload, and drain time
+//! for untimed counters. Retrying an append never changes either value.
 
 use std::sync::{Arc, Mutex};
 
@@ -30,6 +28,47 @@ pub use registry::RuleMetricsRegistry;
 /// compile and diag serving, never a registry-local fork.
 pub type MetricsResolver = Arc<dyn Fn(Uuid) -> Arc<RuleMetrics> + Send + Sync>;
 
+/// Keep local drain boundaries until the WAL assigns sequence numbers.
+/// Sample seconds within one drain belong to a single rounding window.
+#[derive(Default)]
+pub(crate) struct Drains {
+    pub items: Vec<TrafficDeltaItem>,
+    pub cuts: Vec<usize>,
+}
+
+impl From<Vec<TrafficDeltaItem>> for Drains {
+    fn from(items: Vec<TrafficDeltaItem>) -> Self {
+        Self {
+            items,
+            cuts: vec![],
+        }
+    }
+}
+
+impl Drains {
+    fn append(&mut self, other: Self) {
+        if self.items.is_empty() {
+            *self = other;
+        } else if !other.items.is_empty() {
+            let base = self.items.len();
+            self.cuts.push(base);
+            self.cuts.extend(other.cuts.into_iter().map(|n| n + base));
+            self.items.extend(other.items);
+        }
+    }
+
+    pub fn discard_prefix(&mut self, n: usize) {
+        self.items.drain(..n);
+        self.cuts.retain_mut(|cut| {
+            if *cut <= n {
+                return false;
+            }
+            *cut -= n;
+            true
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct TrafficSampler {
     local_node: Uuid,
@@ -37,7 +76,7 @@ pub struct TrafficSampler {
     resolver: Option<MetricsResolver>,
     /// Only already-drained, not-yet-appended observations belong here.
     /// Never put them back in the live, untimestamped core atomics.
-    retained: Arc<Mutex<Vec<TrafficDeltaItem>>>,
+    retained: Arc<Mutex<Drains>>,
 }
 
 #[allow(
@@ -141,32 +180,32 @@ impl TrafficSampler {
     /// by id (`BTreeMap` order) for deterministic batches.
     #[must_use]
     pub fn sample_snapshot(&self, snapshot: &Snapshot, now_unix: i64) -> Vec<TrafficDeltaItem> {
+        self.sample_drains(snapshot, now_unix).items
+    }
+
+    pub(crate) fn sample_drains(&self, snapshot: &Snapshot, now_unix: i64) -> Drains {
         let mut items = Vec::new();
         for (rule_id, spec) in &snapshot.rules {
             let leg_role = snapshot.rule_leg_role(*rule_id, self.local_node);
-            if let Some(item) = sample_one(
+            items.extend(sample_one(
                 &self.metrics_arc(*rule_id),
                 *rule_id,
                 &spec.user_id,
                 leg_role,
                 now_unix,
-            ) {
-                items.push(item);
-            }
+            ));
         }
         for rule_id in snapshot.egress.keys() {
             if snapshot.rules.contains_key(rule_id) {
                 continue;
             }
-            if let Some(item) = sample_one(
+            items.extend(sample_one(
                 &self.metrics_arc(*rule_id),
                 *rule_id,
                 "",
                 i32::from(LegRole::Egress),
                 now_unix,
-            ) {
-                items.push(item);
-            }
+            ));
         }
         let live_len = items.len();
         self.registry.drain_retired(now_unix, &mut items);
@@ -198,8 +237,9 @@ impl TrafficSampler {
                     return None;
                 }
                 let metrics = self.registry.get(id)?;
-                sample_one(&metrics, id, user, role, now)
+                Some(sample_one(&metrics, id, user, role, now))
             })
+            .flatten()
             .collect()
     }
 
@@ -213,7 +253,7 @@ impl TrafficSampler {
     ) -> Vec<TrafficDeltaItem> {
         let items = sources
             .iter()
-            .filter_map(|(rule_id, user_id, leg_role)| {
+            .flat_map(|(rule_id, user_id, leg_role)| {
                 sample_one(
                     &self.metrics_arc(*rule_id),
                     *rule_id,
@@ -223,47 +263,37 @@ impl TrafficSampler {
                 )
             })
             .collect();
-        self.with_retained(items)
+        self.with_retained(items).items
     }
 
     /// An in-between-ticks waterline check must not drain or rewrite counters.
     pub(crate) fn early_bytes_ready(&self, threshold: u64) -> bool {
-        let held = sample_bytes(self.retained().iter());
+        let held = sample_bytes(self.retained().items.iter());
         (held != 0 && held >= threshold)
             || self
                 .registry
                 .early_bytes_ready(threshold.saturating_sub(held))
     }
 
-    fn retained(&self) -> std::sync::MutexGuard<'_, Vec<TrafficDeltaItem>> {
+    fn retained(&self) -> std::sync::MutexGuard<'_, Drains> {
         self.retained
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn with_retained(&self, fresh: Vec<TrafficDeltaItem>) -> Vec<TrafficDeltaItem> {
+    fn with_retained(&self, fresh: Vec<TrafficDeltaItem>) -> Drains {
         let mut pending = std::mem::take(&mut *self.retained());
-        if pending.is_empty() {
-            return fresh;
-        }
-        // WAL partitioning splits repeated rule/leg/hour keys into separate
-        // reports. Keep every drain intact, even two within the same second.
-        pending.extend(fresh);
+        pending.append(fresh.into());
         pending
     }
 
     /// Retain the original drain order and ownership until a durable append.
     pub fn recredit(&self, items: &[TrafficDeltaItem]) {
-        self.retained().extend_from_slice(items);
+        self.retain_uncommitted(items.to_vec().into());
     }
 
-    pub(crate) fn retain_uncommitted(&self, items: Vec<TrafficDeltaItem>) {
-        let mut retained = self.retained();
-        if retained.is_empty() {
-            *retained = items;
-        } else {
-            retained.extend(items);
-        }
+    pub(crate) fn retain_uncommitted(&self, items: Drains) {
+        self.retained().append(items);
     }
 }
 
@@ -273,27 +303,23 @@ fn sample_one(
     user_id: &str,
     leg_role: i32,
     now_unix: i64,
-) -> Option<TrafficDeltaItem> {
-    let delta = metrics.drain_delta();
-    if delta.raw_in == 0
-        && delta.raw_out == 0
-        && delta.wire_rx == 0
-        && delta.wire_tx == 0
-        && delta.diag_bytes == 0
-    {
-        return None;
-    }
-    Some(TrafficDeltaItem {
-        rule_id: rule_id.to_string(),
-        user_id: user_id.to_owned(),
-        leg_role,
-        raw_in: delta.raw_in,
-        raw_out: delta.raw_out,
-        wire_rx: delta.wire_rx,
-        wire_tx: delta.wire_tx,
-        diag_bytes: delta.diag_bytes,
-        period_hour_unix: now_unix,
-    })
+) -> Vec<TrafficDeltaItem> {
+    metrics
+        .drain_observations(now_unix)
+        .into_iter()
+        .filter(|(_, d)| d.raw_in | d.raw_out | d.wire_rx | d.wire_tx | d.diag_bytes != 0)
+        .map(|(at, delta)| TrafficDeltaItem {
+            rule_id: rule_id.to_string(),
+            user_id: user_id.to_owned(),
+            leg_role,
+            raw_in: delta.raw_in,
+            raw_out: delta.raw_out,
+            wire_rx: delta.wire_rx,
+            wire_tx: delta.wire_tx,
+            diag_bytes: delta.diag_bytes,
+            period_hour_unix: at,
+        })
+        .collect()
 }
 
 #[must_use]
@@ -331,5 +357,48 @@ mod tests {
         assert_eq!((batch[0].wire_rx, batch[0].wire_tx), (11, 11));
         assert_eq!((batch[1].wire_rx, batch[1].wire_tx), (2, 6));
         assert!(!sampler.early_bytes_ready(1));
+    }
+}
+
+#[cfg(test)]
+mod observed_samples {
+    use super::*;
+
+    #[test]
+    fn accepted_writes_keep_event_seconds_and_never_repeat_when_drained() {
+        let registry = Arc::new(RuleMetricsRegistry::new());
+        let id = Uuid::new_v4();
+        let metrics = registry.metrics_for(id);
+        let sampler = TrafficSampler::new(Uuid::new_v4(), registry);
+        let sources = [(id, String::new(), i32::from(LegRole::Ingress))];
+        metrics.record_payload_at(3599, 100, 0, 100);
+        metrics.record_payload_at(3600, 0, 130, 130);
+        metrics.record_payload_at(3600, 70, 0, 70);
+        metrics.diag_bytes.add(4);
+        let items = sampler.sample_rules(&sources, 5000);
+        assert_eq!(
+            items
+                .iter()
+                .map(|r| (
+                    r.period_hour_unix,
+                    r.raw_in,
+                    r.raw_out,
+                    r.wire_rx,
+                    r.wire_tx,
+                    r.diag_bytes
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (3599, 100, 0, 100, 100, 0),
+                (3600, 70, 130, 200, 200, 0),
+                (5000, 0, 0, 0, 0, 4)
+            ]
+        );
+        assert_eq!(
+            sampler.sample_rules(&sources, 5001),
+            Vec::<TrafficDeltaItem>::new()
+        );
+        sampler.recredit(&items);
+        assert_eq!(sampler.sample_rules(&sources, 5100), items);
     }
 }

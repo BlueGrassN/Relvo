@@ -84,7 +84,8 @@ fn severity_of(raw: &str) -> AnnouncementSeverity {
     }
 }
 
-fn to_response(model: &announcement::Model) -> AnnouncementResponse {
+#[must_use]
+pub fn to_response(model: &announcement::Model) -> AnnouncementResponse {
     AnnouncementResponse {
         id: model.id,
         workspace_id: model.workspace_id,
@@ -128,10 +129,13 @@ fn validate_window(
     Ok(())
 }
 
-async fn require_workspace(state: &AppState, workspace_id: Option<Uuid>) -> Result<(), ApiError> {
+async fn require_workspace(
+    db: &impl sea_orm::ConnectionTrait,
+    workspace_id: Option<Uuid>,
+) -> Result<(), ApiError> {
     if let Some(ws) = workspace_id
         && workspace::Entity::find_by_id(ws)
-            .one(&state.db)
+            .one(db)
             .await
             .map_err(map_db)?
             .is_none()
@@ -222,11 +226,21 @@ async fn create_announcement(
     Json(body): Json<AnnouncementCreateRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_admin(&state, &subject).await?;
+    let saved = create_in(&state.db, subject.user_id, body).await?;
+    Ok((StatusCode::CREATED, ok(saved)).into_response())
+}
+
+/// Validate and store an announcement using the caller's connection.
+pub async fn create_in(
+    db: &impl sea_orm::ConnectionTrait,
+    actor: Uuid,
+    body: AnnouncementCreateRequest,
+) -> Result<AnnouncementResponse, ApiError> {
     validate_title_body(&body.title, &body.body)?;
     let now = Utc::now();
     let publish_at = body.publish_at.unwrap_or(now);
     validate_window(publish_at, body.expires_at)?;
-    require_workspace(&state, body.workspace_id).await?;
+    require_workspace(db, body.workspace_id).await?;
     let severity = serde_json::to_string(&body.severity)
         .map_err(|_| validation("severity", "unknown severity"))?
         .trim_matches('"')
@@ -240,14 +254,14 @@ async fn create_announcement(
         pinned: Set(body.pinned),
         publish_at: Set(publish_at),
         expires_at: Set(body.expires_at),
-        created_by: Set(Some(subject.user_id)),
+        created_by: Set(Some(actor)),
         created_at: Set(now),
         updated_at: Set(now),
     }
-    .insert(&state.db)
+    .insert(db)
     .await
     .map_err(map_db)?;
-    Ok((StatusCode::CREATED, ok(to_response(&model))).into_response())
+    Ok(to_response(&model))
 }
 
 async fn update_announcement(
@@ -257,8 +271,16 @@ async fn update_announcement(
     Json(body): Json<AnnouncementUpdateRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_admin(&state, &subject).await?;
+    Ok(ok(update_in(&state.db, id, body).await?).into_response())
+}
+
+pub async fn update_in(
+    db: &impl sea_orm::ConnectionTrait,
+    id: Uuid,
+    body: AnnouncementUpdateRequest,
+) -> Result<AnnouncementResponse, ApiError> {
     let model = announcement::Entity::find_by_id(id)
-        .one(&state.db)
+        .one(db)
         .await
         .map_err(map_db)?
         .ok_or_else(|| not_found("announcement", id))?;
@@ -281,7 +303,7 @@ async fn update_announcement(
     };
     validate_window(publish_at, expires_at)?;
     if let Some(ws) = body.workspace_id.flatten() {
-        require_workspace(&state, Some(ws)).await?;
+        require_workspace(db, Some(ws)).await?;
     }
     let mut active: announcement::ActiveModel = model.into();
     if let Some(ws) = body.workspace_id {
@@ -309,8 +331,8 @@ async fn update_announcement(
         active.expires_at = Set(exp);
     }
     active.updated_at = Set(Utc::now());
-    let updated = active.update(&state.db).await.map_err(map_db)?;
-    Ok(ok(to_response(&updated)).into_response())
+    let updated = active.update(db).await.map_err(map_db)?;
+    Ok(to_response(&updated))
 }
 
 async fn delete_announcement(
@@ -319,16 +341,19 @@ async fn delete_announcement(
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
     authorize_admin(&state, &subject).await?;
-    let model = announcement::Entity::find_by_id(id)
-        .one(&state.db)
-        .await
-        .map_err(map_db)?
-        .ok_or_else(|| not_found("announcement", id))?;
-    announcement::Entity::delete_by_id(model.id)
-        .exec(&state.db)
+    delete_in(&state.db, id).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub async fn delete_in(db: &impl sea_orm::ConnectionTrait, id: Uuid) -> Result<(), ApiError> {
+    let deleted = announcement::Entity::delete_by_id(id)
+        .exec(db)
         .await
         .map_err(map_db)?;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    if deleted.rows_affected == 0 {
+        return Err(not_found("announcement", id));
+    }
+    Ok(())
 }
 
 pub fn router() -> Router<AppState> {

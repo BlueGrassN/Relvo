@@ -9,11 +9,6 @@ use tokio::{
 use super::{PipePool, RelayIo, SpliceStats, TcpStream, WriteProgress, io};
 use crate::pipe_pool::DEFAULT_PIPE_BYTES;
 
-/// Bounded buffered-copy chunk used while no pipe lease is available.
-/// The lease is retried between chunks, so a busy pool downgrades only the
-/// chunks moved during contention instead of the rest of the connection.
-const FALLBACK_CHUNK: usize = 32 * 1024;
-
 pub(super) async fn relay(
     mut a: TcpStream,
     mut b: TcpStream,
@@ -72,7 +67,7 @@ async fn direction(
         // then retry the pipe lease at the next chunk boundary. Each
         // iteration either breaks or makes progress, so this cannot spin.
         if fallback_buffer.is_empty() {
-            fallback_buffer = vec![0; FALLBACK_CHUNK];
+            fallback_buffer = vec![0; crate::memory::copy_buffer_bytes()];
         }
         let read = source.read(&mut fallback_buffer).await?;
         if read == 0 {

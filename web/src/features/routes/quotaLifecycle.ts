@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
+import type { components } from '../../api/generated';
 import { isApiClientError } from '../../api/client';
 import { apiRequest, getWithQuery, deleteWithStatus } from '../../api/request';
 import type { CutoffMode, PageQuery, PageResponse, ResetCycle } from './routesApi';
@@ -11,29 +12,7 @@ export interface QuotaPolicyResponse extends QuotaPolicyCreateRequest {
   id: string;
 }
 
-/** Mirror of backend `QuotaGrantResponse` (`dto/quota.rs`). */
-export interface QuotaGrantResponse {
-  id: string;
-  workspace_id: string;
-  policy_id: string;
-  total_bytes: number;
-  used_bytes: number;
-  reset_at?: string | null;
-  expires_at?: string | null;
-  external_ref?: string | null;
-  metadata?: unknown;
-}
-
-export function managedTerms(grant?: QuotaGrantResponse) {
-  if (!grant || grant.id !== grant.policy_id || grant.external_ref !== 'relvo:quota:v1:' + grant.id) return;
-  const data = grant.metadata;
-  if (!data || typeof data !== 'object' || !('max_rules' in data) || !('unlimited_traffic' in data)
-    || typeof data.unlimited_traffic !== 'boolean'
-    || (data.max_rules !== null && (typeof data.max_rules !== 'number'
-      || !Number.isInteger(data.max_rules) || data.max_rules < 0))) return;
-  const name = 'display_name' in data && typeof data.display_name === 'string' ? data.display_name : '';
-  return { maxRules: data.max_rules, unlimited: data.unlimited_traffic, name };
-}
+export type QuotaGrantResponse = components['schemas']['QuotaGrantResponse'];
 
 /** Mirror of backend `QuotaGrantCreateRequest` (`dto/quota.rs`); `used_bytes`/`reset_at` are server-managed. */
 export interface QuotaGrantCreateRequest {
@@ -182,9 +161,9 @@ export async function writePolicy(row: QuotaPolicyResponse, patch: PolicyPatch |
 
 /** Freeze the precise grant being confirmed. Ongoing usage can change
  * between samples without replacing the grant or its agreed terms. */
-export function grantTarget({ id, workspace_id, policy_id, total_bytes, reset_at, expires_at, external_ref }:
+export function grantTarget({ id, workspace_id, policy_id, total_bytes, reset_at, expires_at, external_ref, read_only }:
   Omit<QuotaGrantResponse, 'used_bytes'>) {
-  return Object.freeze({ id, workspace_id, policy_id, total_bytes, reset_at, expires_at, external_ref });
+  return Object.freeze({ id, workspace_id, policy_id, total_bytes, reset_at, expires_at, external_ref, read_only });
 }
 
 export function grantTargetKey(grant: Omit<QuotaGrantResponse, 'used_bytes'>) {
@@ -195,7 +174,7 @@ export async function removeGrant(grant: Omit<QuotaGrantResponse, 'used_bytes'>,
   const target = grantTargetKey(grant);
   const path = `/api/v1/quota-grants/${encodeURIComponent(grant.id)}`;
   const live = await apiRequest<QuotaGrantResponse>('GET', path);
-  if (!current() || grantTargetKey(live) !== target) throw new QuotaChangedError();
+  if (live.read_only !== false || !current() || grantTargetKey(live) !== target) throw new QuotaChangedError();
   return remove(path);
 }
 

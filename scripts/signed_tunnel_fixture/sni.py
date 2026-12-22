@@ -59,36 +59,48 @@ def exchange(port, name, listener, size, barrier=None):
     return len(request), len(response)
 
 
-def tls_exchange(fixture, origin, name):
+@contextmanager
+def live_tls(fixture, origin, name):
+    """Keep both TLS endpoints alive across signed listener changes."""
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(fixture.root / "https.pem", fixture.root / "https.key")
     client = ssl.create_default_context(cafile=str(fixture.root / "ca.pem"))
-    challenge = secrets.token_bytes(32)
 
-    def serve():
+    def accept():
         with origin.accept()[0] as sock:
             sock.settimeout(4)
-            with server.wrap_socket(sock, server_side=True) as tls:
-                assert Echo.read(tls, len(challenge)) == challenge
-                tls.sendall(challenge[::-1])
+            return server.wrap_socket(sock, server_side=True)
 
     with ThreadPoolExecutor(1) as pool:
-        result = pool.submit(serve)
+        result = pool.submit(accept)
         with socket.create_connection((LO, fixture.user_port), 4) as sock:
-            with client.wrap_socket(sock, server_hostname=name) as tls:
-                tls.sendall(challenge)
-                assert Echo.read(tls, len(challenge)) == challenge[::-1]
-        result.result()
+            with client.wrap_socket(sock, server_hostname=name) as tls, result.result() as peer:
+                def verify():
+                    challenge = secrets.token_bytes(32)
+                    tls.sendall(challenge)
+                    assert Echo.read(peer, len(challenge)) == challenge
+                    peer.sendall(challenge[::-1])
+                    assert Echo.read(tls, len(challenge)) == challenge[::-1]
+
+                verify()
+                yield verify
+
+
+def tls_exchange(fixture, origin, name):
+    with live_tls(fixture, origin, name):
+        pass
 
 
 def exercise(fixture, ingress):
     api, port = fixture.api, fixture.user_port
 
+    def request(name, listener):
+        return dict(workspace_id=fixture.workspace, ingress_group_id=fixture.ingress, protocol="tcp",
+                    matcher_type="tls_sni", matcher_value=name, listen_port_start=port, listen_port_end=port,
+                    targets=[dict(host=TARGET, port=listener.getsockname()[1], allow_private_lan=True)])
+
     def create(name, listener):
-        req = dict(workspace_id=fixture.workspace, ingress_group_id=fixture.ingress, protocol="tcp",
-                   matcher_type="tls_sni", matcher_value=name, listen_port_start=port, listen_port_end=port,
-                   targets=[dict(host=TARGET, port=listener.getsockname()[1], allow_private_lan=True)])
-        route = api.call("POST", "/routes", req, 201)["id"]
+        route = api.call("POST", "/routes", request(name, listener), 201)["id"]
         fixture.statuses(route, [ingress])
         return route
 
@@ -98,6 +110,10 @@ def exercise(fixture, ingress):
     with origin() as a, origin() as b:
         first, second = create(LEFT.upper(), a), create(RIGHT, b)
         assert port in owned_listeners(ingress["process"], wildcard_v4=True)
+        api.call("POST", "/routes", request(LEFT, b), 409)
+        api.call("POST", "/routes", dict(request(str(port), b), matcher_type="port"), 409)
+        api.call("PATCH", "/routes/" + second, dict(matcher_value=LEFT), 409)
+        print("PASS: conflicting shared names, exclusive port and rename rejected on", port, flush=True)
         barrier = threading.Barrier(2)
         with ThreadPoolExecutor(2) as pool:
             left = pool.submit(exchange, port, LEFT, a, 4079, barrier)
@@ -126,21 +142,26 @@ def exercise(fixture, ingress):
             right = pool.submit(tls_exchange, fixture, b, RIGHT)
             left.result()
             right.result()
-        version = prior()
-        api.call("PATCH", "/routes/" + first, dict(matcher_value=MOVED))
-        fixture.statuses(first, [ingress], version)
-        denied(port, [a, b], hello(LEFT))
-        exchange(port, MOVED, a, 127)
-        exchange(port, RIGHT, b, 253)
-        version = prior()
-        api.call("PATCH", "/routes/" + first, dict(guard=dict(src_deny_cidrs=[LO + "/32"])))
-        fixture.statuses(first, [ingress], version)
-        denied(port, [a, b], hello(MOVED))
-        exchange(port, RIGHT, b, 547)
-        version = prior()
-        api.call("DELETE", "/routes/" + first, status=204)
-        fixture.statuses(second, [ingress], version)
-        denied(port, [a, b], hello(MOVED))
-        tls_exchange(fixture, b, RIGHT)
+        with live_tls(fixture, b, RIGHT) as still_open:
+            version = prior()
+            api.call("PATCH", "/routes/" + first, dict(matcher_value=MOVED))
+            fixture.statuses(first, [ingress], version)
+            still_open()
+            denied(port, [a, b], hello(LEFT))
+            exchange(port, MOVED, a, 127)
+            exchange(port, RIGHT, b, 253)
+            version = prior()
+            api.call("PATCH", "/routes/" + first, dict(guard=dict(src_deny_cidrs=[LO + "/32"])))
+            fixture.statuses(first, [ingress], version)
+            still_open()
+            denied(port, [a, b], hello(MOVED))
+            exchange(port, RIGHT, b, 547)
+            version = prior()
+            api.call("DELETE", "/routes/" + first, status=204)
+            fixture.statuses(second, [ingress], version)
+            still_open()
+            denied(port, [a, b], hello(MOVED))
+            tls_exchange(fixture, b, RIGHT)
+        print("PASS: active sibling TLS connection survived name edit, guard edit and removal on", port, flush=True)
         fixture.delete(second, ingress)
         print("PASS: parallel TLS handshakes, name replacement, isolated guards, surviving sibling, final close", flush=True)

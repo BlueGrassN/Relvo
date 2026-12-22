@@ -2,9 +2,7 @@
 //!
 //! `GET /api/v1/capabilities` returns capability *strings* only:
 //! the frontend mounts plugin menus fail-closed on ungranted
-//! strings and never renders paid locks. There is deliberately no
-//! edition predicate anywhere in this module — the Pro binary (a
-//! separate repository) extends the list via
+//! strings. Applications can register extra capabilities via
 //! [`CapabilitiesService::with_extensions`].
 
 use crate::dto::CapabilitiesResponse;
@@ -42,7 +40,7 @@ impl CapabilitiesService {
         Self { extra: Vec::new() }
     }
 
-    /// Extension seam for the Pro binary to append capabilities.
+    /// Advertise additional capabilities registered by the caller.
     #[must_use]
     pub fn with_extensions(extra: Vec<String>) -> Self {
         Self { extra }

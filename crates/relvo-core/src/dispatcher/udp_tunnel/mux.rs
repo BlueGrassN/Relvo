@@ -1,8 +1,9 @@
-//! One `UdpMux` stream per listener generation. No identifier or route is
-//! carried across handshake failure, publication, idle expiry, or retirement.
+//! One stream per static listener or assigned channel. Identifiers are local
+//! to one authenticated stream and never move to a new transport session.
 mod backlog;
+mod lanes;
 use super::{
-    Handler,
+    Association, Handler,
     queue::{Counter, Losses, MAX_WAIT, Queued, Quota},
     record,
 };
@@ -19,6 +20,7 @@ use relvo_transport::frame::{
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -28,21 +30,32 @@ use tokio::time::{Instant, sleep, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 struct Client {
-    peer: SocketAddr,
+    peer: Association,
     expires: Instant,
-    _guard: Box<dyn ConnPermit>,
+    guard: Box<dyn ConnPermit>,
+    termination: Option<CancellationToken>,
     quota: Arc<Quota>,
     queue: VecDeque<Queued>,
     _gauge: Option<UdpSessionGauge>,
+    _binding: Option<Arc<lanes::Binding>>,
+}
+
+impl Client {
+    fn revoked(&self) -> bool {
+        self.termination
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
 }
 
 struct Ingress<'a> {
     handler: &'a Handler,
+    stop: &'a CancellationToken,
     socket: &'a UdpSocket,
     local: SocketAddr,
     idle: Duration,
     capacity: usize,
-    by_addr: HashMap<SocketAddr, u64>,
+    by_addr: HashMap<Association, u64>,
     clients: HashMap<u64, Client>,
     high: u64,
     sent: u64,
@@ -50,12 +63,14 @@ struct Ingress<'a> {
     runnable: VecDeque<u64>,
     usage: Arc<Counter>,
     losses: Losses,
+    input: Option<tokio::sync::mpsc::Receiver<lanes::Routed>>,
 }
 
 pub(in crate::dispatcher) async fn serve_mux(
     socket: Arc<UdpSocket>,
     mut published: watch::Receiver<Arc<Handler>>,
     stop: CancellationToken,
+    hard_stop: CancellationToken,
     default_idle: Duration,
     capacity: usize,
 ) {
@@ -69,27 +84,31 @@ pub(in crate::dispatcher) async fn serve_mux(
     let mut buf = vec![0; 65_535];
     loop {
         let handler = published.borrow_and_update().clone();
-        let mut ingress = Ingress {
-            handler: &handler,
-            socket: &socket,
-            local,
-            idle: handler.udp_idle_override.unwrap_or(default_idle),
-            capacity: capacity.min(MAX_CLIENTS),
-            by_addr: HashMap::new(),
-            clients: HashMap::new(),
-            high: 0,
-            sent: 0,
-            awaiting_ready: true,
-            runnable: VecDeque::new(),
-            usage: Arc::default(),
-            losses: Losses::default(),
-        };
-        let retired = async {
+        if let Some(plan) = handler.tcp.selector.datagram_plan() {
+            let lanes =
+                lanes::Listener::new(socket.clone(), local, capacity, default_idle, stop.clone());
+            if !lanes
+                .serve(&mut published, &hard_stop, plan, &mut buf)
+                .await
+            {
+                return;
+            }
+            continue;
+        }
+        let mut ingress = Ingress::new(&handler, &stop, &socket, local, default_idle, capacity);
+        let drain = async {
             tokio::select! {
                 () = stop.cancelled() => {},
                 changed = published.changed() => {
-                    if changed.is_err() { tracing::debug!(%local, "UdpMux publication closed"); }
+                    if changed.is_ok() { return; }
                 }
+            }
+            sleep(crate::udp::DEFAULT_UDP_DRAIN_TIMEOUT).await;
+        };
+        let retired = async {
+            tokio::select! {
+                () = hard_stop.cancelled() => {},
+                () = drain => {}
             }
         };
         let result = ingress.run(&mut buf, retired).await;
@@ -116,17 +135,45 @@ pub(in crate::dispatcher) async fn serve_mux(
     }
 }
 
-impl Ingress<'_> {
+impl<'a> Ingress<'a> {
+    fn new(
+        handler: &'a Handler,
+        stop: &'a CancellationToken,
+        socket: &'a UdpSocket,
+        local: SocketAddr,
+        default_idle: Duration,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            handler,
+            stop,
+            socket,
+            local,
+            idle: handler.udp_idle_override.unwrap_or(default_idle),
+            capacity: capacity.min(MAX_CLIENTS),
+            by_addr: HashMap::new(),
+            clients: HashMap::new(),
+            high: 0,
+            sent: 0,
+            awaiting_ready: true,
+            runnable: VecDeque::new(),
+            usage: Arc::default(),
+            losses: Losses::default(),
+            input: None,
+        }
+    }
+
     async fn run(
         &mut self,
         buf: &mut [u8],
         retire: impl Future<Output = ()>,
     ) -> Result<(), CoreError> {
         tokio::pin!(retire);
+        let stop = self.stop;
         let start = async {
             let route = loop {
-                let (len, peer) = receive(self.socket, buf).await?;
-                if let Some(route) = self.stage(peer, &buf[..len]).await {
+                let data = lanes::receive(self.socket, &mut self.input, buf).await?;
+                if let Some(route) = self.enqueue(data, buf).await {
                     break route;
                 }
             };
@@ -134,12 +181,16 @@ impl Ingress<'_> {
                 .target
                 .as_ref()
                 .ok_or(CoreError::RouteNotFound(route.rule_id))?;
-            let dial = self.handler.tcp.open_udp_mux(&route, target);
+            let dial =
+                self.handler
+                    .tcp
+                    .open_udp_mux(&route, target, self.handler.udp_proxy.send_v2);
             self.buffering(buf, dial).await?
         };
         let (mut stream, _session) = tokio::select! {
             biased;
-            ()=&mut retire=>return Ok(()),
+            () = stop.cancelled() => return Ok(()),
+            () = &mut retire => return Ok(()),
             result=start=>result?,
         };
         self.awaiting_ready = false;
@@ -181,53 +232,105 @@ impl Ingress<'_> {
         Ok(())
     }
 
+    // Keep per-datagram authorization and expiration checks. Only an active
+    // limiter needs a pending future. Otherwise consume a bounded number of
+    // already decoded frames in order, without a second select per frame.
+    async fn replies<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+        buf: &mut [u8],
+        frames: &mut mux::Frames,
+        mut packet: Packet,
+    ) -> Result<Option<impl Future<Output = (Packet, bool)> + use<W>>, CoreError> {
+        let buckets = self.handler.tcp.config.rate_buckets();
+        for index in 1..=mux::READ_AHEAD {
+            let id = packet.id;
+            if id > self.sent || !matches!(packet.op, Op::Reply | Op::Close) {
+                return Err(
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid UdpMux reply").into(),
+                );
+            }
+            if packet.op == Op::Close {
+                self.remove(id);
+                break;
+            }
+            let Some(client) = self.clients.get(&id) else {
+                break;
+            };
+            if let Some(buckets) = &buckets
+                && !buckets.download.is_unlimited()
+            {
+                let expires = client.expires;
+                let stop = client.termination.clone();
+                let buckets = buckets.clone();
+                return Ok(Some(async move {
+                    let ready = tokio::select! {
+                        biased;
+                        () = crate::traits::terminated(stop.as_ref()) => false,
+                        result = tokio::time::timeout_at(expires, buckets.download.acquire(packet.payload.len())) => result.is_ok(),
+                    };
+                    (packet, ready)
+                }));
+            }
+            self.reply(writer, packet, buf).await?;
+            if index == mux::READ_AHEAD {
+                break;
+            }
+            let Ok(next) = frames.try_recv() else { break };
+            packet = next?;
+        }
+        Ok(None)
+    }
+
     async fn reply<W: AsyncWrite + Unpin>(
         &mut self,
         w: &mut W,
         packet: Packet,
         buf: &mut [u8],
     ) -> Result<(), CoreError> {
-        let Packet { op, id, payload } = packet;
-        if id > self.sent || !matches!(op, Op::Reply | Op::Close) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid UdpMux reply").into());
-        }
-        if op == Op::Close {
-            self.remove(id);
-            return Ok(());
-        }
+        let Packet { id, payload, .. } = packet;
         let Some(client) = self.clients.get(&id) else {
             return Ok(());
         };
-        let (peer, expires) = (client.peer, client.expires);
-        let cfg = &self.handler.tcp.config;
-        if let Some(buckets) = cfg.rate_buckets() {
-            let debit = tokio::time::timeout_at(expires, buckets.download.acquire(payload.len()));
-            if self.buffering(buf, debit).await?.is_err() {
-                self.losses.note(
-                    self.handler,
-                    "UdpMux reply expired waiting for rate allowance",
-                );
-            }
-        }
-        if expires <= Instant::now() {
+        if client.expires <= Instant::now() || client.revoked() {
             self.remove(id);
             self.buffering(buf, mux::send(w, Op::Close, id, &[]))
                 .await??;
             return Ok(());
         }
-        let delivery = mux::bounded(self.socket.send_to(&payload, peer));
-        match self.buffering(buf, delivery).await? {
+        let cfg = &self.handler.tcp.config;
+        let peer = client.peer.transport;
+        let stop = client.termination.clone();
+        let socket = self.socket;
+        let delivery = mux::bounded(async {
+            tokio::select! {
+                biased;
+                () = crate::traits::terminated(stop.as_ref()) => Err(io::ErrorKind::Interrupted.into()),
+                result = socket.send_to(&payload, peer) => result,
+            }
+        });
+        let result = if stop.is_none() {
+            match socket.try_send_to(&payload, peer) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.buffering(buf, delivery).await?
+                }
+                result => result,
+            }
+        } else {
+            self.buffering(buf, delivery).await?
+        };
+        match result {
             Ok(n) if n == payload.len() => {
                 if let Some(client) = self.clients.get_mut(&id) {
+                    client.guard.on_datagram();
                     client.expires = Instant::now() + self.idle;
                 }
                 if let Some(metrics) = &cfg.metrics {
-                    metrics.raw_out.add(n as u64);
-                    metrics.add_forwarded(n as u64);
+                    metrics.record_payload(0, n as u64, n as u64);
                 }
             }
             result => {
-                tracing::warn!(?result, %peer, "UdpMux client delivery failed");
+                tracing::warn!(?result, "UdpMux client delivery failed");
                 self.remove(id);
                 self.buffering(buf, mux::send(w, Op::Close, id, &[]))
                     .await??;
@@ -243,47 +346,94 @@ impl Ingress<'_> {
         buf: &mut [u8],
     ) -> Result<(), CoreError> {
         let mut empty_until = None;
+        let mut timer = mux::IdleTimer::default();
+        let mut uploads = 0;
+        let mut received = false;
+        // At most one wait per direction. Preserve frame order and the
+        // original queue reservation while polling the two buckets separately.
+        let mut outgoing = std::pin::pin!(None);
+        let mut incoming = std::pin::pin!(None);
         loop {
-            let expiry = self.clients.iter().map(|(&id, c)| (c.expires, id)).min();
-            let (deadline, id) = if let Some(expiry) = expiry {
+            if outgoing.is_none() {
+                outgoing.set(self.pending_upload());
+            }
+            if self.stop.is_cancelled() && self.clients.is_empty() {
+                return Ok(());
+            }
+            let alarm = timer.next(
+                self.high,
+                self.clients.iter().map(|(&id, c)| {
+                    let at = if c.revoked() {
+                        Instant::now()
+                    } else {
+                        c.expires
+                    };
+                    (at, id, c.termination.is_some())
+                }),
+            );
+            let deadline = if let Some(alarm) = alarm {
                 empty_until = None;
-                expiry
+                alarm.at
             } else {
                 // Stale replies cannot keep an empty generation alive.
-                (
-                    *empty_until.get_or_insert_with(|| Instant::now() + self.idle),
-                    0,
-                )
+                *empty_until.get_or_insert_with(|| Instant::now() + self.idle)
             };
             tokio::select! {
+                () = sleep(Duration::from_millis(100)), if alarm.is_some_and(|a| a.revocable) => {},
                 () = sleep_until(deadline) => {
-                    if id == 0 { return Ok(()); }
+                    let Some(alarm) = alarm else { return Ok(()); };
+                    let Some(id) = alarm.close else { continue };
                     self.remove(id);
                     if id <= self.sent {
                         self.buffering(buf, mux::send(w, Op::Close, id, &[])).await??;
                     }
                 }
-                frame = rx.recv() => {
+                frame = rx.recv(), if incoming.is_none() => {
                     let Some(packet) = frame.transpose()? else { return Ok(()); };
-                    self.reply(w,packet,buf).await?;
+                    received = true;
+                    incoming.set(self.replies(w, buf, &mut rx, packet).await?);
                 }
-                () = std::future::ready(()), if !self.runnable.is_empty() => {
-                    self.upload(w, buf).await?;
+                (packet, ready) = allowance(incoming.as_mut()) => {
+                    incoming.set(None);
+                    if ready {
+                        self.reply(w,packet,buf).await?;
+                    } else {
+                        self.losses.note(self.handler, "UdpMux reply expired waiting for rate allowance");
+                    }
                 }
-                incoming = receive(self.socket, buf) => {
-                    let (len, peer) = incoming?;
-                    drop(self.stage(peer, &buf[..len]).await);
+                packet = allowance(outgoing.as_mut()) => {
+                    outgoing.set(None);
+                    uploads += self.upload(w, buf, packet).await?;
+                    // Let the reader refill its bounded queue during duplex
+                    // traffic without forcing uploads alone to yield.
+                    if uploads >= mux::READ_AHEAD {
+                        uploads = 0;
+                        if received {
+                            received = false;
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                }
+                incoming = lanes::receive(self.socket, &mut self.input,buf) => {
+                    self.receive_ready(incoming?,buf).await?;
                 }
             }
         }
     }
 }
 
+async fn allowance<F: Future>(slot: Pin<&mut Option<F>>) -> F::Output {
+    match slot.as_pin_mut() {
+        Some(future) => future.await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn receive(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
     loop {
         match socket.recv_from(buf).await {
-            Ok((len, peer)) if len > MAX_UDP_DGRAM_LEN => {
-                tracing::warn!(%peer,len,"oversized UdpMux datagram");
+            Ok((len, _)) if len > MAX_UDP_DGRAM_LEN => {
+                tracing::warn!(len, "oversized UdpMux datagram");
             }
             Err(error) if is_transient_udp_error(&error) => {}
             other => return other,

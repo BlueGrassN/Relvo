@@ -33,7 +33,10 @@ async fn change(f: &Fixture, nodes: &[Uuid]) {
 }
 
 pub(super) async fn placement() -> Fixture {
-    let f = fixture().await;
+    place(fixture().await).await
+}
+
+pub(super) async fn place(f: Fixture) -> Fixture {
     for candidate in 20..=24 {
         extra_node(&f, id(candidate)).await;
     }
@@ -42,7 +45,7 @@ pub(super) async fn placement() -> Fixture {
     exec(&f.db, "UPDATE node_group SET role='hybrid'", vec![]).await;
     exec(
         &f.db,
-        "UPDATE node SET port_pool_spec='', reserved_ports='', tunnel_endpoint=? WHERE id=?",
+        "UPDATE node SET port_pool_spec='', reserved_ports='', tunnel_endpoint=$1 WHERE id=$2",
         vec![
             json!({"addr":"entry.example","port":9000}).into(),
             u(f.node),
@@ -52,7 +55,7 @@ pub(super) async fn placement() -> Fixture {
     other_route(&f, id(8)).await;
     exec(
         &f.db,
-        "UPDATE route SET pinned_ingress_node_id=?, target_pool_json=? WHERE id=?",
+        "UPDATE route SET pinned_ingress_node_id=$1, target_pool_json=$2 WHERE id=$3",
         vec![
             u(f.node),
             json!([{"host":"target.example","port":443}]).into(),
@@ -87,11 +90,11 @@ async fn replacement_retains_only_the_old_roles_through_restart_mixed_replay_and
         retired_leg::Entity::find().all(&f.db).await.unwrap().len(),
         2
     );
-    assert_eq!(
-        historical(&f, primary, "relay").await.workspace_id,
-        f.workspace
-    );
-    let db = connect_sqlite(&format!("sqlite://{}", f.path.display()))
+    let relay = historical(&f, primary, "relay").await;
+    assert_eq!(relay.workspace_id, f.workspace);
+    assert_eq!(relay.group_id, Some(f.group));
+    assert_eq!(historical(&f, exit, "egress").await.group_id, Some(f.group));
+    let db = connect_sqlite(&f.sqlite.as_ref().unwrap().url())
         .await
         .unwrap();
     Migrator::up(&db, None).await.unwrap();
@@ -192,13 +195,7 @@ async fn withdrawal_clock_changes_only_when_that_position_is_replaced() {
     // The original sequence cannot be rebilled after the reporter rejoins.
     assert_eq!(counted(&f.db, a).await, 0);
     f.svc
-        .ingest_and_flush(
-            a,
-            IngestBatch {
-                seq_id: 2,
-                ..report
-            },
-        )
+        .ingest_and_flush(a, sample(a, 2, &[(f.route, "relay")]))
         .await
         .unwrap();
     assert_eq!(counted(&f.db, a).await, 16);
@@ -214,7 +211,7 @@ async fn withdrawal_clock_changes_only_when_that_position_is_replaced() {
     // Hard deletion cannot renew a withdrawn leg's deadline.
     exec(
         &f.db,
-        "UPDATE retired_leg SET replaced_at=?",
+        "UPDATE retired_leg SET replaced_at=?,previous_groups=NULL",
         vec![tv(now - 3600)],
     )
     .await;
@@ -341,7 +338,7 @@ async fn review_ingress_switch_preserves_pending_mixed_batch() {
         .update(f.route, &edit, None)
         .await
         .unwrap();
-    let db = connect_sqlite(&format!("sqlite://{}", f.path.display()))
+    let db = connect_sqlite(&f.sqlite.as_ref().unwrap().url())
         .await
         .unwrap();
     let billing = BillingService::new(db.clone());
@@ -374,21 +371,25 @@ async fn review_ingress_switch_preserves_pending_mixed_batch() {
     db.close().await.unwrap();
 }
 
-async fn reaudit_repin(f: &Fixture, new_rate: Option<i32>) {
+async fn repin_edit(f: &Fixture, new_rate: Option<i32>) -> RouteUpdateRequest {
     exec(
         &f.db,
-        "UPDATE node SET port_pool_spec='', reserved_ports='', tunnel_endpoint=? WHERE id=?",
+        "UPDATE node SET port_pool_spec='', reserved_ports='', tunnel_endpoint=$1 WHERE id=$2",
         vec![
             json!({"addr":"newentry.example","port":9001}).into(),
             u(id(24)),
         ],
     )
     .await;
-    let edit = RouteUpdateRequest {
+    RouteUpdateRequest {
         pinned_ingress_node_id: Some(Some(id(24))),
         multiplier_override_bps: new_rate.map(Some),
         ..Default::default()
-    };
+    }
+}
+
+async fn reaudit_repin(f: &Fixture) {
+    let edit = repin_edit(f, None).await;
     RouteService::new(f.db.clone())
         .update(f.route, &edit, None)
         .await
@@ -398,15 +399,16 @@ async fn reaudit_repin(f: &Fixture, new_rate: Option<i32>) {
 #[tokio::test]
 async fn reaudit_offline_old_ingress_acknowledges_and_bills_valid_items_once() {
     offline_window(120, "sample_after_withdrawal").await;
-    offline_window(8 * 86_400, "withdrawal_window_expired").await;
+    offline_window(30 * 86_400, "sample_after_withdrawal").await;
+    offline_window(32 * 86_400, "withdrawal_window_expired").await;
 }
 
 #[tokio::test]
 async fn pruned_route_accepts_only_proven_withdrawals_and_never_rebills_them() {
     let f = placement().await;
-    reaudit_repin(&f, None).await;
+    reaudit_repin(&f).await;
     remove(&f).await;
-    let old = Utc::now().timestamp() - 8 * 86_400;
+    let old = Utc::now().timestamp() - 32 * 86_400;
     exec(
         &f.db,
         "UPDATE retired_route SET retired_at=?",
@@ -471,7 +473,7 @@ async fn pruned_route_accepts_only_proven_withdrawals_and_never_rebills_them() {
 
 async fn offline_window(age: i64, reason: &str) {
     let f = placement().await;
-    reaudit_repin(&f, None).await;
+    reaudit_repin(&f).await;
     exec(
         &f.db,
         "UPDATE retired_leg SET replaced_at=? WHERE route_id=? AND node_id=?",
@@ -517,26 +519,93 @@ async fn offline_window(age: i64, reason: &str) {
 
 #[tokio::test]
 async fn reaudit_observe_before_repin_queued_sample_priced_at_new_rate() {
-    let f = placement().await;
-    let older = sample(f.node, 1, &[(f.route, "ingress")]);
-    let ack = f.svc.enqueue(f.node, older).await.unwrap();
-    reaudit_repin(&f, Some(20000)).await;
-    f.svc.flush_pending().await.unwrap();
-    ack.await.unwrap().unwrap();
-    let row = traffic_delta::Entity::find_by_id((f.node, 1, f.route, "ingress".to_owned()))
-        .one(&f.db)
+    queued_repin(&placement().await).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires a disposable native PostgreSQL URL (RELVO_TEST_POSTGRES_URL)"]
+async fn queued_repin_postgres() {
+    super::super::periods::postgres(async |db| {
+        Migrator::up(db, None).await.unwrap();
+        let f = fixture_on(db).await;
+        queued_repin(&place(f).await).await;
+    })
+    .await;
+}
+
+async fn queued_repin(f: &Fixture) {
+    use relvo_panel_core::entity::route_rate_snapshot;
+
+    // This sample predates the edit even if the clock crosses a second
+    // while it waits in the queue.
+    let mut older = sample(f.node, 1, &[(f.route, "ingress")]);
+    older.items[0].period_hour_unix -= 1;
+    let first = f.svc.enqueue(f.node, older.clone()).await.unwrap();
+    let edit = repin_edit(f, Some(20_000)).await;
+    let service = RouteService::new(f.db.clone());
+    let (tx, _) = service.begin_operations([f.route].into()).await.unwrap();
+    let change = service.update_in(&tx, f.route, &edit).await.unwrap();
+    let retired = retired_leg::Entity::find_by_id((f.route, f.node, "ingress".to_owned()))
+        .one(&tx)
         .await
         .unwrap()
         .unwrap();
-    // Characterization only. The choice of accounting time is a product decision.
-    assert_eq!(row.applied_multiplier_bps, 20000);
-    assert_eq!(route_used(&f.db, f.route).await, 80);
+    let cut = retired.replaced_at.timestamp();
+    assert!(older.items[0].period_hour_unix < cut);
+    let terms = route_rate_snapshot::Entity::find_by_id((f.route, cut))
+        .one(&tx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (terms.rate_from, terms.applied_multiplier_bps),
+        (cut, 20_000)
+    );
+
+    // Both arrive before commit with the same report timestamp, but the
+    // observation at the cut belongs to the new rate and the prior one does not.
+    let mut before = sample(f.node, 2, &[(f.route, "ingress")]);
+    before.reported_at_unix = cut;
+    before.items[0].period_hour_unix = cut - 1;
+    let mut at = before.clone();
+    at.seq_id = 3;
+    at.items[0].period_hour_unix = cut;
+    let second = f.svc.enqueue(f.node, before.clone()).await.unwrap();
+    let third = f.svc.enqueue(f.node, at.clone()).await.unwrap();
+    assert_eq!(f.svc.pending_count(), 3);
+    tx.commit().await.unwrap();
+    service.publish_operation(change, None).await;
+    f.svc.flush_pending().await.unwrap();
+    for ack in [first, second, third] {
+        assert_eq!(ack.await.unwrap().unwrap().accepted_items, 1);
+    }
+    for (seq, multiplier, billed) in [(1, 10_000, 40), (2, 10_000, 40), (3, 20_000, 80)] {
+        let row = traffic_delta::Entity::find_by_id((f.node, seq, f.route, "ingress".to_owned()))
+            .one(&f.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (row.applied_multiplier_bps, row.billed_bytes),
+            (Some(multiplier), billed)
+        );
+    }
+    assert_eq!(route_used(&f.db, f.route).await, 160);
+    assert_eq!(grant_used(&f.db, id(9)).await, 160);
+    let restarted = BillingService::new(f.db.clone());
+    for report in [at, before, older] {
+        let ack = restarted.ingest_and_flush(f.node, report).await.unwrap();
+        assert_eq!(ack.accepted_items, 1);
+    }
+    assert_eq!(route_used(&f.db, f.route).await, 160);
+    assert_eq!(grant_used(&f.db, id(9)).await, 160);
 }
 
 #[tokio::test]
 async fn same_hour_withdrawal_quarantine_is_atomic_with_receipts_and_eligible_siblings() {
     let f = placement().await;
-    reaudit_repin(&f, None).await;
+    reaudit_repin(&f).await;
     let anchor = Utc::now().timestamp().div_euclid(3600) * 3600 - 1800;
     exec(
         &f.db,

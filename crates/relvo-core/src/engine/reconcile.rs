@@ -23,6 +23,9 @@ struct SniGroup {
 
 struct Staged {
     sni: HashMap<ListenerKey, SniGroup>,
+    // Every prior generation is still live, verified and reserved in keys.
+    // In this case next contains only the new rules.
+    retain_active: bool,
     next: HashMap<Uuid, Active>,
     keys: Reservations,
     changes: Vec<(ListenerKey, Uuid, Change)>,
@@ -32,6 +35,7 @@ struct Staged {
 #[derive(Default)]
 struct Inherited<'a> {
     draining: Option<Arc<CancellationToken>>,
+    pacing: Option<&'a Arc<Rule>>,
     // The manager has already dropped the old Active during a TCP handover.
     // This is its managed pair for the SAME rule, never another port owner's.
     handover_pair: Option<&'a Arc<RateBuckets>>,
@@ -46,6 +50,7 @@ impl Staged {
     fn new(manager: &RuleManager) -> Self {
         Self {
             sni: HashMap::new(),
+            retain_active: false,
             next: HashMap::new(),
             keys: Reservations::new(manager),
             changes: Vec::new(),
@@ -104,7 +109,15 @@ impl Staged {
         // an omitted healthy ForceTerminate rule would lose its live sessions.
         let changes = plans
             .into_iter()
-            .map(|(key, owner, plan)| manager.bind(key, plan).map(|change| (key, owner, change)))
+            .map(|(key, owner, plan)| {
+                manager
+                    .bind(
+                        key,
+                        plan,
+                        force || rule.cutoff == CutoffMode::ForceTerminate,
+                    )
+                    .map(|change| (key, owner, change))
+            })
             .collect::<io::Result<Vec<_>>>()?;
         // One staged bind per exact socket. Do not add this name to any
         // sibling's publication until every socket in its range succeeded.
@@ -116,7 +129,7 @@ impl Staged {
                     .get(key)
                     .is_none_or(|group| group.publish.is_none())
             })
-            .map(|(key, _)| manager.bind_tcp(*key).map(|bind| (*key, bind)))
+            .map(|(key, _)| manager.bind_tcp(*key, None).map(|bind| (*key, bind)))
             .collect::<io::Result<Vec<_>>>()?;
         self.remember_sni(&active);
         for (key, bind) in binds {
@@ -131,6 +144,44 @@ impl Staged {
 }
 
 impl RuleManager {
+    /// The caller has verified unique IDs, no forced cutoffs and partitioned
+    /// the view by exact Arc identity and live sockets. Equal cardinality then
+    /// proves coverage of the prior view. Also compare its independent signed
+    /// paths before retaining any handler. Shared SNI requires republishing
+    /// complete membership, even when only one new name is being added.
+    fn reserve_unchanged<S: BuildHasher>(
+        &mut self,
+        staged: &mut Staged,
+        unchanged: &mut Vec<&Arc<Rule>>,
+        replacements: &[&Arc<Rule>],
+        routes: &HashMap<Uuid, Vec<ResolvedHop>, S>,
+    ) {
+        if self.active.is_empty()
+            || unchanged.len() != self.active.len()
+            || !self.retiring.is_empty()
+            || replacements.iter().any(|rule| rule.shared_sni().is_some())
+            || self.active.iter().any(|(id, active)| {
+                active.keys.is_empty()
+                    || active.rule.shared_sni().is_some()
+                    || active.path.as_ref() != routes.get(id).map_or(&[][..], Vec::as_slice)
+            })
+        {
+            return;
+        }
+        // Reserve before bind. The normal conflict check still rejects exact
+        // and wildcard overlaps, including any port in a partially valid range.
+        self.active.reserve(replacements.len());
+        self.view_sessions.retain(|_, weak| weak.strong_count() > 0);
+        for (&id, active) in &self.active {
+            staged.keys.accept(&active.keys);
+            // The prior view may have been installed by the standalone API.
+            self.view_sessions
+                .insert(id, Arc::downgrade(&active.sessions));
+        }
+        staged.retain_active = true;
+        unchanged.clear();
+    }
+
     fn generation(
         &self,
         rule: &Arc<Rule>,
@@ -147,20 +198,38 @@ impl RuleManager {
         if same.is_none() && old.is_some_and(|a| rule.version <= a.rule.version) {
             return Err(invalid("replacement requires a newer version"));
         }
-        if rule.cutoff == CutoffMode::ForceTerminate
-            && (old.is_some_and(|a| a.rule.protocol != Protocol::Tcp)
-                || self
-                    .retiring
-                    .iter()
-                    .any(|(key, (owner, _))| key.1 == Protocol::Udp && *owner == id))
-        {
-            return Err(invalid("force termination of UDP sessions is unsupported"));
+        if rule.guard.policy.is_some() && rule.tcp.rate_buckets.is_some() {
+            return Err(invalid("caller-owned buckets cannot bypass flow policy"));
         }
         let (rates, update) = rates::stage(
             old.and_then(rates::managed_pair)
                 .or(inherited.handover_pair),
             &rule.tcp,
+            rule.guard.policy.as_ref(),
         );
+        // Replacing the multiplexer's watch value retires the entire UDP
+        // carrier. For a verified rate-only change its existing handlers
+        // already hold this very pair. Commit the new rates with the batch.
+        if !force
+            && update.is_some()
+            && self.signed_udp_mux.contains(&id)
+            && rule.protocol == Protocol::Udp
+            && rule.cutoff == CutoffMode::KeepExisting
+            && let (Some(prior), Some(current)) = (inherited.pacing, old)
+            && Arc::ptr_eq(prior, &current.rule)
+            && current.path.as_ref() == path
+            && self.serving(current)
+        {
+            let mut retained = current.clone();
+            retained.rule = rule.clone();
+            return Ok((retained, update));
+        }
+        let metrics = rule.tcp.metrics.clone().unwrap_or_else(|| {
+            old.map_or_else(
+                || Arc::new(RuleMetrics::default()),
+                |active| active.metrics.clone(),
+            )
+        });
         Ok((
             Active {
                 sessions: old
@@ -168,15 +237,12 @@ impl RuleManager {
                     .or(inherited.draining)
                     .filter(|_| !force && rule.cutoff == CutoffMode::KeepExisting)
                     .unwrap_or_else(|| Arc::new(self.root.child_token())),
-                log: old.map(|a| a.log.clone()).unwrap_or_default(),
-                metrics: rule
-                    .tcp
-                    .metrics
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(RuleMetrics::default())),
+                log: metrics.errors.clone(),
+                metrics,
                 rates,
                 rule: rule.clone(),
                 path: Arc::from(path),
+                preparation: None,
                 keys: Vec::new(),
                 sni_handlers: Vec::new(),
             },
@@ -210,13 +276,45 @@ impl RuleManager {
             }
             self.owners.insert(key, owner);
         }
-        for (&id, old) in &self.active {
-            if cut(id, old, staged.next.get(&id)) {
+        if !staged.retain_active {
+            for (&id, old) in &self.active {
+                if !cut(id, old, staged.next.get(&id)) {
+                    continue;
+                }
                 old.sessions.cancel();
+                // Replaced listeners already stopped via socket handover.
+                // A removed UDP group would otherwise drain until its idle TTL.
+                for key in &old.keys {
+                    if !staged.keys.wanted.contains(key)
+                        && let Some(stop) = self
+                            .listeners
+                            .get(key)
+                            .and_then(crate::dispatcher::PortDispatcher::stop_token)
+                    {
+                        stop.cancel();
+                    }
+                }
             }
         }
-        self.active = staged.next;
-        self.retire_removed(&staged.keys.wanted).await;
+        for retired in self.retiring.values() {
+            if let Some(stop) = &retired.stop
+                && staged
+                    .next
+                    .get(&retired.owner)
+                    .is_some_and(|a| a.rule.cutoff == CutoffMode::ForceTerminate)
+            {
+                stop.cancel();
+            }
+        }
+        for active in staged.next.values_mut() {
+            self.prepare(active);
+        }
+        if staged.retain_active {
+            self.active.extend(staged.next);
+        } else {
+            self.active = staged.next;
+            self.retire_removed(&staged.keys.wanted).await;
+        }
         for ready in handovers {
             if let Err(error) = ready.await {
                 tracing::error!(%error, "replacement listener failed before starting");
@@ -228,7 +326,8 @@ impl RuleManager {
     /// Increase the rule version for replacements; the same Arc repairs stopped
     /// listeners. An omitted UDP key is reserved until its asynchronous drain exits.
     pub async fn apply(&mut self, rules: &[Arc<Rule>]) -> io::Result<()> {
-        self.retiring.retain(|_, (_, task)| !task.is_finished());
+        self.retiring
+            .retain(|_, retired| !retired.task.is_finished());
         if let Some(budget) = &mut self.udp_queues {
             budget.plan(rules, self.rt.udp_capacity);
         }
@@ -258,7 +357,7 @@ impl RuleManager {
         rules: &'a [Arc<Rule>],
         failures: &HashMap<Uuid, io::Error>,
     ) -> Vec<Handover<'a>> {
-        if failures.is_empty() {
+        if failures.is_empty() || staged.retain_active {
             return Vec::new();
         }
         let released: HashSet<_> = self
@@ -316,6 +415,7 @@ impl RuleManager {
             let inherited = Inherited {
                 draining: self.view_sessions.get(&id).and_then(Weak::upgrade),
                 handover_pair: managed_pair.as_ref(),
+                pacing: None,
             };
             match staged.add(self, rule, path, false, inherited) {
                 Ok(()) => {
@@ -344,7 +444,22 @@ impl RuleManager {
         routes: &HashMap<Uuid, Vec<ResolvedHop>, S>,
         force: &HashSet<Uuid, T>,
     ) -> HashMap<Uuid, io::Error> {
-        self.retiring.retain(|_, (_, task)| !task.is_finished());
+        self.apply_verified_view_with_pacing(rules, routes, force, &HashMap::new())
+            .await
+    }
+
+    /// `pacing` identifies the exact prior fully verified rule for each
+    /// multiplexed UDP ingress whose signed policy changed only in byte rates
+    /// or burst. Callers must compare all other fields, including extensions.
+    pub async fn apply_verified_view_with_pacing<S: BuildHasher, T: BuildHasher, H: BuildHasher>(
+        &mut self,
+        rules: &[Arc<Rule>],
+        routes: &HashMap<Uuid, Vec<ResolvedHop>, S>,
+        force: &HashSet<Uuid, T>,
+        pacing: &HashMap<Uuid, Arc<Rule>, H>,
+    ) -> HashMap<Uuid, io::Error> {
+        self.retiring
+            .retain(|_, retired| !retired.task.is_finished());
         if let Some(budget) = &mut self.udp_queues {
             budget.plan(rules, self.rt.udp_capacity);
         }
@@ -356,15 +471,19 @@ impl RuleManager {
             .map(|r| r.tcp.rule_id)
             .filter(|id| !seen.insert(*id))
             .collect();
-        let (unchanged, replacements): (Vec<_>, Vec<_>) = rules
+        let (mut unchanged, replacements): (Vec<_>, Vec<_>) = rules
             .iter()
             .partition(|r| self.serves(r) && !force.contains(&r.tcp.rule_id));
+        if duplicates.is_empty() && force.is_empty() {
+            self.reserve_unchanged(&mut staged, &mut unchanged, &replacements, routes);
+        }
         for rule in unchanged.into_iter().chain(replacements) {
             let id = rule.tcp.rule_id;
             let path = routes.get(&id).map_or(&[][..], Vec::as_slice);
             let inherited = Inherited {
                 draining: self.view_sessions.get(&id).and_then(Weak::upgrade),
                 handover_pair: None,
+                pacing: pacing.get(&id),
             };
             if duplicates.contains(&id) {
                 failures.insert(id, invalid("duplicate rule identity"));
@@ -376,12 +495,21 @@ impl RuleManager {
         // Unlike the standalone API, recipient views carry signed cutoff across
         // periods where the rule has no listener. Never keep a TCP flow alive by
         // deleting the UUID under graceful drain and reusing it before hard cut.
+        for retired in self.retiring.values() {
+            if force.contains(&retired.owner)
+                && let Some(stop) = &retired.stop
+            {
+                stop.cancel();
+            }
+        }
         for id in force {
             if let Some(signal) = self.view_sessions.remove(id).and_then(|w| w.upgrade()) {
                 signal.cancel();
             }
         }
-        self.view_sessions.retain(|_, weak| weak.strong_count() > 0);
+        if !staged.retain_active {
+            self.view_sessions.retain(|_, weak| weak.strong_count() > 0);
+        }
         for (&id, active) in &staged.next {
             self.view_sessions
                 .insert(id, Arc::downgrade(&active.sessions));
@@ -389,6 +517,15 @@ impl RuleManager {
         let retry = self.handovers(&staged, rules, &failures);
         self.publish(staged, |id, _, _| force.contains(&id)).await;
         self.finish_handovers(retry, routes, &mut failures).await;
+        if !failures.is_empty() {
+            for rule in rules {
+                if let Some(error) = failures.get(&rule.tcp.rule_id)
+                    && let Some(metrics) = &rule.tcp.metrics
+                {
+                    metrics.note_failure(crate::ringlog::io_label(error, "apply"));
+                }
+            }
+        }
         failures
     }
 }
@@ -464,6 +601,111 @@ mod test_rates {
     }
 
     #[tokio::test]
+    async fn verified_add_preserves_existing_generation_and_reservations() {
+        let mut manager = test_manager();
+        let (routes, keep) = (HashMap::new(), HashSet::new());
+        let id = Uuid::new_v4();
+        let port = free_port().await;
+        let live = rule(id, port, 1, 120, 240);
+        manager.apply(std::slice::from_ref(&live)).await.unwrap();
+        let sessions = manager.active[&id].sessions.clone();
+        let rates = manager.active[&id].rates.clone().unwrap();
+        let keys = manager.active[&id].keys.as_ptr();
+        let extra = rule(Uuid::new_v4(), free_port().await, 1, 300, 400);
+        let exact = rule(Uuid::new_v4(), port, 1, 1, 1);
+        let mut overlapping = rule(Uuid::new_v4(), port, 1, 10, 20);
+        wildcard(&mut overlapping);
+        let failures = manager
+            .apply_verified_view(
+                &[
+                    exact.clone(),
+                    extra.clone(),
+                    overlapping.clone(),
+                    live.clone(),
+                ],
+                &routes,
+                &keep,
+            )
+            .await;
+        assert_eq!(failures.len(), 2);
+        for conflict in [&exact, &overlapping] {
+            assert_eq!(
+                failures[&conflict.tcp.rule_id].kind(),
+                io::ErrorKind::AddrInUse
+            );
+        }
+        assert!(manager.serves(&live) && manager.serves(&extra));
+        assert_eq!(manager.active[&id].keys.as_ptr(), keys);
+        assert!(Arc::ptr_eq(&sessions, &manager.active[&id].sessions));
+        assert!(Arc::ptr_eq(
+            &rates,
+            manager.active[&id].rates.as_ref().unwrap()
+        ));
+        assert_eq!(manager.listeners().count(), 2);
+        // Dropping a previously standalone rule from a graceful view must
+        // not lose the ability to cut off its draining sessions later.
+        assert!(
+            manager
+                .apply_verified_view(&[extra], &routes, &keep)
+                .await
+                .is_empty()
+        );
+        assert!(!sessions.is_cancelled());
+        assert!(
+            manager
+                .apply_verified_view(&[], &routes, &HashSet::from([id]))
+                .await
+                .is_empty()
+        );
+        assert!(sessions.is_cancelled());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn verified_add_cannot_retain_a_duplicate_or_changed_signed_path() {
+        let mut manager = test_manager();
+        let id = Uuid::new_v4();
+        let live = rule(id, free_port().await, 1, 0, 0);
+        let keep = HashSet::new();
+        manager.apply(std::slice::from_ref(&live)).await.unwrap();
+        let other = rule(Uuid::new_v4(), free_port().await, 1, 0, 0);
+        let routes = HashMap::from([(
+            id,
+            vec![ResolvedHop {
+                hop_index: 0,
+                node_id: Uuid::new_v4(),
+                scheme: "tcp".into(),
+                endpoint: "127.0.0.1:443".into(),
+                via_endpoint: None,
+                server_name: None,
+                pinned_spki_sha256: None,
+                tunnel_credential: None,
+                grant: None,
+                pro_extensions: HashMap::new(),
+            }],
+        )]);
+        let failures = manager
+            .apply_verified_view(&[live.clone(), other.clone()], &routes, &keep)
+            .await;
+        assert!(failures.contains_key(&id));
+        assert!(!manager.serves(&live) && manager.serves(&other));
+        // Duplicate IDs must not let a count match disguise a missing rule.
+        assert!(
+            manager
+                .apply_verified_view(&[live.clone(), other.clone()], &HashMap::new(), &keep)
+                .await
+                .is_empty()
+        );
+        let failures = manager
+            .apply_verified_view(&[live.clone(), live.clone()], &HashMap::new(), &keep)
+            .await;
+        assert!(failures.contains_key(&id));
+        assert!(!manager.serves(&live) && !manager.serves(&other));
+        assert_eq!(manager.listeners().count(), 0);
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn staged_rate_changes_require_a_successful_publication() {
         let (id, unrelated) = (Uuid::new_v4(), Uuid::new_v4());
         let mut manager = test_manager();
@@ -491,11 +733,17 @@ mod test_rates {
         ));
         assert_eq!(rates(), (0, 500));
 
-        let rejected = rule(id, blocked, 3, 10, 20);
+        let mut rejected = rule(id, blocked, 3, 10, 20);
+        let metrics = Arc::new(RuleMetrics::default());
+        Arc::get_mut(&mut rejected).unwrap().tcp.metrics = Some(metrics.clone());
         let failures = manager
             .apply_verified_view(&[rejected], &HashMap::new(), &HashSet::new())
             .await;
         assert_eq!(failures[&id].kind(), io::ErrorKind::AddrInUse);
+        let recent = metrics.recent_failures();
+        assert_eq!(recent.len(), 1);
+        assert!(recent[0].0 > 0);
+        assert_eq!(recent[0].1, "address_in_use");
         assert_eq!(manager.version(id), None);
         assert_eq!(
             rates(),

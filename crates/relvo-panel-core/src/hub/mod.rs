@@ -23,11 +23,15 @@
 //!   invariant), diffed vs the stored baseline; else full.
 
 pub mod db;
+pub mod flow;
 pub mod handlers;
+pub mod inspection;
 pub mod limits;
+mod measurements;
 pub mod pending;
 pub mod pump;
 pub mod push;
+pub mod reports;
 pub mod seams;
 pub mod session;
 mod session_ready;
@@ -36,6 +40,7 @@ mod snapshot_access;
 pub mod snapshot_db;
 pub mod snapshot_map;
 mod snapshot_roles;
+mod stages;
 mod throughput;
 pub mod upgrade;
 pub mod web;
@@ -87,10 +92,16 @@ pub struct HubDeps {
 
 /// One connected agent's outbound slot.
 pub(crate) struct Slot {
+    session_id: Uuid,
+    /// Scoped to one authenticated connection. Reconnects need a fresh report.
+    prepared: stages::Prepared,
     pub tx: HubSender,
     pub close: watch::Sender<bool>,
     /// Set once, only after a verified session submits its `ResumeCheck`.
     pub resumed: std::sync::OnceLock<()>,
+    /// The first resume needed a CRL seed but no signed list was available.
+    /// Scoped to this authenticated session, never to the node across reconnects.
+    crl_seed_pending: std::sync::atomic::AtomicBool,
     pub udp_mux: std::sync::OnceLock<bool>,
     pub diag_session: std::sync::OnceLock<Option<Uuid>>,
     /// Includes denied grant candidates awaiting issuance or renewed approval.
@@ -106,14 +117,18 @@ pub(crate) struct Slot {
 pub(crate) struct SentBaseline {
     pub snapshot: NodeSnapshot,
     pub expected_hash: [u8; 32],
+    /// The wire digest was recorded with a successful status commit.
+    pub confirmed: bool,
     /// Only signed rules whose latest write failed. A previous successful
     /// row at the same version must not suppress their replay.
     pub retry_status: std::collections::HashSet<Uuid>,
 }
 
-/// The hub. Cheap to share via `Arc`.
 pub struct Hub {
+    inspection: std::sync::OnceLock<Arc<dyn inspection::InspectionSource>>,
+    flow: std::sync::OnceLock<Arc<dyn flow::FlowCoordinator>>,
     session_extension: std::sync::OnceLock<Box<SessionExtension>>,
+    rule_reports: std::sync::OnceLock<Arc<dyn reports::RuleReports>>,
     pub(crate) cluster_epoch: String,
     pub(crate) event_bus: Arc<dyn EventBus>,
     pub(crate) keys: Arc<dyn NodeKeySource>,
@@ -134,13 +149,17 @@ pub struct Hub {
     /// Live WS connections (all) and pre-auth subset.
     pub(crate) live_connections: std::sync::atomic::AtomicUsize,
     pub(crate) pre_auth_connections: std::sync::atomic::AtomicUsize,
-    /// Per-node push serialization (snapshot fetch + queue).
-    push_locks: DashMap<Uuid, Arc<Mutex<()>>>,
+    /// Serialize pushes, presence and session status. The owner survives a
+    /// forced slot removal until the session has announced its departure.
+    push_locks: DashMap<Uuid, Arc<Mutex<Option<Uuid>>>>,
     /// `route_id` -> nodes last known to carry it (deleted-route
     /// push fallback; maintained on every successful push).
     pub(crate) route_nodes: DashMap<Uuid, Vec<Uuid>>,
-    /// Latest `NodeMetrics` per node (bounded by `metrics_cache_nodes`).
-    pub(crate) latest_metrics: DashMap<Uuid, relvo_proto::v1::NodeMetrics>,
+    /// Optional, bounded OS measurements. The control session never waits
+    /// on storage and never retains an entire per-rule rates message here.
+    interface_samples: std::sync::OnceLock<
+        tokio::sync::mpsc::Sender<crate::services::rollup::interfaces::Reading>,
+    >,
     /// Monotonic per-user `QuotaBudgetHint.version` counters.
     hint_versions: DashMap<String, Arc<AtomicU64>>,
     /// Monotonic `EndpointsUpdate.epoch` counter (persisted
@@ -152,6 +171,8 @@ pub struct Hub {
     endpoints_epoch_path: std::sync::RwLock<Option<std::path::PathBuf>>,
     endpoints_epoch_write_lock: std::sync::Mutex<()>,
     pub(crate) pending: PendingRegistry,
+    measurements: throughput::Reservations,
+    diagnostic_members: std::sync::OnceLock<Arc<dyn relvo_proto::diag::Members>>,
     pub(crate) pump_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -196,6 +217,20 @@ impl Hub {
 }
 
 impl Hub {
+    /// Consume authenticated OS counters outside the control read loop.
+    /// The panel owns the future alongside its other background workers.
+    pub fn interface_recorder(
+        &self,
+        db: sea_orm::DatabaseConnection,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let limit = self.limits.metrics_cache_nodes;
+        let (tx, rx) = tokio::sync::mpsc::channel(limit.clamp(32, 8192));
+        if limit != 0 && self.interface_samples.set(tx).is_err() {
+            tracing::warn!("interface recorder already installed");
+        }
+        crate::services::rollup::interfaces::record(db, rx, limit)
+    }
+
     #[must_use]
     pub fn new(deps: HubDeps) -> Arc<Self> {
         let pending = PendingRegistry::new(
@@ -215,6 +250,9 @@ impl Hub {
             hints: deps.hints,
             signer: deps.signer,
             session_extension: std::sync::OnceLock::new(),
+            rule_reports: std::sync::OnceLock::new(),
+            inspection: std::sync::OnceLock::new(),
+            flow: std::sync::OnceLock::new(),
             nonce_cache: deps.nonce_cache,
             limits: deps.limits,
             external_registry: deps.hub_registry,
@@ -224,12 +262,14 @@ impl Hub {
             pre_auth_connections: std::sync::atomic::AtomicUsize::new(0),
             push_locks: DashMap::new(),
             route_nodes: DashMap::new(),
-            latest_metrics: DashMap::new(),
+            interface_samples: std::sync::OnceLock::new(),
             hint_versions: DashMap::new(),
             endpoints_epoch: AtomicU64::new(0),
             endpoints_epoch_path: std::sync::RwLock::new(None),
             endpoints_epoch_write_lock: std::sync::Mutex::new(()),
             pending,
+            measurements: throughput::Reservations::default(),
+            diagnostic_members: std::sync::OnceLock::new(),
             pump_handle: Mutex::new(None),
         })
     }
@@ -284,27 +324,36 @@ impl Hub {
         outbound_rx
     }
 
-    pub(crate) fn push_lock(&self, node_id: Uuid) -> Arc<Mutex<()>> {
+    pub(crate) fn push_lock(&self, node_id: Uuid) -> Arc<Mutex<Option<Uuid>>> {
         self.push_locks
             .entry(node_id)
-            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
             .clone()
     }
 
     /// Register (or replace) the node's outbound slot. A replaced
     /// stale session is signalled to close; returns the close watch
     /// receiver for the owning session.
-    pub(crate) fn open_slot(&self, node_id: Uuid, tx: HubSender) -> watch::Receiver<bool> {
+    pub(crate) fn open_slot(
+        &self,
+        node_id: Uuid,
+        tx: HubSender,
+        session_id: Uuid,
+    ) -> watch::Receiver<bool> {
         let (close_tx, close_rx) = watch::channel(false);
         let slot = Arc::new(Slot {
+            session_id,
+            prepared: stages::Prepared::default(),
             tx: tx.clone(),
             close: close_tx,
             resumed: std::sync::OnceLock::new(),
+            crl_seed_pending: false.into(),
             udp_mux: std::sync::OnceLock::new(),
             diag_session: std::sync::OnceLock::new(),
             refresh_grants: std::sync::atomic::AtomicBool::new(false),
         });
         if let Some(old) = self.slots.insert(node_id, slot) {
+            self.invalidate_stages(&old);
             let _ = old.close.send(true);
         }
         if let Some(reg) = &self.external_registry {
@@ -315,32 +364,31 @@ impl Hub {
 
     /// Remove the node's slot only if it is still `slot_tx`'s
     /// channel (a newer session may already have replaced it).
-    pub(crate) fn close_slot_if_current(&self, node_id: Uuid, slot_tx: &HubSender) {
-        let remove = self
+    pub(crate) fn close_slot_if_current(&self, node_id: Uuid, slot_tx: &HubSender) -> bool {
+        if let Some((_, slot)) = self
             .slots
-            .get(&node_id)
-            .is_some_and(|slot| slot.tx.same_channel(slot_tx));
-        if remove {
-            self.slots.remove(&node_id);
+            .remove_if(&node_id, |_, slot| slot.tx.same_channel(slot_tx))
+        {
+            self.invalidate_stages(&slot);
             if let Some(reg) = &self.external_registry {
-                let mirror_remove = reg.get(&node_id).is_some_and(|tx| tx.same_channel(slot_tx));
-                if mirror_remove {
-                    reg.remove(&node_id);
-                }
+                reg.remove_if(&node_id, |_, tx| tx.same_channel(slot_tx));
             }
+            return true;
         }
+        false
     }
 
     /// Disconnect a node: drop its slot, signal its session to
     /// close, drop its pending waiters. Idempotent.
     pub fn disconnect(&self, node_id: Uuid) {
         if let Some((_, slot)) = self.slots.remove(&node_id) {
+            self.invalidate_stages(&slot);
+            if let Some(reg) = &self.external_registry {
+                reg.remove_if(&node_id, |_, tx| tx.same_channel(&slot.tx));
+            }
+            self.pending.remove_node(node_id);
             let _ = slot.close.send(true);
         }
-        if let Some(reg) = &self.external_registry {
-            reg.remove(&node_id);
-        }
-        self.pending.remove_node(node_id);
     }
 
     pub(crate) fn slot(&self, node_id: Uuid) -> Option<Arc<Slot>> {

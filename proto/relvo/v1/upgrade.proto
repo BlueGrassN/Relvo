@@ -55,3 +55,17 @@ message CertRenewResponse {
   bytes crl_signed_payload = 3;
   int64 expires_at_unix = 4;
 }
+
+// A node reports its installed public leaf and SHA-256 of the exact CA PEM.
+// The panel returns a signed, one-request-bound trust bundle and, only when
+// switching issuers, a renewal. A completely empty message asks for a poll.
+message CaRotation {
+  string node_id = 1;
+  string cluster_epoch = 2;
+  bytes leaf_der = 3;
+  bytes trust_sha256 = 4;
+  string request_id = 5;
+  string ca_bundle_pem = 6;
+  CertRenewResponse renewal = 7;
+  bytes panel_signature = 8;
+}

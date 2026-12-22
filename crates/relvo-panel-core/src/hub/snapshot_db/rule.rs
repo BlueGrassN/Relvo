@@ -15,7 +15,7 @@ use super::super::snapshot_map::{
 use crate::dto::route_parts::{GuardDto, HopDto};
 use crate::entity::route;
 use crate::services::quota::cutoff as quota;
-use crate::services::route::direct::{MAX_TARGETS, wire_dns_policy};
+use crate::services::route::direct::wire_dns_policy;
 use crate::services::route::model::RouteInput;
 use crate::services::route::model::route_ports;
 
@@ -60,6 +60,8 @@ fn guard_proto(guard: GuardDto, max_connections: Option<u32>, per_ip: Option<u32
         sni_whitelist: guard.sni_whitelist,
         sni_blacklist: guard.sni_blacklist,
         block_http_bittorrent: guard.block_http_bittorrent,
+        reject_empty_sni: guard.reject_empty_sni,
+        allow_http_websocket: guard.allow_http_websocket,
         ..Default::default()
     }
 }
@@ -78,7 +80,7 @@ fn rate_proto(input: &RouteInput) -> RateLimitSpec {
     rate
 }
 
-fn hop_proto(hop: &HopDto) -> HopSpec {
+pub(super) fn hop_proto(hop: &HopDto) -> HopSpec {
     HopSpec {
         hop_index: hop.hop_index,
         node_id: hop.node_id.to_string(),
@@ -107,29 +109,39 @@ pub(super) type ProjectedRule = (RuleSpec, Option<EgressRulePolicy>);
 /// A deletion would inherit the old rule's cutoff. Send the decision in
 /// a signed inactive rule, carrying no targets, tunnel secrets or authority.
 /// Another route can spend the final grant before this route reports usage.
-pub(super) fn quota_suspension(
+pub(super) fn suspension(
     model: &route::Model,
     transport: crate::dto::enums::Protocol,
     workspace: Option<&quota::Workspace>,
 ) -> Option<RuleSpec> {
-    let exceeded = model.lifecycle_state == crate::dto::enums::RouteLifecycleState::QuotaExceeded
-        || (model.lifecycle_state == crate::dto::enums::RouteLifecycleState::Active
-            && (workspace.is_some_and(|ws| !ws.has_capacity)
-                || model
+    use crate::dto::enums::{CutoffMode, RouteLifecycleState as State};
+    use relvo_proto::v1::RouteLifecycleState as Wire;
+
+    // A manual stop or an independent deadline revokes the entire route,
+    // including pre-existing streams. A graceful quota policy only applies
+    // to exhaustion. No inactive placeholder may renew a flow binding.
+    let (state, mode) = match model.lifecycle_state {
+        State::Suspended => (Wire::SuspendedQuota, CutoffMode::HardCut),
+        State::ExpiredSuspended => (Wire::SuspendedExpired, CutoffMode::HardCut),
+        State::Active
+            if workspace.is_none_or(|ws| ws.has_capacity)
+                && model
                     .traffic_limit_bytes
-                    .is_some_and(|limit| model.traffic_used_bytes >= limit)));
-    if !exceeded {
-        return None;
-    }
-    // An exhausted workspace withdraws every listener before its next report.
-    // UDP and mixed rules drain existing sessions and cannot take a hard cut.
-    let mode = (transport == crate::dto::enums::Protocol::Tcp)
-        .then(|| quota::mode(model.cutoff_mode_override, workspace));
+                    .is_none_or(|n| model.traffic_used_bytes < n) =>
+        {
+            return None;
+        }
+        State::Active | State::QuotaExceeded => (
+            Wire::SuspendedQuota,
+            quota::mode(model.cutoff_mode_override, workspace),
+        ),
+        State::SuspendedExtension => return None,
+    };
     Some(RuleSpec {
         rule_id: model.id.to_string(),
         protocol: protocol(transport),
-        lifecycle_state: relvo_proto::v1::RouteLifecycleState::SuspendedQuota.into(),
-        cutoff_mode: cutoff(mode),
+        lifecycle_state: state.into(),
+        cutoff_mode: cutoff(Some(mode)),
         ..Default::default()
     })
 }
@@ -141,7 +153,7 @@ pub(super) fn authorized_pool(
     node: Uuid,
 ) -> bool {
     let private = rule.targets.iter().any(|t| t.allow_private_lan);
-    (2..=MAX_TARGETS).contains(&rule.targets.len())
+    rule.targets.len() > 1
         && rule.hops.is_empty()
         && rule.tunnel_assignment.is_none()
         && (!private
@@ -182,18 +194,7 @@ pub(super) fn project(
         })
         .collect();
     let rule = RuleSpec {
-        pro_extensions: if hops
-            .first()
-            .is_some_and(|h| h.origin == crate::dto::enums::NodeOrigin::Peer)
-        {
-            let digest = model
-                .metadata
-                .as_ref()
-                .and_then(|m| m["commitment"].as_str())
-                .map(hex_bytes)
-                .unwrap_or_default();
-            [(relvo_proto::SIGNED_PEER_CAPABILITY.to_owned(), digest)].into()
-        } else if assignment.is_some() && model.protocol == "udp" {
+        pro_extensions: if assignment.is_some() && model.protocol == "udp" {
             [(
                 relvo_proto::SIGNED_UDP_MUX_CAPABILITY.to_owned(),
                 b"1".to_vec(),
@@ -232,7 +233,11 @@ pub(super) fn project(
         udp_idle_timeout_secs: input.udp_idle_timeout_secs.unwrap_or(0),
         tcp_idle_timeout_secs: input.tcp_idle_timeout_secs.unwrap_or(0),
     };
-    let is_last_hop = hops.last().is_some_and(|h| h.node_id == node_id);
+    let is_last_hop = rule
+        .tunnel_assignment
+        .as_ref()
+        .is_some_and(|a| a.role == i32::from(relvo_proto::v1::TunnelRole::Egress))
+        || hops.last().is_some_and(|h| h.node_id == node_id);
     let direct_ingress = hops.is_empty();
     let egress = (is_last_hop || direct_ingress).then(|| EgressRulePolicy {
         rule_id: model.id.to_string(),
@@ -248,24 +253,34 @@ pub(super) fn project(
     (rule, egress)
 }
 
-pub(super) async fn workspace_user(
+/// Resolve the first member of each workspace in this candidate batch.
+/// Cache empty workspaces too, so later batches never re-query them.
+pub(super) async fn preload_users(
     db: &DatabaseTransaction,
     cache: &mut BTreeMap<Uuid, String>,
-    workspace_id: Uuid,
-) -> Result<String, ApiError> {
-    if let Some(user) = cache.get(&workspace_id) {
-        return Ok(user.clone());
+    workspaces: impl Iterator<Item = Uuid>,
+) -> Result<(), ApiError> {
+    let mut missing = Vec::new();
+    for id in workspaces {
+        if let std::collections::btree_map::Entry::Vacant(entry) = cache.entry(id) {
+            entry.insert(String::new());
+            missing.push(id);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
     }
     let members = workspace_member::Entity::find()
-        .filter(workspace_member::Column::WorkspaceId.eq(workspace_id))
+        .filter(workspace_member::Column::WorkspaceId.is_in(missing))
         .all(db)
         .await
         .map_err(map_db)?;
-    let user = members
-        .into_iter()
-        .map(|m| m.user_id.to_string())
-        .min()
-        .unwrap_or_default();
-    cache.insert(workspace_id, user.clone());
-    Ok(user)
+    for member in members {
+        let first = cache.entry(member.workspace_id).or_default();
+        let user = member.user_id.to_string();
+        if first.is_empty() || user < *first {
+            *first = user;
+        }
+    }
+    Ok(())
 }

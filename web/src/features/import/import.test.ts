@@ -58,7 +58,7 @@ describe('file validation (1 MiB mirror cap)', () => {
   it.each(['flux', 'nyanpass_legacy'] as const)('accepts an explicitly selected text file for %s', (format) => {
     expect(validateImportFile('rules.txt', MAX_IMPORT_BYTES, format)).toBeNull();
     expect(validateImportFile('rules.TXT', 10, format)).toBeNull();
-    expect(validateImportFile('rules.txt.json', 10, format)).toBe(format === 'flux' ? null : 'wrongExtension');
+    expect(validateImportFile('rules.txt.json', 10, format)).toBeNull();
     expect(validateImportFile('rules', 10, format)).toBe('wrongExtension');
     expect(validateImportFile('rules.json', MAX_IMPORT_BYTES + 1, format)).toBe('tooLarge');
   });

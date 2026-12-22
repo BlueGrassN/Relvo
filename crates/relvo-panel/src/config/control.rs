@@ -4,11 +4,11 @@ use super::{Authority, Config, SocketAddr};
 
 impl Config {
     /// The public and private transports may share a DNS name, never a port.
-    /// One explicit endpoint can advertise a forwarded external control port.
-    pub(in crate::config) fn private_control_endpoint(
+    /// Each advertised address can use an externally forwarded port.
+    pub(in crate::config) fn private_control_endpoints(
         &self,
         addr: SocketAddr,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<Vec<String>> {
         let public = Authority::parse(&self.panel_domain)?;
         self.check_public_https_base(&public)?;
         if public.host.ends_with(".node.relvo.internal") {
@@ -21,32 +21,35 @@ impl Config {
             anyhow::bail!("private_control_listen requires a distinct nonzero port");
         }
         let path = format!("{}/agent-ws", self.secret_base_path);
-        let control = match self.agent_endpoints.as_slice() {
-            [] => Authority {
-                host: public.host.clone(),
-                port: Some(addr.port()),
-            },
-            [endpoint] => {
-                let raw = endpoint
-                    .strip_prefix("wss://")
-                    .and_then(|s| s.strip_suffix(&path))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "expected wss://<agent_host>:<port>{}/agent-ws",
-                            self.secret_base_path
-                        )
-                    })?;
-                Authority::parse(raw)?
-            }
-            _ => anyhow::bail!("private_control_listen requires a single control endpoint"),
+        anyhow::ensure!(
+            self.agent_endpoints.len() <= relvo_proto::MAX_CONTROL_ENDPOINTS,
+            "too many private control addresses"
+        );
+        let mut endpoints = Vec::new();
+        let mut append = |mut control: Authority| -> anyhow::Result<()> {
+            control.host = self.control_host(&control.host, control.port.unwrap_or(443))?;
+            let url = format!("wss://{}{path}", control.display());
+            anyhow::ensure!(
+                !endpoints.contains(&url),
+                "duplicate private control address"
+            );
+            endpoints.push(url);
+            Ok(())
         };
-        if control.host.ends_with(".node.relvo.internal")
-            || control.port.unwrap_or(443) == public.port.unwrap_or(443)
-            || (self.acme.enabled && control.port == Some(80))
-        {
-            anyhow::bail!("private control requires a valid address and a distinct port");
+        if self.agent_endpoints.is_empty() {
+            append(Authority {
+                host: public.host,
+                port: Some(addr.port()),
+            })?;
         }
-        Ok(format!("wss://{}{path}", control.display()))
+        for endpoint in &self.agent_endpoints {
+            let raw = endpoint
+                .strip_prefix("wss://")
+                .and_then(|s| s.strip_suffix(&path))
+                .ok_or_else(|| anyhow::anyhow!("expected wss://<agent_host>:<port>{path}"))?;
+            append(Authority::parse(raw)?)?;
+        }
+        Ok(endpoints)
     }
 
     /// Web settings (when present) replace this explicit listener at boot.
@@ -54,9 +57,8 @@ impl Config {
     #[must_use]
     pub fn effective_agent_endpoints(&self) -> Vec<String> {
         self.private_control_listen
-            .and_then(|addr| self.private_control_endpoint(addr).ok())
-            .into_iter()
-            .collect()
+            .and_then(|addr| self.private_control_endpoints(addr).ok())
+            .unwrap_or_default()
     }
 
     /// Accept bare IPv4, IPv6 or DNS only. Never accept ports, user info or paths.

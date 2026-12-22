@@ -51,8 +51,15 @@ fn global_view_change(event: &PanelEvent) -> bool {
 fn route_view_change(event: &PanelEvent) -> bool {
     matches!(
         event.event_type.as_str(),
-        "route.changed" | "route_reactivated"
+        "route.changed" | "route_reactivated" | "route.stage_changed"
     )
+}
+
+fn created_route(event: &PanelEvent) -> Option<Uuid> {
+    if event.event_type != "route.changed" || event.payload.get("action")? != "created" {
+        return None;
+    }
+    event.payload.get("route_id")?.as_str()?.parse().ok()
 }
 
 impl Hub {
@@ -270,12 +277,16 @@ impl Hub {
         first: PanelEvent,
     ) {
         let deadline = Instant::now() + self.limits.debounce;
+        // Only a single creation can duplicate an immediate listener push.
+        // Any additional invalidation requires a fresh projection.
+        let mut creation = created_route(&first);
         let mut dirty: HashSet<Uuid> = self.dirty_nodes(&first).await.into_iter().collect();
         // A continuously ready receiver can win even an expired timeout.
         // Check the original deadline before accepting another event.
         while Instant::now() < deadline {
             match timeout_at(deadline, rx.recv()).await {
                 Ok(Ok(event)) if route_view_change(&event) || global_view_change(&event) => {
+                    creation = None;
                     dirty.extend(self.dirty_nodes(&event).await);
                 }
                 Ok(Ok(event))
@@ -284,11 +295,13 @@ impl Hub {
                 {
                     self.handle_quota_event(&event).await;
                     if event.event_type == "quota_exceeded" {
+                        creation = None;
                         dirty.extend(self.dirty_nodes(&event).await);
                     }
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(RecvError::Lagged(skipped))) => {
+                    creation = None;
                     tracing::warn!(skipped, "hub debounce collector lagged; resyncing all");
                     dirty.extend(self.connected_nodes());
                 }
@@ -296,6 +309,6 @@ impl Hub {
             }
         }
         let nodes: Vec<Uuid> = dirty.into_iter().collect();
-        self.notify_routes_changed(&nodes).await;
+        self.notify_dirty(&nodes, creation).await;
     }
 }

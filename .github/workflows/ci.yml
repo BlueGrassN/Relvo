@@ -46,8 +46,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Export OpenAPI and regenerate web types
         run: |
-          cargo run -p relvo-panel --locked -- export-openapi --output ../openapi.json
-          npx openapi-typescript ../openapi.json --output src/api/generated.ts
+          npm run generate:api
       - name: Fail if generated API types are stale
         run: git diff --exit-code -- src/api/generated.ts
 

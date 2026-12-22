@@ -6,12 +6,14 @@ Relvo runs directly on Linux hosts. Its panel (`relvo-panel`), node agent (`relv
 
 ## 1. Features
 
-- **Forwarding** supports TCP/UDP, static paths of up to three hops and `via_endpoint`. Local TLS or WSS tunnels support TCP. Shared UDP tunnels require support on every node along the path and must meet the [protocol requirements](protocol.md). Combined TCP/UDP routes require direct forwarding. The final egress resolves the destination and checks the address and port before connecting. First-packet inspection leaves TLS encrypted.
+- **Forwarding** supports TCP/UDP, static paths of up to three hops and `via_endpoint`. Local TLS, WSS, and CDN-WSS tunnels carry TCP or UDP. Shared UDP tunnels require support on every node along the path and must meet the [protocol requirements](protocol.md). Combined TCP/UDP routes require direct forwarding. The final egress resolves the destination and checks the address and port before connecting. First-packet inspection leaves TLS encrypted.
 - **Reverse connections** let a private egress reach a public ingress without opening a tunnel listener on the private network. Select an ingress group and pin a node with a registered public TLS tunnel endpoint. A different node enrolled on the same panel initiates the connection from the private network. Use one TLS hop, port matching and one TCP or UDP target. The egress still checks the target address and port.
-- Independent ingress nodes can **reuse a port**. Within one workspace, distinct exact TLS SNI names can also share the same ingress IP and port. Each rule must use direct TCP with one target and inbound PROXY disabled. You can set **separate upload and download limits**. With graceful drain, agents apply new, changed or removed limits to existing TCP connections as soon as they sync. See the [forwarding guide](forwarding-guide.md).
-- **Panel control plane**: login brute-force rate limiting, Secret Base Path (root-path disguise), dual-track billing with real-NIC traffic melt, node/rule/session management, real-time event push.
-- **Node enrollment** uses a single-use token valid for up to 15 minutes and mutual TLS certificates. Agents keep forwarding from a local signed snapshot while offline and replay a compacted WAL on reconnect. They provide no remote shell.
-- **Encrypted backup (service layer)**: SQLite hot backup with CA-private-key re-encryption wrapping, scheduled push to Telegram / S3 (incl. R2) / WebDAV; restore verifies CA decryptability and bumps `cluster_epoch` to trigger re-sync.
+- Independent ingress nodes can **reuse a port**. On each node, the panel checks for overlapping protocols, listen addresses and port ranges. In one workspace, single-target direct TCP rules can share a listen address and port using distinct exact TLS server names with inbound PROXY disabled. Single-target TCP rules can also filter incoming requests using SNI allow and deny lists. You can set **separate upload and download limits**. With graceful drain, agents apply new, changed or removed limits to existing TCP connections as soon as they sync. See the [forwarding guide](forwarding-guide.md).
+- Configure **PROXY protocol** under More options → Access, traffic and connections. Both directions default to off. Inbound accepts `off`, `v1`, `v2` or `auto` and requires a trusted proxy IP or CIDR when enabled. Outbound accepts `off`, `v1` or `v2`. Version 1 is available only on rules that carry TCP alone. With UDP or TCP + UDP, enabled inbound processing requires a v2 header on every UDP datagram. Outbound v2 adds a header only to the first datagram of each UDP session, including over a tunnel.
+- **Panel control plane** supports login rate limiting, a secret base path, node, rule and session management, and live events. Monthly node quotas use forwarded traffic. Rule usage is accounted for separately.
+- A **Managed path** cannot be edited, reused, resumed or included in batch operations here. Check the rule details for restrictions. If this panel cannot read the plan, the API returns empty arrays for both `hops` and `targets`. Never recreate it as a direct route from those arrays. Ordinary rules omit `management`. With `unavailable`, authorized operators can suspend, extend, adjust usage or confirm deletion one rule at a time. Changing usage or the expiry date leaves the restriction in place. With `managed`, use the owning service for changes. With `released`, you can only view the record or confirm deletion.
+- **Node enrollment** uses a single-use token valid for up to 15 minutes and mutual TLS certificates. Agents can continue forwarding under the local signed snapshot and offline policy. When they reconnect, they resend unacknowledged usage reports in sequence. They provide no remote shell.
+- **Encrypted backups** can be downloaded and verified in Settings. The SQLite backup re-encrypts the CA private key. Scheduled destinations include Telegram, S3 (including R2) and WebDAV. Activating a restore increments `cluster_epoch` and triggers a full sync.
 - **Import** previews realm TOML, gost v3 YAML (a `services[]` subset), generic JSON/CSV and [direct forwarding templates](import-examples.md). Section 6.3 covers the text formats.
 - **Service management** works with systemd, OpenRC and procd. All three binaries offer `service install/uninstall/status/logs/restart`. Section 4 covers registration for the standalone CLI.
 - **Node installation**. Each panel release includes the amd64 and arm64 Agents. Run the installation command on the node, then copy and paste the enrollment token when prompted. The installer downloads the matching Agent, enrolls it and starts its service.
@@ -35,8 +37,18 @@ flowchart LR
 ```
 
 - The web UI, downloads and initial enrollment use HTTPS on `panel_domain`. An administrator sets a separate direct Agent address in the web UI. Enrolled Agents use that address for heartbeats, usage reports, configuration and certificate renewal, bypassing the web CDN.
-- While disconnected, agents can forward under the local signed snapshot and offline policy. They replay WAL records on reconnect and retain each sequence until fully acknowledged. Offline compaction combines only unsent records with disjoint billing keys. See [traffic reporting and recovery](protocol.md#流量采样和离线补报).
+- While disconnected, agents can forward under the local signed snapshot and offline policy. An agent can compress queued batches once they reach the configured age (ten minutes by default) if it has never attempted to send them. The archive retains batch boundaries, sequence numbers and sample times. The agent replays the records in order on reconnect. The panel settles each batch individually. Keep the agent identity and the local write-ahead log until all records are acknowledged. See [traffic reporting and recovery](protocol.md#流量采样和离线补报).
 - Agents report live TCP connections in `NodeMetrics.active_tcp_conns` and UDP ingress sessions in `NodeMetrics.active_udp_sessions`. Direct and tunneled UDP sessions count while draining. Flushing a billing batch leaves session counts intact.
+
+### Compare usage on the Traffic page
+
+Choose 24 hours, 7 days or 30 days for minute, hour or day buckets. Check the workspace or visibility scope shown in **Rule traffic**. Ingress wire measures the bytes received and sent by the ingress. Billed bytes depend on the rule's direction, multiplier and overhead factor.
+
+Administrators can use **Node forwarding** to inspect traffic at each hop, including diagnostics. Each node uses its billing direction and time zone for quota usage. Several nodes can carry the same payload along a multi-hop route.
+
+Rule traffic uses UTC intervals. Node forwarding uses each node’s billing time zone. The panel keeps minute totals for 7 days, hourly totals for 90 days and daily totals indefinitely. Retention starts at the beginning of each interval. After an outage the panel accounts for delayed samples at their original times and leaves expired minute and hour intervals empty. Use daily totals to check older usage.
+
+In the admin view, super administrators can choose a node under **Network interfaces** and check the observed time and coverage. Every 30 seconds the Linux Agent samples non-loopback interfaces in its network namespace. These counters include other processes and can count the same packet on several virtual interfaces. After a reconnect the first valid sample establishes a baseline. Gaps indicate missing data. An observed idle period shows zero. These counters do not affect user bills or node quotas. See [interface monitoring](protocol.md#操作系统网卡观测) for the API and retention periods.
 
 ## 3. Quickstart
 
@@ -94,7 +106,7 @@ The panel can terminate TLS using a manually managed certificate or built-in ACM
 ### 3.4 Node enrollment
 
 1. **Check the web HTTPS address.** If a local reverse proxy terminates TLS, set `tls_termination = "external"` and keep the panel listener on loopback. The HTTPS `public_base_url` must match `panel_domain` and `secret_base_path`. For example, `https://panel.example/hidden` uses `panel.example` and `/hidden`.
-2. **Save the Agent connection in Settings.** Confirm the panel server’s public IP, or enter another IPv4 address, IPv6 address or separate hostname your nodes can reach directly. The default port is TCP `9443`. Choose a port distinct from the web port. Disable CDN proxying on the Agent hostname and allow inbound connections from your nodes. The configuration check validates local settings, port availability and certificates. Check reachability from the node separately.
+2. **Save the Agent connection in Settings.** Confirm the panel server’s public IP, or enter another IPv4 address, IPv6 address or separate hostname your nodes can reach directly. The default port is TCP `9443`. Choose a port distinct from the web port. Disable CDN proxying on the Agent hostname and allow inbound connections from your nodes. The configuration check validates local settings, port availability and certificates. Check reachability from the node separately. Add fallback addresses in priority order if needed. Each must route TCP to the same mutual TLS listener on this panel.
 3. **Create a node and copy its installation command.** Run the command in a private root terminal on a fresh Linux node. When prompted, return to the panel, click **Copy token**, paste it into the terminal and press Enter. The installer reads the token from `/dev/tty` without echoing it. The token lasts up to 15 minutes. Downloads leave it valid. Successful enrollment or issuing a new token invalidates the previous one. **Keep both the command and the token private. The command still contains the panel’s Secret Base Path.**
 4. **Wait for the node to appear online.** The installer uses the web HTTPS address, checks the script, executable digest and CPU architecture, then enrolls the node and starts the service. The Agent stores the returned control address, cluster CA and node certificate locally and connects directly over mutual TLS. The cluster CA stays outside the Linux system trust store. The panel reports the node online after authenticating its control session.
 
@@ -112,6 +124,8 @@ Before changing the control address, allow the new port through host and cloud f
 ```toml
 agent_endpoints = ["wss://agent.example:9443/hidden/agent-ws"]
 ```
+
+An enrolled Agent can start before the server has system DNS configured and restore forwarding to IP addresses from its local signed snapshot. It loads the system DNS configuration on the first request that needs a target hostname. If loading fails, that request fails. Each resolver retries initialization on demand at most once every five seconds, without querying an alternate DNS server. Downloads, enrollment and reconnection still require name resolution if the panel or control address uses a hostname.
 
 #### Preflight and retries
 
@@ -139,9 +153,13 @@ Without a panel, `relvo` runs forwarding rules on a single host (`--config` is r
 /usr/local/bin/relvo --config /etc/relvo/rules.toml --low-memory
 ```
 
+To pass client addresses, set `inbound_proxy_protocol` and `outbound_proxy_protocol` in the relevant `[[rules]]` block. Both default to `"off"`. When enabling inbound processing, specify the addresses of the proxies connecting directly to the listener. Replace the sample network in `trusted_proxies = ["192.0.2.8/32"]` with your actual proxy address or CIDR. Both directions require `protocol = "tcp"` for v1.
+
+Prefer an exact `/32` or `/128` for each proxy. The network `::/0` covers native IPv6 only. For IPv4 and IPv4-mapped peers, specify an IPv4 network or a subnet entirely within `::ffff:0:0/96`. The network `0.0.0.0/0` allows all IPv4 and mapped addresses. The trusted proxy list checks the direct sender. A client allowlist separately checks the verified client address, or the direct peer when inbound processing is off.
+
 For private TLS or WSS, set `wss_path` explicitly in `[trust.private]`. Use `wss_path = "/"` for the root path. The signed certificate revocation list file referenced by `crl` must include `next_update` in Unix seconds. The standalone CLI supports plaintext transport with `raw = true` in `[trust]`. Panel-managed agents require signed tunnel roles.
 
-To run under systemd, OpenRC or procd, first prepare `/etc/relvo/rules.toml`. The installer with `--component cli` only installs the binary. Give the service account read access to the configuration and referenced files. On systemd and OpenRC the account is `relvo:relvo`. On hosts without `useradd`, create this system user and group first. The procd service runs as root by convention.
+To run under systemd, OpenRC or procd, first prepare `/etc/relvo/rules.toml`. The installer with `--component cli` only installs the binary. Give the service account read access to the configuration and referenced files. On systemd and OpenRC the account is `relvo:relvo`. The `relvo service install` command preserves an existing account. When creating one, it uses `useradd` if available and otherwise supports BusyBox `addgroup` and `adduser`. If neither toolset is available, create the system user and group first. The procd service runs as root by convention.
 
 ```bash
 relvo service install
@@ -161,7 +179,9 @@ See the [protocol documentation](protocol.md) and Section 6 for configuration de
 
 On Linux, install Rust with the appropriate musl target, `zig`, `cargo-zigbuild`, Node.js and npm. Build the web UI first because the panel embeds its assets. This example targets x86_64. For arm64, use `--target aarch64-unknown-linux-musl` instead.
 
-Ordinary builds, installation and manual updates require no publishing key. To enable managed Agent upgrades, set `RELVO_RELEASE_PUBKEY` before compiling the panel and Agent. Use the same trusted Ed25519 verification key for remote upgrade tasks on both sides, encoded as 64 hexadecimal characters. Setting it at runtime has no effect.
+Ordinary builds, installation and manual updates require no publishing key. To verify signed Agent upgrade tasks, set `RELVO_RELEASE_PUBKEY` before compiling the panel and Agent. Use the same trusted Ed25519 verification key for remote upgrade tasks on both sides, encoded as 64 hexadecimal characters. Setting it at runtime has no effect.
+
+Tagged releases require this repository variable in lowercase hex. The build host checks the panel and Agent on both architectures. Keep the signing key offline. See [release verification and one-time authorization](../deploy/RELEASING.md#verify-managed-upgrade-builds).
 
 ```bash
 cd web && npm ci --no-audit --no-fund && npm run build && cd ..
@@ -169,6 +189,8 @@ cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p relvo-cl
 cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p relvo-agent --bin relvo-agent --features mimalloc
 cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p relvo-panel --bin relvo-panel --features mimalloc
 ```
+
+After changing a panel API, run `npm run generate:api` and `npm run typecheck` in `web/` with its dependencies installed. The `generate-web-schema` development example creates a temporary `openapi.json` file for the web tooling to regenerate `web/src/api/generated.ts`. The example is excluded from panel releases.
 
 When running a locally compiled panel, stage downloads for the node architectures you support. This example assumes both Agents have been built and runs from the source root. Adjust the path to the panel working directory and ensure the service account can read these files. Installing the signed panel release performs this step automatically.
 
@@ -194,29 +216,77 @@ done
 ### 6.1 Quotas and node logs
 
 - Agents normally report every 10 seconds and check a 500 MiB counter threshold every second. After the panel acknowledges a charge, eligible rules can report early after 5 seconds or 32 MiB of payload. Near a rule or shared grant limit, agents can report new payload every second for 30 seconds. Rates that use the larger direction or require rounding per batch retain the original schedule. See [reporting conditions](protocol.md#接近流量额度时的上报).
-- Usage can exceed a quota during an initial burst, concurrent transfers across nodes, offline operation or rule synchronization. Graceful drain allows existing connections to continue. Hard cutoff is available for TCP rules that exclude UDP. Set bandwidth limits on individual rules. Post-quota throttling and shared bandwidth caps on quota policies are unavailable.
-- In **Forwarding Rules**, admins can create or edit quota policies and delete unreferenced policies. Editing a shared policy affects every grant that uses it. Within a workspace, admins can issue grants, adjust used bytes, extend expiry, reset usage or remove a grant. A positive adjustment increases usage and leaves the granted total unchanged.
+- Usage can exceed a quota during an initial burst, concurrent transfers across nodes, offline operation or rule synchronization. Graceful drain allows existing connections to continue. Hard cutoff stops active TCP connections and UDP associations.
+- In node management, an administrator can set per-user upload and download limits by user UUID. Rules with the same signed user ID share these limits on that node. Each rule's own limits also apply. Use `GET` or `PUT /api/v1/nodes/{id}/user-rates/{user_id}`. Both `upload_bps` and `download_bps` are in bits per second and must be multiples of eight. Zero disables one direction. Set both to zero to delete the entry.
+- The Agent and standalone CLI automatically reduce buffers, pipe capacity and UDP receive queues when effective memory is at most 256 MiB. Use `--low-memory` to force this profile. On Linux the effective memory is the minimum of host RAM and all finite `memory.max` limits on the process’s cgroup v2 path, including visible ancestors. On Linux the low-memory profile also asks the kernel to disable transparent huge pages (THP) for this process. Future children inherit the setting. System settings stay unchanged.
+- In **Forwarding Rules**, system administrators can create or edit quota policies and delete unreferenced policies. Editing a shared policy affects every grant that uses it. Within a workspace, admins can issue grants, adjust used bytes, extend expiry, reset usage or remove a grant. A positive adjustment increases usage and leaves the granted total unchanged.
+- Regular users have read-only access to their active workspace's grants and associated policies. When the API returns `read_only=true`, even system administrators cannot manually change or remove that grant, edit its policy or reuse the policy for another grant. Create requests cannot set `read_only`. External references (`external_ref`) must be unique within a workspace.
 - Verify the workspace and grant before resetting or removing it. Removal cancels the remaining allowance. **If this is the last grant, workspace grant limits no longer apply. Individual route limits still apply.** If only expired grants remain, the panel blocks route creation and updates.
 - Admins can page through policies and grants independently, 10 at a time. When creating a grant, you can page through 50 policies at a time in the picker. Check the grant total before removal. The warning appears for every grant and the API lacks conditional writes, so avoid concurrent edits.
 - In the Portal under **Quota & Metering**, grants and policies have separate page controls with 20 entries per page. Entry 201 is on page 11. If a refresh removes the current page, the list returns to the new last page. Select **Reload** to retry a failed read.
 - Admins with `diag:run` can open **Node logs** in **Nodes**, choose the minimum level, time window and count, then select **Load logs**. Each request reads up to 512 entries retained in node memory, newest first. The browser device clock sets the window. Use **Refresh logs** to fetch again. Closing the dialog cancels pending requests and clears the snapshot.
 
-### 6.2 SMTP alerts
+#### Temporary source address diagnostics
 
-Enable SMTP in **Account Security** and enter a relay host, port, one sender and one recipient. Choose a public relay that authorizes submissions from the panel's source address. SMTP AUTH is unavailable. Port `465` uses implicit TLS. Other allowed ports such as `587` require STARTTLS. Port `25`, loopback and private addresses are blocked. The certificate must match the configured hostname.
+Linux agents disable source address logging by default. To diagnose specific rules, put the following section in the agent TOML, replace the example UUID with the rule ID, and restart the agent.
+
+```toml
+[source_audit]
+rule_ids = ["11111111-1111-4111-8111-111111111111"]
+capture_secs = 60
+ttl_secs = 30
+```
+
+Run `relvo-agent source-log <node-uuid>` as the agent's OS account in its network namespace. Both ends of the local Unix socket verify the peer UID. The command prints one JSON array with admission time, rule ID, protocol, and effective source IP after trusted proxy checks. TCP records a new admission permit and UDP records each new session once. This does not establish that a later protocol check or upstream connection succeeded. Use a private terminal and avoid redirecting output into persistent logs.
+
+Select 1–8 rule IDs and a capture window of 1–3600 seconds from startup. Records remain in memory for 1–300 seconds with a hard limit of 1024 entries. Expired records cannot be read. The local endpoint closes once capture ends and all records have expired. No records are sent to the panel or ordinary logs. Remove the section when finished to prevent another capture after restart.
+
+### 6.2 Configuring and testing alerts
+
+As a security administrator, enable a channel in **System settings**, save it and select its test button. A test sends one fixed message using the saved channel. After the service accepts the request, check the destination chat, receiver or mailbox for delivery.
+
+- Telegram requires a chat ID and a bot allowed to post there. Set `RELVO_ALERT_TG_BOT_TOKEN` in the panel service environment and restart the panel after changes. Configure a custom Telegram API URL only if you trust that endpoint with the bot token.
+- Webhook requires an HTTPS POST receiver. To send a bearer credential, set `RELVO_ALERT_WEBHOOK_SECRET` in the service environment and restart the panel. The test event type is `alert.test`.
+- Both HTTP channels require a public HTTPS endpoint with a trusted certificate. Mixed public and restricted DNS answers are rejected. The client does not follow redirects. Network failures, HTTP 429 and 5xx can trigger up to three total attempts, so receivers may see duplicate notifications.
+
+`POST /api/v1/auth/alerts/test` requires a signed-in security administrator, a same-origin request and a CSRF token. The only allowed request field is `channel`, with a value of `telegram`, `webhook` or `smtp`. All administrators share one test per channel per 30 seconds. Additional requests return HTTP 429. Use the response `audit_id` to correlate `alert.test_requested` with `alert.test_finished` in the security log. If the outcome is missing, check the receiver before retrying. The result is `disabled` for an inactive channel, `unavailable` for incomplete configuration, `failed` on delivery failure and `accepted` on an HTTP 2xx or SMTP relay acknowledgement.
+
+#### Confirming node failure and recovery
+
+1. Use a test node that serves no customer traffic. Note its ID, listener port and applied version. Verify it is online and traffic flows in both directions.
+2. Enable Webhook, save and test it. Confirm `alert.test` at the destination. The security audit links the request and outcome. Never record the authorization header.
+3. During a maintenance window, stop the test Agent. Check the offline status and closed port. Verify that the `node_offline` message identifies the same node. To exercise retries, configure a dedicated test receiver to return 503 on the first offline event and 200 on retry. Compare the event type, node ID, timestamp and message to avoid duplicate handling.
+4. Restart the Agent with its existing configuration and identity. Verify the same node is online, the rule is synced, the listener port is correct and traffic flows both ways. Use the panel status and connection test to confirm recovery. Record failure and recovery times, delivery results and traffic checks, then restore the channel settings.
+
+#### SMTP relay
+
+Enable SMTP in **System settings** and enter a relay host, port, one sender and one recipient. Choose a public relay that authorizes submissions from the panel's source address. SMTP AUTH is unavailable. Port `465` uses implicit TLS. Other allowed ports such as `587` require STARTTLS. Port `25`, loopback and private addresses are blocked. The certificate must match the configured hostname.
 
 The panel reads current settings for events such as quota alerts, node cutoffs and route reactivation. DNS lookup through relay acceptance shares a five-second deadline. Check panel logs on failure. An ambiguous submission is never retried automatically. Verify mailbox delivery separately after the relay accepts a message.
 
+The panel combines all active manual grants in a workspace. One charge crossing both 80% and 100% sends two `workspace_quota_alert` messages to the operator. Replaying the usage batch does not trigger them again. Each rule has its own separate traffic limit.
+
+Every minute, the panel checks for expired nodes (`node_expired`) and user grants (`quota_grant_expired`). Each message identifies the resource and its expiry time. A grant alert also identifies the workspace. Each scan processes up to 128 records per type and leaves the rest for subsequent scans. The panel records each resource and deadline so restarting does not replay notices. Renewing to a new deadline permits a new notice. This record tracks the trigger only. The next scan will not retry a disabled or failed channel.
+
 ### 6.3 Import direct forwarding rules
 
-In **Import** (`/import` under the panel’s Secret Base Path), select the text format explicitly. Download an example or save one rule per line in a UTF-8 `.txt` file. Preview accepts up to 1 MiB and 2,048 lines. Use one target and fixed ports for each rule. Automatic port assignment, multiple targets and destination port 25 are rejected.
+In **Import rules** (`/import` under the panel’s Secret Base Path), select the text format explicitly. Download an example or save one rule per line in a UTF-8 `.txt` file. Preview accepts up to 1 MiB and 2,048 lines. Use one target and fixed ports for each rule. Automatic port assignment, multiple targets and destination port 25 are rejected.
 
 - **Flux / FLVX clipboard** uses `target_host:target_port|name|listen_port`. For example, `example.org:443|web|18080`.
 - **NyanPass legacy text** uses the old batch input format `name#listen_port#target_host#target_port`. For example, `web#18080#example.org#443`.
+- The Relvo four-field JSON array template maps the [legacy NyanPass text format](https://nyanpass.pages.dev/reference/forward_rule/). Current rules accept three-field JSON Lines or arrays. See the [examples and limits](import-examples.md).
 
-1. Select the workspace, ingress settings and protocol for the entire file, then choose **Preview Diff**. Preview writes nothing.
+1. Select the workspace, ingress settings and protocol for the entire file, then choose **Preview changes**. Preview writes nothing.
 2. Review accepted and rejected rows and the warning about direct forwarding. **Every accepted rule forwards directly.** Relvo generates references from the selected format, protocol, listening port and ingress settings. The templates omit source IDs, bind addresses, protocol, status, policies, limits and tunnels. Stop if the original route requires those settings.
-3. Choose the batch mode and acknowledge the direct forwarding settings. **Commit Import** submits all accepted rows, even those hidden by filters or pagination. Atomic mode rolls back the submitted batch on failure. Best effort keeps successful writes. Check the results and verify the route list before retrying an unconfirmed submission.
+3. Choose the batch mode and acknowledge the direct forwarding settings. **Confirm import** submits all accepted rows, even those hidden by filters or pagination. Atomic mode rolls back the submitted batch on failure. Best effort keeps successful writes. Check the results and verify the route list before retrying an unconfirmed submission.
+
+### 6.4 Check a route before saving
+
+Use the route wizard to check a draft. The panel checks permissions, the path, target, quota and port availability. It shows the tunnel hop count and limit, listener ports and the number of affected nodes. When editing, this count includes nodes being removed from the route. Only super administrators with permission to read nodes can expand the list of node IDs.
+
+The check does not reserve ports, save rules or send updates to agents. Editing the draft clears the result. The panel checks again on save in case another user has claimed the port or edited the rule. If the revision conflicts, reload the route and review your changes.
+
+API clients can send the create body to `POST /api/v1/routes/preview` or the update body to `POST /api/v1/routes/{id}/preview`. For edits, pass the route's current `config_revision` as `expected_config_revision`.
 
 ## 7. Deployment variants and optional sysctl tuning
 
@@ -244,23 +314,15 @@ Values (`fs.file-max`, accept/backlog, ephemeral port range) are starting points
 
 Review the backup requirements and verification steps in the [deployment and rollback guide](../deploy/UPGRADING.md). Use the panel, web console, Agents and CLI from the same build.
 
-- **Agent upgrades** can be installed manually from a verified archive. Remote upgrade tasks require separate authorization. Without the build setting in Section 5, the Agent rejects these tasks. Test task delivery, self-test and watchdog rollback before using remote updates.
+- **Agent upgrades** must be installed separately on each node from a verified archive. A panel upgrade does not replace installed Agents.
 - **Before a panel upgrade**, retain a recoverable database, configuration, key directory and previous executable. Verify the new archives as in Section 3.1. Stop the service and check the shutdown logs for billing errors before running the installer in Section 3.2 to refresh the panel and bundled Agent downloads. If updating manually, replace the Agents and sidecars in `pkg_cache_dir` as well. Check `relvo-panel service status`, inspect logs and confirm that nodes reconnect. Upgrade installed Agents separately.
-- **Billing and rollback** require a clean shutdown. Both panels stop accepting new billing batches and wait for accepted writes. If a timeout or write failure is reported, reconcile the database and replay records before switching. For schema changes follow the release instructions to restore matching data and keys on rollback.
+- **Billing and rollback** require a clean shutdown. The panel stops accepting new billing batches and waits for accepted writes. If a timeout or write failure is reported, reconcile the database and replay records before switching. For schema changes follow the release instructions to restore matching data and keys on rollback.
 
-### 8.1 Downgrading from Pro to Community
+### 8.1 Importing an offline copy
 
-The Community panel uses SQLite. The Pro `relvo-db-transfer` tool supports SQLite and PostgreSQL in both directions. **Ordinary transfers preserve route states.** Stop writes and retain the source database and key directory. Transfer PostgreSQL data to a fresh SQLite file and verify per-table row counts and hashes. For a SQLite source, take a consistent offline copy.
+The Community panel uses SQLite. Before switching, retain the original database, configuration and matching keys. Prepare an offline copy with the source release tooling. Compare row counts and digests for each table and confirm there is no pending restore. Never run multiple panels with one identity.
 
-Check that no restore is pending activation. Before starting Community, run this command only on the existing, offline copy. Substitute the actual copy path.
-
-```bash
-relvo-db-transfer prepare-community sqlite:///srv/relvo/restore/panel.sqlite
-```
-
-The command marks active and quota-exceeded routes using features such as QUIC, Striped Mux or four to seven hops as `suspended_pro`. **The downgrade tool still suspends all active reverse routes**, including the single-hop TLS connections supported by current Community agents. After switching, check the ingress and egress against the [forwarding guide](forwarding-guide.md) before manually restoring eligible routes. Single-target direct TCP rules with exact SNI matching can stay active on updated agents.
-
-Unclassifiable active paths cause a rollback. Repeating the command does not double-count suspensions. Verify the suspended count, key directory, billing and actual forwarding. The command leaves service switching to the operator and does not reactivate routes after a later upgrade.
+Rules that depend on unavailable extensions remain in `suspended_extension`. Renewals and traffic resets preserve that state. An administrator can explicitly resume them in an environment that supports the original extensions after reviewing each rule. Check the ingress and egress against the [forwarding guide](forwarding-guide.md), then verify forwarding and billing.
 
 ## 9. Uninstall
 
@@ -292,26 +354,26 @@ The default removes all components and keeps the service accounts. Select `--com
 ## 11. Limitations
 
 - **Download source**. SHA-256 verifies files against the manifest. If someone replaces both the manifest and the files, that check alone cannot detect the change. Obtain the installer and checksums from a trusted source.
-- During **agent enrollment**, the panel issues certificates using `ed25519_pubkey` and leaves `csr_pem` unparsed. Per-connection selection across multiple rules on a shared port still has only a `RouteMatcher` integration point.
-- **ACME (HTTP-01 only)**: issuance uses a separate listener, and background renewal is scheduled from the certificate's actual validity. Certificate replacement does not reset established TLS connections. If the CA is unavailable, the previous certificate remains in service while valid; once it expires, new TLS handshakes fail closed, without falling back to plaintext. Pro can enable automatic HTTPS for an approved service domain; Community must opt in. TLS-ALPN-01 and DNS-01 are not supported. Both first issuance and renewal require public TCP 80 to reach the challenge listener. See [panel domains and HTTPS](panel-https.md) for manual certificates and reverse proxies.
+- During **agent enrollment**, the panel issues certificates using `ed25519_pubkey` and leaves `csr_pem` unparsed.
+- **Automatic HTTPS**. Set `enabled` under `[acme]`. HTTP-01 uses a dedicated listener reachable on public TCP 80. TLS-ALPN-01 shares the HTTPS listener by default and requires forwarding the validation handshake from public TCP 443. Renewal follows the actual leaf validity. Existing TLS streams stay open. If issuance fails, the previous valid certificate continues serving until expiry, when new handshakes fail closed. See [panel HTTPS](panel-https.md) for manual certificates and reverse proxies.
 - **Backup restore**:
   - **Staging**: Use the same destination key directory and its CA master key for staging and activation. The persistent staging directory `<secret_dir>/backup-staging` and the directory containing the live SQLite file must share a filesystem that supports hard links between the directories, atomic rename, and `fsync` for files and directories. The preflight temporary area need not be on that same filesystem. Staging verifies the archive again and writes the restore files and the pending marker `pending-restore.json` without replacing the live database.
   - **Activation**: The panel attempts activation on its next startup, before opening the live database. Before that startup, make sure the previous panel process and all other database writers have stopped. Do not run multiple panel instances or downgrade while activation is pending.
   - **Troubleshooting**: Even after successful preflight and staging, activation can fail if it cannot create the required hard link, for example across filesystems. In that case, the panel refuses to start and retains the pending marker. Keep all existing restore and rollback files and relevant logs; do not delete the marker.
+  - **Nodes still offline after activation.** A new `cluster_epoch` forces a full sync after authentication. Certificates first issued or renewed after the backup are absent from the restored issuance records. The panel rejects them even while they are valid. Check the control address, clock, certificate lifetime, serial, issuance records and revocations. Offline status and retry logs alone cannot identify the cause.
+  - **Reauthorize an existing node.** Isolate the old panel and business traffic, stop affected Agents and preserve each complete state directory separately. Reconcile revocations, permissions, rules and usage since the backup. Restoring an older backup does not replay already acknowledged traffic. If records are incomplete, pause the cutover and seek a newer trusted recovery point. Once continued access is authorized, an administrator must revoke each retired serial for the original node UUID, including post-backup renewals. Use `POST /api/v1/nodes/{id}/cert-revoke` with a session and CSRF token. Supply `serial_hex` from verified certificate records in the request body.
+  - **Preserve usage sequence numbers.** Generate a fresh single-use enrollment token for the same UUID. Keep the verified panel public key and configuration. As the Agent service account, run the `enroll --token-stdin` command in section 3 with a new empty state directory. Leave the service stopped. Verify both copies of `node_id.txt` match that UUID and reconcile the journal with the ledger. Copy that node’s `traffic.wal` unchanged, preserving ownership and permissions. Never overwrite a journal, transfer it between nodes or reuse old certificates or snapshots. Start the Agent. Verify the new revocation list, rule sync, outstanding usage and forwarding before reopening traffic.
 - **Off-site backups** accept intervals of 60 to 604,800 seconds and retention counts of 1 to 100. The configuration API reports whether a passphrase is set in `has_backup_passphrase`. Before scheduling backups to Telegram, S3 or WebDAV, send a manual backup, confirm delivery and verify that the archive can be restored.
-- **Database transfer** is described in Section 8.1. The downgrade tool does not infer dynamic relay group selection from notes or ordinary ingress groups.
+- **Recovery on a fresh installation** encrypts the archived signing identity, CA material and scheduled backup credentials with the destination's master key. Restrict agent connections and outbound access until you have checked revocations, the schedule and all configured receivers. A schedule set to run on startup can send a backup immediately. Keep the passphrase separate from the archive.
+- **Database transfer** is described in Section 8.1. If the validation report returns `requires_offline_import=true`, follow the deployment guide to import the archive into an empty database offline.
 
 ## 12. Documentation
 
 - [Panel domains and HTTPS](panel-https.md) · [Release verification](../deploy/RELEASING.md) · [Deployment and rollback](../deploy/UPGRADING.md)
 - [Forwarding rules](forwarding-guide.md) · [Workspace tunnel templates](tunnel-templates.md) · [Import examples](import-examples.md)
-- [Protocol specification](protocol.md) · [Capacity limits](scale-limits.md)
+- [Node and route diagnostics](diagnostics.md) · [Protocol specification](protocol.md) · [Capacity limits](scale-limits.md)
 - [Deploy installer](../deploy/install.sh) · [Sysctl tuning](../deploy/sysctl-tuning.sh) · [Uninstaller](../deploy/uninstall.sh)
 
-## 13. License and commercial use
+## 13. License and contributions
 
-Relvo has two editions, **Community** and **Pro**. Community is licensed under **GNU AGPL-3.0-only** (see [LICENSE](../LICENSE)). Contribution terms are in [CLA.md](../CLA.md).
-
-**Pro has a single commercial license that covers all Pro features, with no tiers or limits on the number of nodes.** Subscription length determines only how long the license is valid. Administrators can still set account permissions, subscriber plans and quotas. See Section 11 for current feature availability and limitations.
-
-For commercial licensing outside the AGPL, contact the publisher.
+The Community edition is licensed under **GNU AGPL-3.0-only**. See [LICENSE](../LICENSE). Please read the [contribution terms](../CLA.md) before submitting a contribution.

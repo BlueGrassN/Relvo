@@ -51,7 +51,7 @@ async fn authority_at_byte_limit_survives_oversized_replacements() {
     .unwrap();
 }
 
-/// This factory interprets its opaque endpoint locally; only later hops use RV addresses.
+/// This factory interprets its opaque endpoint locally.
 struct LogicalFirst(SocketAddr);
 
 #[async_trait::async_trait]
@@ -80,7 +80,7 @@ impl TransportFactory for LogicalFirst {
 }
 
 #[tokio::test]
-async fn only_remaining_hops_use_rv_byte_bounds() {
+async fn opaque_dial_address_is_local_and_does_not_use_rv_byte_bounds() {
     timeout(WAIT, async {
         let server = listener().await;
         let addr = server.local_addr().unwrap();
@@ -92,17 +92,10 @@ async fn only_remaining_hops_use_rv_byte_bounds() {
         first.scheme = "logical".into();
         first.endpoint = utf8_field(MAX_TARGET_LEN + 1);
         first.via_endpoint = Some(first.endpoint.clone());
-        let mut middle = hop(Uuid::nil(), addr);
-        middle.endpoint = "m".into();
-        let mut last = hop(Uuid::nil(), addr);
-        let limit = utf8_field(MAX_TARGET_LEN);
-        last.endpoint.clone_from(&limit);
-        last.via_endpoint = Some(limit.clone());
-        rt.routes.insert(ID, vec![first, middle, last]);
-
+        rt.routes.insert(ID, vec![first]);
         let port = free().await;
         let mut r = rule(ID, port, Protocol::Tcp);
-        r.hops = vec![Uuid::nil(), Uuid::nil(), Uuid::nil()];
+        r.hops = vec![Uuid::nil()];
         r.target.host = "2001:0DB8::1".into();
         let mut manager = RuleManager::new(rt);
         manager.apply(&[Arc::new(r)]).await.unwrap();
@@ -110,11 +103,7 @@ async fn only_remaining_hops_use_rv_byte_bounds() {
         let (mut peer, _) = server.accept().await.unwrap();
         let frame = read_header(&mut peer).await.unwrap();
         assert_eq!(frame.target, "[2001:0DB8::1]:443");
-        assert_eq!(frame.remaining_hops.len(), 2);
-        assert_eq!(frame.remaining_hops[0].endpoint, "m");
-        assert!(frame.remaining_hops[0].via_endpoint.is_none());
-        assert_eq!(frame.remaining_hops[1].endpoint, limit);
-        assert_eq!(frame.remaining_hops[1].via_endpoint.as_ref(), Some(&limit));
+        assert!(frame.plan.is_none());
         manager.shutdown().await;
     })
     .await
@@ -122,14 +111,15 @@ async fn only_remaining_hops_use_rv_byte_bounds() {
 }
 
 #[tokio::test]
-async fn remaining_hop_fields_must_round_trip() {
+async fn rejects_complete_routes_even_with_valid_downstream_addresses() {
     let port = free().await;
     let over = utf8_field(MAX_TARGET_LEN + 1);
     for (endpoint, via) in [
+        ("exit.example.test:443", Some("127.0.0.1:443")),
         ("", None),
         (over.as_str(), None),
         ("x", Some(over.as_str())),
-        ("x", Some("")), // Zero bytes decode as None, not Some("").
+        ("x", Some("")),
     ] {
         let mut rt = runtime();
         let mut last = hop(Uuid::nil(), local(0));

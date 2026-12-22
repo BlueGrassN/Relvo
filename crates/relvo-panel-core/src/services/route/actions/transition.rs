@@ -23,6 +23,12 @@ pub enum Transition {
     Renew {
         was_due: bool,
     },
+    /// Change only the effective cap. Preserve existing usage and manual
+    /// suspensions. A distinct deadline may still block reactivation.
+    ApplyLimit {
+        limit: Option<i64>,
+        release_expiry: bool,
+    },
     Delete,
 }
 
@@ -49,7 +55,7 @@ impl RouteChange {
 }
 
 impl RouteService {
-    pub(super) async fn activation_allowed(
+    pub(in crate::services::route) async fn activation_allowed(
         &self,
         txn: &DatabaseTransaction,
         id: Uuid,
@@ -78,7 +84,7 @@ impl RouteService {
         id: Uuid,
         action: Transition,
     ) -> Result<RouteChange, ApiError> {
-        let model = locked_route(txn, id).await?;
+        let mut model = locked_route(txn, id).await?;
         if action == Transition::Delete {
             if !peer::withdrawn(&model) {
                 peer::ordinary(&model)?;
@@ -93,6 +99,8 @@ impl RouteService {
             if deleted.rows_affected != 1 {
                 return Err(not_found("route", id));
             }
+            self.stage_change(txn, Some(&model), &model, "deleted")
+                .await?;
             return Ok(RouteChange {
                 model,
                 action: Some(action),
@@ -103,15 +111,118 @@ impl RouteService {
         if action == Transition::Resume && !self.activation_allowed(txn, id, now).await? {
             return Err(ApiError::new(
                 ErrorCode::Conflict,
-                "renew the subscription before resuming the route",
+                "the route is ineligible for reactivation under the current policy",
             ));
         }
+        let current = model.lifecycle_state;
+        let original = model.clone();
+        let original_limit = model.traffic_limit_bytes;
+        let desired = self.target_lifecycle(txn, &mut model, action, now).await?;
+        if desired == Lifecycle::Active && (current != desired || action == Transition::Resume) {
+            direct::check_activation(txn, &model, &self.capabilities).await?;
+        }
+        if current == desired && original_limit == model.traffic_limit_bytes {
+            return Ok(RouteChange {
+                model,
+                action: None,
+            });
+        }
+        let affected = helpers::affected_nodes(txn, &input_from_model(&model)?).await?;
+        let limit = model.traffic_limit_bytes;
+        let mut active: route::ActiveModel = model.into();
+        if original_limit != limit {
+            active.traffic_limit_bytes = Set(limit);
+        }
+        active.lifecycle_state = Set(desired);
+        let updated = active.update(txn).await.map_err(map_db)?;
+        helpers::bump_nodes(txn, &affected).await?;
+        let change = match desired {
+            _ if current == desired => "updated",
+            Lifecycle::Active => "resumed",
+            Lifecycle::ExpiredSuspended => "expired",
+            _ => "suspended",
+        };
+        self.stage_change(txn, Some(&original), &updated, change)
+            .await?;
+        Ok(RouteChange {
+            model: updated,
+            action: Some(
+                if matches!(action, Transition::ApplyLimit { .. }) && current != desired {
+                    match desired {
+                        Lifecycle::Active => Transition::Resume,
+                        Lifecycle::ExpiredSuspended => Transition::Expire,
+                        _ => Transition::Suspend,
+                    }
+                } else {
+                    action
+                },
+            ),
+        })
+    }
+
+    async fn target_lifecycle(
+        &self,
+        txn: &DatabaseTransaction,
+        model: &mut route::Model,
+        action: Transition,
+        now: DateTime<Utc>,
+    ) -> Result<Lifecycle, ApiError> {
+        let id = model.id;
         let expired = model.expires_at.is_some_and(|exp| exp <= now);
         let current = model.lifecycle_state;
+        if current == Lifecycle::SuspendedExtension
+            && action == Transition::Resume
+            && !self
+                .capabilities
+                .activation_gate
+                .as_ref()
+                .is_some_and(|gate| gate.allows_extension_resume())
+        {
+            return Err(ApiError::new(
+                ErrorCode::Conflict,
+                "required route extensions are unavailable",
+            ));
+        }
         let desired = match action {
+            Transition::ApplyLimit {
+                limit,
+                release_expiry,
+            } => {
+                if limit.is_some_and(|n| n < 0) {
+                    return Err(ApiError::bad_request("invalid traffic limit"));
+                }
+                model.traffic_limit_bytes = limit;
+                let initial = if release_expiry && current == Lifecycle::ExpiredSuspended {
+                    Lifecycle::Active
+                } else {
+                    current
+                };
+                let desired = super::traffic_state(
+                    txn,
+                    initial,
+                    model.workspace_id,
+                    model.traffic_used_bytes,
+                    limit,
+                    model.expires_at,
+                    self.capabilities.flow.as_deref().map(|flow| (id, flow)),
+                )
+                .await?;
+                if desired == Lifecycle::Active
+                    && current != desired
+                    && !self.activation_allowed(txn, id, now).await?
+                {
+                    Lifecycle::ExpiredSuspended
+                } else {
+                    desired
+                }
+            }
+            Transition::Suspend if current == Lifecycle::SuspendedExtension => current,
             Transition::Suspend => Lifecycle::Suspended,
             Transition::Expire | Transition::Renew { .. }
-                if matches!(current, Lifecycle::Suspended | Lifecycle::SuspendedPro) =>
+                if matches!(
+                    current,
+                    Lifecycle::Suspended | Lifecycle::SuspendedExtension
+                ) =>
             {
                 current
             }
@@ -130,29 +241,13 @@ impl RouteService {
                     model.traffic_used_bytes,
                     model.traffic_limit_bytes,
                     model.expires_at,
+                    self.capabilities.flow.as_deref().map(|flow| (id, flow)),
                 )
                 .await?
             }
             Transition::Delete => return Err(ApiError::internal("invalid route transition")),
         };
-        if desired == Lifecycle::Active && (current != desired || action == Transition::Resume) {
-            direct::check_activation(txn, &model, &self.capabilities).await?;
-        }
-        if current == desired {
-            return Ok(RouteChange {
-                model,
-                action: None,
-            });
-        }
-        let affected = helpers::affected_nodes(txn, &input_from_model(&model)?).await?;
-        let mut active: route::ActiveModel = model.into();
-        active.lifecycle_state = Set(desired);
-        let updated = active.update(txn).await.map_err(map_db)?;
-        helpers::bump_nodes(txn, &affected).await?;
-        Ok(RouteChange {
-            model: updated,
-            action: Some(action),
-        })
+        Ok(desired)
     }
 
     pub async fn publish_transition(&self, change: RouteChange, actor_id: Option<Uuid>) {
@@ -167,6 +262,9 @@ impl RouteService {
             }
             Some(Transition::Resume | Transition::Renew { .. }) => {
                 self.finish(&model, actor_id, "resumed").await;
+            }
+            Some(Transition::ApplyLimit { .. }) => {
+                self.finish(&model, actor_id, "updated").await;
             }
             None => {}
         }

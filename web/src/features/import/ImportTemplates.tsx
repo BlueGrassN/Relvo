@@ -1,10 +1,11 @@
 import { Download } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { MAX_IMPORT_ITEMS, type DirectTemplate } from './importLogic';
+import { MAX_IMPORT_ITEMS, type DirectTemplate, type ImportFormatId } from './importLogic';
 
 // Only fixed, synthetic examples are ever used in download links.
 const clipboard = '1.1.1.1:443|web|18080';
 const legacy = 'web#18080#1.1.1.1#443';
+const legacyJson = JSON.stringify([{ name: 'web', listen_port: 18080, target_host: '1.1.1.1', target_port: 443 }], null, 2);
 const nyanpass = '{"dest":["1.1.1.1:443"],"listen_port":18080,"name":"web"}';
 const flvx = JSON.stringify({
   version: '1.0', exportedAt: 1700000000000,
@@ -41,6 +42,42 @@ function Sample({ file, text }: { file: string; text: string }) {
   );
 }
 
+const samples: Record<Exclude<ImportFormatId, DirectTemplate>, { file: string; text: string }> = {
+  realm: { file: 'realm.toml', text: '[[endpoints]]\nlisten = "0.0.0.0:18080"\nremote = "1.1.1.1:443"' },
+  gost_v3: {
+    file: 'gost-v3.yaml',
+    text: `services:
+  - name: web
+    addr: ":18080"
+    handler:
+      type: tcp
+    listener:
+      type: tcp
+    forwarder:
+      nodes:
+        - name: origin
+          addr: "1.1.1.1:443"`,
+  },
+  generic_json: {
+    file: 'rules.json',
+    text: '[{"name":"web","listen_port":18080,"target_host":"1.1.1.1","target_port":443,"protocol":"tcp"}]',
+  },
+  generic_csv: {
+    file: 'rules.csv',
+    text: 'name,listen_port,target_host,target_port,protocol\nweb,18080,1.1.1.1,443,tcp',
+  },
+};
+
+export function ImportSample({ format }: { format: Exclude<ImportFormatId, DirectTemplate> }) {
+  const { t } = useTranslation('import');
+  return (
+    <div className="space-y-2 text-xs text-muted-foreground">
+      <Sample {...samples[format]} />
+      <p>{t('templates.udpHint')}</p>
+    </div>
+  );
+}
+
 export function ImportTemplateGuide({ format }: { format: DirectTemplate }) {
   const { t } = useTranslation('import');
   const text = format === 'flux' ? clipboard : format === 'nyanpass_legacy' ? legacy : nyanpass;
@@ -66,6 +103,8 @@ export function ImportTemplateGuide({ format }: { format: DirectTemplate }) {
           <div className="flex flex-wrap gap-2">
             <Sample file={format === 'nyanpass' ? 'nyanpass.jsonl' : format + '.txt'} text={text} />
             {format === 'flux' && <Sample file="flvx.json" text={flvx} />}
+            {format === 'nyanpass_legacy' && <Sample file="nyanpass_legacy.json" text={legacyJson} />}
+            {format === 'nyanpass' && <Sample file="nyanpass.json" text={'[' + nyanpass + ']'} />}
           </div>
         </>
       )}

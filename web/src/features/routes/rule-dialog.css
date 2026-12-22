@@ -155,3 +155,7 @@
   .rt-editor .rt-targets:not([data-direct-row]) > :is(:first-child, :nth-child(2)) { grid-column: auto; }
   .rt-modal .rt-editor { gap: .75rem; }
 }
+@media (max-width: 26rem) {
+  .rt-modal .rt-rule-actions { gap: .375rem; }
+  .rt-rule-actions .rv-btn { flex-grow: 1; padding-inline: .5rem; font-size: .8125rem; }
+}

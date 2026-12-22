@@ -160,11 +160,12 @@ fn execute<R: CommandRunner, P: PrivilegeProbe>(
 fn validate_rules(path: &Path) -> Result<()> {
     ensure!(path.is_file(), "a regular rules file is required");
     let config = config::load(path, MemoryProfile::detect(false))?;
+    let base = path.parent().context("missing configuration directory")?;
+    let transports = config.trust.build(base, config.local_node)?;
     for row in config.rules {
-        let rule: config::RuleConfig = config::decode(row)?;
-        for (index, hop) in (0..).zip(rule.hops) {
-            config::resolve_hop(index, hop)?;
-        }
+        let mut rule: config::RuleConfig = config::decode(row)?;
+        rule.proxy_settings(rule.transport()?)?;
+        rule.take_path(config.local_node, &transports)?;
     }
     Ok(())
 }

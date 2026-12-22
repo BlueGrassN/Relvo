@@ -6,6 +6,8 @@ import contextlib
 import gzip
 import hashlib
 import io
+import os
+import re
 import shutil
 import stat
 import struct
@@ -141,7 +143,7 @@ def collect(amd64_dir, arm64_dir, out):
             verify_archive(staged, binary, arch)
 
 
-def verify_archive(path, binary, arch, *, agents=None):
+def verify_archive(path, binary, arch, *, agents=None, pin=None):
     """Validate the exact USTAR layout and return the first executable's SHA-256.
 
     Jobs compile the two architectures independently. Only the final panel
@@ -159,7 +161,7 @@ def verify_archive(path, binary, arch, *, agents=None):
             validate_native(f, member.size, arch, path.name, tarfile.BLOCKSIZE)
 
             f.seek(tarfile.BLOCKSIZE)
-            digest = payload_digest(f, member.size)
+            digest = payload_digest(f, member.size, pin=pin)
             for target, expected in (agents or {}).items():
                 name = f"packages/relvo-agent-linux-{target}"
                 raw = f.read(tarfile.BLOCKSIZE)
@@ -182,8 +184,9 @@ def verify_archive(path, binary, arch, *, agents=None):
         raise ReleaseError(f"cannot validate release archive {path.name}") from None
 
 
-def payload_digest(stream, size):
+def payload_digest(stream, size, *, pin=None):
     digest = hashlib.sha256()
+    overlap = b""
     remaining = size
     while remaining:
         chunk = stream.read(min(remaining, 128 * 1024))
@@ -191,6 +194,13 @@ def payload_digest(stream, size):
             raise ReleaseError("truncated archive payload")
         remaining -= len(chunk)
         digest.update(chunk)
+        if pin:
+            if pin in overlap + chunk:
+                pin = None
+            else:
+                overlap = chunk[1 - len(pin):]
+    if pin:
+        raise ReleaseError("release verification key missing from the primary executable")
     pad = -size % tarfile.BLOCKSIZE
     if stream.read(pad) != bytes(pad):
         raise ReleaseError("invalid archive payload padding")
@@ -236,15 +246,15 @@ def require_exact(directory, wanted):
         raise ReleaseError("unexpected files in release input; use a clean artifacts directory")
 
 
-def expected_manifest(archive_dir, *, inspect):
+def expected_manifest(archive_dir, *, inspect, pin=None):
     lines = []
-    agents = {arch: verify_archive(archive_dir / f"relvo-agent-linux-{arch}.tar.gz", "relvo-agent", arch)
+    agents = {arch: verify_archive(archive_dir / f"relvo-agent-linux-{arch}.tar.gz", "relvo-agent", arch, pin=pin)
               for arch in MACHINE} if inspect else {}
     for archive, (binary, arch) in sorted(ARCHIVES.items()):
         path = archive_dir / archive
         if inspect:
             if binary == "relvo-panel":
-                verify_archive(path, binary, arch, agents=agents)
+                verify_archive(path, binary, arch, agents=agents, pin=pin)
             elif binary != "relvo-agent":
                 verify_archive(path, binary, arch)
         else:
@@ -255,11 +265,34 @@ def expected_manifest(archive_dir, *, inspect):
     return "".join(lines).encode("ascii")
 
 
-def verify(release):
+def verify(release, *, pin=None):
     require_exact(release, {*ARCHIVES, MANIFEST})
     regular(release / MANIFEST, 8192)
-    if (release / MANIFEST).read_bytes() != expected_manifest(release, inspect=True):
+    if (release / MANIFEST).read_bytes() != expected_manifest(release, inspect=True, pin=pin):
         raise ReleaseError("manifest does not match the exact six release archives")
+
+
+def verify_release_record(release, output):
+    revision = os.environ.get("RELEASE_REVISION", "")
+    key = os.environ.get("RELVO_RELEASE_PUBKEY", "")
+    if not re.fullmatch("[a-f0-9]{40}(?:[a-f0-9]{24})?", revision):
+        raise ReleaseError("expected the full release commit ID")
+    if not re.fullmatch("[a-f0-9]{64}", key):
+        raise ReleaseError("expected a lowercase hex release verification key")
+    if output.resolve().is_relative_to(release.resolve()):
+        raise ReleaseError("write the release record outside the verified archives")
+    verify(release, pin=key.encode("ascii"))
+    root = Path(__file__).resolve().parents[1]
+    fingerprint = hashlib.sha256(bytes.fromhex(key)).hexdigest()
+    lines = ["## Release verification", "", "Source commit `" + revision + "`", "",
+             "SHA-256 of the raw Ed25519 upgrade verification key", "",
+             "`" + fingerprint + "`", "", "### SHA-256 digests", "", "```"]
+    for file in ("Cargo.lock", "web/package-lock.json", "deploy/install.sh", MANIFEST):
+        path = (release if file == MANIFEST else root) / file
+        lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {file}")
+    lines.extend([(release / MANIFEST).read_text().strip(), "```", ""])
+    with output.open("x", encoding="utf-8") as record:
+        record.write("\n".join(lines))
 
 
 def prepare(source, out):
@@ -296,6 +329,7 @@ def options():
     prep.add_argument("--out-dir", required=True, type=Path)
     check = commands.add_parser("verify", help="check the complete release layout, binaries and SHA-256 digests")
     check.add_argument("--release-dir", required=True, type=Path)
+    check.add_argument("--record", type=Path, help="write a pinned build record outside the release directory")
     return parser.parse_args()
 
 
@@ -312,7 +346,10 @@ def main():
             case "prepare":
                 prepare(args.archives_dir, args.out_dir)
             case "verify":
-                verify(args.release_dir)
+                if args.record:
+                    verify_release_record(args.release_dir, args.record)
+                else:
+                    verify(args.release_dir)
         print(f"release preflight {args.command}: OK")
         return 0
     except ReleaseError as err:

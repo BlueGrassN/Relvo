@@ -5,39 +5,48 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use relvo_proto::Message as _;
 use relvo_proto::v1::{TrafficBatchAck, TrafficBatchReport, TrafficDeltaItem};
 
+mod durability;
 mod limits;
+mod pack;
+mod page;
+
+use durability::Repair;
+use page::Entry;
+use relvo_proto::v1::control_envelope::Payload;
 
 use super::format::{
-    FRAME_OVERHEAD, KIND_ACK, KIND_BATCH, KIND_SENT, KIND_WATERMARK, WalConfig, WalError,
-    append_frame_rollback, encode_frame, encode_u64_frame, parse_frames, sync_dir,
+    FRAME_OVERHEAD, KIND_ACK, KIND_BATCH, KIND_PAGE, KIND_SENT, KIND_WATERMARK, WalConfig,
+    WalError, encode_frame, encode_u64_frame, sync_dir,
 };
 
 #[derive(Debug, Clone)]
 struct StoredBatch {
-    report: TrafficBatchReport,
+    entry: Entry,
     sent: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CompactionOutcome {
-    pub merged_batches: usize,
-    pub merged_items: usize,
-    pub new_seq_id: Option<u64>,
+    /// Number of delivery slots returned by lossless page packing.
+    pub packed_slots: usize,
 }
 
 struct WalInner {
     file: File,
     file_bytes: u64,
+    reclaimed: u64,
     batches: BTreeMap<u64, StoredBatch>,
     next_seq_id: u64,
-    reopen_pending: bool,
+    repair: Repair,
+    // Volatile disclosure by the current authenticated receiver. A restart
+    // must not reuse feedback negotiated on an earlier connection.
+    feedback: Option<(u64, bool)>,
 }
 
 pub struct TrafficWal {
@@ -64,14 +73,7 @@ fn lock(inner: &Mutex<WalInner>) -> Result<std::sync::MutexGuard<'_, WalInner>, 
     inner.lock().map_err(|_| WalError::LockPoisoned)
 }
 
-fn decode_u64(payload: &[u8], offset: usize) -> Result<u64, WalError> {
-    let bytes: &[u8; 8] = payload.try_into().map_err(|_| WalError::Corrupt {
-        offset: offset as u64,
-        reason: "bad u64 frame payload",
-    })?;
-    Ok(u64::from_be_bytes(*bytes))
-}
-
+mod recovery;
 impl TrafficWal {
     /// Open (creating if needed) the WAL at `path` and replay it.
     /// Incomplete trailing bytes are truncated; complete corrupt frames
@@ -83,119 +85,28 @@ impl TrafficWal {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let mut batches: BTreeMap<u64, StoredBatch> = BTreeMap::new();
-        let mut next_seq_id: u64 = 1;
-        let mut file_bytes: u64 = 0;
-        if path.exists() {
-            let mut bytes = Vec::new();
-            File::open(&path)?.read_to_end(&mut bytes)?;
-            let (frames, valid_len) = parse_frames(&bytes, config.max_frame_len)?;
-            for frame in &frames {
-                match frame.kind {
-                    KIND_BATCH => {
-                        let report =
-                            TrafficBatchReport::decode(frame.payload.as_slice()).map_err(|_| {
-                                WalError::Corrupt {
-                                    offset: frame.end_offset as u64,
-                                    reason: "batch frame decode",
-                                }
-                            })?;
-                        if report.seq_id == 0 {
-                            return Err(WalError::Corrupt {
-                                offset: frame.end_offset as u64,
-                                reason: "batch frame with seq_id 0",
-                            });
-                        }
-                        // Validate complete records before trimming any torn tail.
-                        // Replay must never split or renumber an existing batch.
-                        if !limits::fits_wire(&report) {
-                            return Err(WalError::Corrupt {
-                                offset: frame.end_offset as u64,
-                                reason: "batch exceeds traffic item or control frame limit",
-                            });
-                        }
-                        limits::validate_samples(&report.items, report.reported_at_unix).map_err(
-                            |reason| WalError::Corrupt {
-                                offset: frame.end_offset as u64,
-                                reason,
-                            },
-                        )?;
-                        next_seq_id = next_seq_id.max(report.seq_id.saturating_add(1));
-                        batches.insert(
-                            report.seq_id,
-                            StoredBatch {
-                                report,
-                                sent: false,
-                            },
-                        );
-                    }
-                    KIND_WATERMARK => {
-                        let watermark = decode_u64(&frame.payload, frame.end_offset)?;
-                        next_seq_id = next_seq_id.max(watermark);
-                    }
-                    KIND_SENT => {
-                        let seq_id = decode_u64(&frame.payload, frame.end_offset)?;
-                        if let Some(stored) = batches.get_mut(&seq_id) {
-                            stored.sent = true;
-                        }
-                    }
-                    KIND_ACK => {
-                        let seq_id = decode_u64(&frame.payload, frame.end_offset)?;
-                        batches.remove(&seq_id);
-                    }
-                    _ => {
-                        return Err(WalError::Corrupt {
-                            offset: frame.end_offset as u64,
-                            reason: "unknown frame kind",
-                        });
-                    }
-                }
-            }
-            file_bytes = valid_len as u64;
-            if valid_len < bytes.len() {
-                let file = OpenOptions::new().write(true).open(&path)?;
-                file.set_len(file_bytes)?;
-                file.sync_all()?;
-            }
-        }
+        let recovered = recovery::read(&path, config)?;
         let existed = path.exists();
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         if !existed {
             file.sync_all()?;
-            sync_dir(&path);
         }
+        // A failed directory sync can leave an existing name that has
+        // not reached stable storage yet. Retry even on an existing WAL.
+        sync_dir(&path)?;
         Ok(Self {
             path,
             config,
             inner: Mutex::new(WalInner {
+                reclaimed: recovered.reclaimed,
                 file,
-                file_bytes: if existed { file_bytes } else { 0 },
-                batches,
-                next_seq_id,
-                reopen_pending: false,
+                file_bytes: recovered.file_bytes,
+                batches: recovered.batches,
+                next_seq_id: recovered.next_seq_id,
+                repair: Repair::None,
+                feedback: None,
             }),
         })
-    }
-
-    fn append_frame(&self, inner: &mut WalInner, frame: &[u8]) -> Result<(), WalError> {
-        if inner.reopen_pending {
-            match OpenOptions::new()
-                .append(true)
-                .open(&self.path)
-                .and_then(|file| file.metadata().map(|meta| (file, meta.len())))
-            {
-                Ok((file, len)) => {
-                    inner.file = file;
-                    inner.file_bytes = len;
-                    inner.reopen_pending = false;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        let pre_len = inner.file_bytes;
-        append_frame_rollback(&mut inner.file, pre_len, frame)?;
-        inner.file_bytes = pre_len.saturating_add(frame.len() as u64);
-        Ok(())
     }
 
     /// Allocate the next seq id, append + fsync the batch frame, and only
@@ -234,7 +145,7 @@ impl TrafficWal {
         inner.batches.insert(
             seq_id,
             StoredBatch {
-                report: report.clone(),
+                entry: Entry::Single(report.clone()),
                 sent: false,
             },
         );
@@ -243,30 +154,49 @@ impl TrafficWal {
 
     #[must_use]
     pub fn pending(&self) -> Vec<TrafficBatchReport> {
-        lock(&self.inner).map_or_else(
-            |_| Vec::new(),
-            |inner| {
-                inner
-                    .batches
-                    .values()
-                    .map(|stored| stored.report.clone())
-                    .collect()
-            },
-        )
+        self.try_pending().unwrap_or_default()
+    }
+
+    /// Diagnostic full snapshot. Runtime delivery uses compressed frames directly.
+    pub fn try_pending(&self) -> Result<Vec<TrafficBatchReport>, WalError> {
+        let inner = lock(&self.inner)?;
+        let mut out = Vec::new();
+        for stored in inner.batches.values() {
+            match &stored.entry {
+                Entry::Single(report) => out.push(report.clone()),
+                Entry::Page(page) => out.extend(page.unpack()?.reports),
+            }
+        }
+        Ok(out)
     }
 
     pub(crate) fn pending_ids(&self, limit: usize) -> Result<Vec<u64>, WalError> {
         let inner = lock(&self.inner)?;
-        Ok(inner.batches.keys().take(limit).copied().collect())
-    }
-
-    pub(crate) fn report(&self, seq_id: u64) -> Result<Option<TrafficBatchReport>, WalError> {
-        Ok(lock(&self.inner)?
+        // Keep the original sequence frontier while draining an outage.
+        // The receiver may expire a later committed receipt before a failed
+        // earlier page is retried. Never let that later page overtake it.
+        let recovering = inner
             .batches
-            .get(&seq_id)
-            .map(|batch| batch.report.clone()))
+            .values()
+            .any(|s| matches!(s.entry, Entry::Page(_)));
+        let bound = if recovering { limit.min(1) } else { limit };
+        Ok(inner.batches.keys().take(bound).copied().collect())
     }
 
+    /// Freeze exactly the entry returned to the sender under the same lock.
+    pub(crate) fn prepare_handoff(&self, seq_id: u64) -> Result<Option<Payload>, WalError> {
+        let mut inner = lock(&self.inner)?;
+        self.repair(&mut inner)?;
+        let Some(stored) = inner.batches.get(&seq_id) else {
+            return Ok(None);
+        };
+        let payload = stored.entry.payload();
+        self.record_sent(&mut inner, seq_id)?;
+        Ok(Some(payload))
+    }
+
+    /// Number of pending wire deliveries. The first sequence of a replay
+    /// page is the key for that page's handoff and complete acknowledgement.
     #[must_use]
     pub fn pending_count(&self) -> usize {
         lock(&self.inner).map_or(0, |inner| inner.batches.len())
@@ -301,14 +231,18 @@ impl TrafficWal {
     /// frame). Returns `false` when the seq is unknown or already sent.
     pub fn mark_sent(&self, seq_id: u64) -> Result<bool, WalError> {
         let mut inner = lock(&self.inner)?;
-        let Some(stored) = inner.batches.get_mut(&seq_id) else {
+        self.record_sent(&mut inner, seq_id)
+    }
+
+    fn record_sent(&self, inner: &mut WalInner, seq_id: u64) -> Result<bool, WalError> {
+        let Some(stored) = inner.batches.get(&seq_id) else {
             return Ok(false);
         };
         if stored.sent {
             return Ok(false);
         }
         let frame = encode_u64_frame(KIND_SENT, seq_id);
-        self.append_frame(&mut inner, &frame)?;
+        self.append_frame(inner, &frame)?;
         if let Some(stored) = inner.batches.get_mut(&seq_id) {
             stored.sent = true;
         }
@@ -321,149 +255,103 @@ impl TrafficWal {
     /// `(node_id, seq_id)`, so resend is safe). Unknown seq ids are
     /// idempotent no-ops (duplicate ACK after restart/rewrite).
     pub fn ack(&self, ack: &TrafficBatchAck) -> Result<bool, WalError> {
+        self.ack_inner(ack, false)
+    }
+
+    pub(crate) fn reset_feedback(&self) -> Result<(), WalError> {
+        lock(&self.inner)?.feedback = None;
+        Ok(())
+    }
+
+    /// Only a full reply correlated with an in-flight request in the current
+    /// authenticated window may change compaction policy.
+    pub(crate) fn ack_current(&self, ack: &TrafficBatchAck) -> Result<bool, WalError> {
+        self.ack_inner(ack, true)
+    }
+
+    fn ack_inner(&self, ack: &TrafficBatchAck, matched: bool) -> Result<bool, WalError> {
         let mut inner = lock(&self.inner)?;
         let Some(stored) = inner.batches.get(&ack.seq_id) else {
             return Ok(false);
         };
-        let item_count = u32::try_from(stored.report.items.len()).unwrap_or(u32::MAX);
-        if ack.accepted_items < item_count {
+        let item_count = u32::try_from(stored.entry.len()).unwrap_or(u32::MAX);
+        let page = matches!(stored.entry, Entry::Page(_));
+        if ack.accepted_items != item_count || ((matched || page) && !stored.sent) {
             return Ok(false);
         }
+        let retired = stored.entry.disk_len() as u64;
         let frame = encode_u64_frame(KIND_ACK, ack.seq_id);
         self.append_frame(&mut inner, &frame)?;
         inner.batches.remove(&ack.seq_id);
-        if inner.file_bytes > self.config.rewrite_after_bytes {
+        if matched && inner.feedback.is_none_or(|(seq, _)| ack.seq_id > seq) {
+            inner.feedback = Some((ack.seq_id, ack.cumulative_accounting));
+        }
+        inner.reclaimed = inner.reclaimed.saturating_add(retired + frame.len() as u64);
+        if inner.reclaimed >= self.config.rewrite_after_bytes
+            || inner.file_bytes >= self.config.max_file_bytes
+            || (inner.batches.is_empty()
+                && (page || inner.file_bytes > self.config.rewrite_after_bytes))
+        {
             let batches_snapshot = inner.batches.clone();
             let next_seq = inner.next_seq_id;
-            self.rewrite(&mut inner, &batches_snapshot, next_seq)?;
+            if let Err(error) = self.rewrite(&mut inner, &batches_snapshot, next_seq) {
+                // The ACK is already synced. A maintenance failure cannot
+                // turn the durable commit back into an in-flight request.
+                tracing::warn!(%error,"traffic journal reclaim deferred");
+            }
         }
         Ok(true)
     }
 
-    /// Merge un-sent batches older than `compaction_min_age_secs` into one
-    /// fresh-seq batch only if their billing keys are disjoint.
-    /// Sent batches are never merged: the panel may already hold
-    /// them under their original seq id, and re-reporting their bytes
-    /// under a new seq would double-count.
+    /// Pack a backlog into lossless delivery pages once old enough.
+    /// Every report retains its original sequence and timestamp. Replacing
+    /// several unsent reports with a new sequence would change the order of
+    /// same-second samples and leave holes in the receiver's receipt history.
+    /// Entries already sent are immutable, even if no ACK came back.
     pub fn compact(&self, now_unix: i64) -> Result<CompactionOutcome, WalError> {
         let mut inner = lock(&self.inner)?;
         let cutoff = now_unix.saturating_sub(self.config.compaction_min_age_secs);
-        let eligible: Vec<u64> = inner
+        let (eligible, reports): (Vec<_>, Vec<_>) = inner
             .batches
             .iter()
-            .filter(|(_, s)| !s.sent && s.report.reported_at_unix <= cutoff)
-            .map(|(seq, _)| *seq)
-            .collect();
-        if eligible.len() < 2 {
+            .filter_map(|(&seq, stored)| {
+                let report = stored.entry.single()?;
+                (!stored.sent && report.reported_at_unix <= cutoff).then_some((seq, report))
+            })
+            .unzip();
+        let Some(first) = reports.first() else {
             return Ok(CompactionOutcome::default());
-        }
-        let node_id = inner
+        };
+        let archived = inner
             .batches
             .values()
-            .next()
-            .map_or_else(String::new, |s| s.report.node_id.clone());
-        let Some(items) =
-            limits::compact_items(eligible.iter().map(|seq| &inner.batches[seq].report))
-        else {
-            return Ok(CompactionOutcome::default());
-        };
-        limits::validate_samples(&items, now_unix).map_err(WalError::InvalidSample)?;
-        let merged_items = items.len();
-        let new_seq_id = inner.next_seq_id;
-        let prospective_next = new_seq_id
-            .checked_add(1)
-            .ok_or(WalError::Full("seq_id space exhausted"))?;
-        let report = TrafficBatchReport {
-            node_id,
-            seq_id: new_seq_id,
-            reported_at_unix: now_unix,
-            items,
-        };
-        // Individual source frames already obey the cap. Never replace them
-        // with a single frame that this WAL could not append/replay. Keeping
-        // their identities and timestamps unchanged also allows normal resend.
-        let frame_len = report.encoded_len().saturating_add(FRAME_OVERHEAD);
-        if !self.fits(&report) {
-            tracing::debug!(
-                frame_len,
-                limit = self.config.max_frame_len,
-                "skipping oversized WAL compaction; source batches retained"
-            );
+            .any(|s| matches!(s.entry, Entry::Page(_)));
+        let full = inner.batches.len() >= self.config.max_pending_batches
+            || inner.file_bytes >= self.config.max_file_bytes.saturating_mul(9) / 10;
+        // Amortize the atomic rewrite while a partial page is growing.
+        // After traffic stops, always fold the remaining mature tail.
+        if full || eligible.len() >= 8 || archived {
+            let idle = reports.last().is_some_and(|report| {
+                report.reported_at_unix
+                    <= cutoff.saturating_sub(self.config.compaction_min_age_secs)
+            });
+            if !full && archived && eligible.len() < 256 && !idle {
+                return Ok(CompactionOutcome::default());
+            }
+            return self.archive(&mut inner, &eligible);
+        }
+        if eligible.len() < 2 || reports.iter().any(|report| report.node_id != first.node_id) {
             return Ok(CompactionOutcome::default());
         }
-        // Durably rewrite the prospective state FIRST; swap memory only
-        // on success so a failed rewrite leaves memory == disk.
-        let mut prospective = inner.batches.clone();
-        for seq_id in &eligible {
-            prospective.remove(seq_id);
+        // Keep the tighter item and frame budgets for a small, non-urgent
+        // backlog. Archive whole reports instead of flattening the run.
+        if !limits::small_run_fits(
+            reports.into_iter(),
+            inner.feedback.is_some_and(|(_, enabled)| enabled),
+            self.config.max_frame_len,
+        ) {
+            return Ok(CompactionOutcome::default());
         }
-        prospective.insert(
-            new_seq_id,
-            StoredBatch {
-                report,
-                sent: false,
-            },
-        );
-        self.rewrite(&mut inner, &prospective, prospective_next)?;
-        inner.batches = prospective;
-        inner.next_seq_id = prospective_next;
-        Ok(CompactionOutcome {
-            merged_batches: eligible.len(),
-            merged_items,
-            new_seq_id: Some(new_seq_id),
-        })
-    }
-
-    /// Atomic rewrite: watermark + live batches (+ their sent marks),
-    /// temp fsync, rename, dir fsync, reopen append handle.
-    fn rewrite(
-        &self,
-        inner: &mut WalInner,
-        batches: &BTreeMap<u64, StoredBatch>,
-        next_seq: u64,
-    ) -> Result<(), WalError> {
-        let tmp_path = {
-            let mut os = self.path.clone().into_os_string();
-            os.push(".tmp");
-            PathBuf::from(os)
-        };
-        {
-            let mut tmp = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            tmp.write_all(&encode_u64_frame(KIND_WATERMARK, next_seq))?;
-            for (seq_id, stored) in batches {
-                tmp.write_all(&encode_frame(KIND_BATCH, &stored.report.encode_to_vec()))?;
-                if stored.sent {
-                    tmp.write_all(&encode_u64_frame(KIND_SENT, *seq_id))?;
-                }
-            }
-            tmp.sync_all()?;
-        }
-        std::fs::rename(&tmp_path, &self.path)?;
-        sync_dir(&self.path);
-        // Rename succeeded: the new state is durable/committed even if
-        // reopening the handle transiently fails. Retry briefly, then
-        // defer reopen to the next append (reopen_pending) instead of
-        // returning an error with stale memory + unlinked handle.
-        for _attempt in 0..3 {
-            if let Ok((file, len)) = OpenOptions::new()
-                .append(true)
-                .open(&self.path)
-                .and_then(|file| file.metadata().map(|meta| (file, meta.len())))
-            {
-                inner.file = file;
-                inner.file_bytes = len;
-                inner.reopen_pending = false;
-                return Ok(());
-            }
-        }
-        inner.reopen_pending = true;
-        if let Ok(meta) = self.path.metadata() {
-            inner.file_bytes = meta.len();
-        }
-        Ok(())
+        self.archive(&mut inner, &eligible)
     }
 }

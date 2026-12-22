@@ -12,11 +12,9 @@ use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use ipnet::IpNet;
 use sea_orm::sea_query::Order;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::Deserialize;
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::super::routes::Subject;
@@ -25,6 +23,7 @@ use crate::dto::ops::{ExportPortTableResponse, PortTableRow};
 use crate::entity::{node, node_group, route};
 use crate::error::ApiError;
 use crate::services::quota::{map_db, validation};
+use crate::services::route::addresses::{load_groups_and_nodes, public_hosts};
 use crate::services::route::model::route_ports;
 use crate::services::route::ports::effective_ip;
 use crate::state::AppState;
@@ -36,26 +35,6 @@ pub(super) struct ExportQuery {
     fmt: Option<String>,
     #[serde(default)]
     workspace_id: Option<Uuid>,
-}
-
-/// Only arrays of plain addresses are valid. Normalize host routes before
-/// deduplicating so aliases of the same IP produce one row in input order.
-pub(super) fn public_addr_hosts(value: &Value) -> Result<Vec<String>, ApiError> {
-    let invalid = || ApiError::internal("invalid stored public_addrs, expected string array");
-    let mut hosts = Vec::new();
-    for item in value.as_array().ok_or_else(invalid)? {
-        let s = item.as_str().ok_or_else(invalid)?.trim();
-        let host = match s.parse::<IpNet>() {
-            Ok(net) if net.prefix_len() == net.max_prefix_len() => {
-                net.addr().to_canonical().to_string()
-            }
-            _ => s.to_owned(),
-        };
-        if !host.is_empty() && !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    Ok(hosts)
 }
 
 fn csv_escape(field: &str) -> String {
@@ -89,49 +68,6 @@ async fn authorize_read(
         .await
 }
 
-async fn load_groups_and_nodes(
-    db: &sea_orm::DatabaseConnection,
-    routes: &[route::Model],
-) -> Result<(HashMap<Uuid, node_group::Model>, HashMap<Uuid, node::Model>), ApiError> {
-    let mut group_ids: Vec<Uuid> = Vec::new();
-    let mut node_ids: Vec<Uuid> = Vec::new();
-    for r in routes {
-        if !group_ids.contains(&r.ingress_group_id) {
-            group_ids.push(r.ingress_group_id);
-        }
-        if let Some(n) = r.pinned_ingress_node_id
-            && !node_ids.contains(&n)
-        {
-            node_ids.push(n);
-        }
-    }
-    let groups = if group_ids.is_empty() {
-        HashMap::new()
-    } else {
-        node_group::Entity::find()
-            .filter(node_group::Column::Id.is_in(group_ids))
-            .all(db)
-            .await
-            .map_err(map_db)?
-            .into_iter()
-            .map(|g| (g.id, g))
-            .collect()
-    };
-    let nodes = if node_ids.is_empty() {
-        HashMap::new()
-    } else {
-        node::Entity::find()
-            .filter(node::Column::Id.is_in(node_ids))
-            .all(db)
-            .await
-            .map_err(map_db)?
-            .into_iter()
-            .map(|n| (n.id, n))
-            .collect()
-    };
-    Ok((groups, nodes))
-}
-
 fn resolve_rows(
     routes: &[route::Model],
     groups: &HashMap<Uuid, node_group::Model>,
@@ -139,18 +75,7 @@ fn resolve_rows(
 ) -> Result<Vec<PortTableRow>, ApiError> {
     let mut rows: Vec<PortTableRow> = Vec::new();
     for r in routes {
-        let mut hosts: Vec<String> = Vec::new();
-        if let Some(group) = groups.get(&r.ingress_group_id)
-            && let Some(addrs) = &group.public_addrs
-        {
-            hosts = public_addr_hosts(addrs)?;
-        }
-        if hosts.is_empty()
-            && let Some(pinned) = r.pinned_ingress_node_id
-            && let Some(node_row) = nodes.get(&pinned)
-        {
-            hosts = public_addr_hosts(&node_row.public_addrs)?;
-        }
+        let mut hosts = public_hosts(r, groups, nodes)?;
         if hosts.is_empty() {
             hosts.push(effective_ip(&r.listen_ip_override));
         }

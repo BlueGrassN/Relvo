@@ -1,3 +1,4 @@
+import { useSiteName } from '../../app/siteIdentity';
 import { useTranslation } from 'react-i18next';
 import { useEffect, useId, useMemo, useState, type CSSProperties, type PointerEvent } from 'react';
 import {
@@ -16,6 +17,7 @@ function Sidebar({ model, dismiss, compact = false }: {
   dismiss?: () => void;
   compact?: boolean;
 }) {
+  const siteName = useSiteName();
   const { t } = useTranslation('settings');
   const { nav, page, admin, userName, go, open, dark } = model;
   const [tip, setTip] = useState<{ label: string; y: number } | null>(null);
@@ -35,8 +37,8 @@ function Sidebar({ model, dismiss, compact = false }: {
     <aside className={'c-side' + (dismiss ? '' : ' rv-sidebar')} id={dismiss ? 'coast-drawer' : 'rv-sidebar'}
       onKeyDown={e => { if (e.key === 'Escape') setTip(null); }}
       onBlur={() => setTip(null)} onScroll={() => setTip(null)}>
-      <button type="button" className="c-brand" onClick={() => visit('home')} data-initial-focus aria-label="Relvo">
-        <Brand compact inverse={dark} className="studio-mark" /><span>Relvo</span>
+      <button type="button" className="c-brand" onClick={() => visit('home')} data-initial-focus aria-label={siteName}>
+        <Brand compact inverse={dark} className="studio-mark" /><span className="rv-sitename">{siteName}</span>
       </button>
       <nav className="c-links" aria-label={t('common:nav.menu')}>
         {sections.filter(section => section.links.length).map(section => (

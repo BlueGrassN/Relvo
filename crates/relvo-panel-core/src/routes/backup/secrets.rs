@@ -21,7 +21,7 @@ fn internal(message: &str) -> ApiError {
     ApiError::internal(message.to_owned())
 }
 
-fn metadata(field: &str) -> Vec<u8> {
+pub(crate) fn metadata(field: &str) -> Vec<u8> {
     format!("relvo-backup-config-v1|{field}").into_bytes()
 }
 

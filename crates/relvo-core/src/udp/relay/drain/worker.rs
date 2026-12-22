@@ -124,7 +124,9 @@ impl Input<'_> {
         #[cfg(not(target_os = "linux"))]
         let _ = left;
         #[cfg(target_os = "linux")]
-        if let Some(batch) = self.batch.receive(self.listener, self.route.load(), left)? {
+        if self.route.load().guard.listener.is_none()
+            && let Some(batch) = self.batch.receive(self.listener, self.route.load(), left)?
+        {
             let mut pending = batch.packets();
             while let Some(packet) = pending.first() {
                 // Read-ahead never crosses an admission, policy change or
@@ -150,7 +152,7 @@ impl Input<'_> {
                     .forward(reply, peer, packet.payload())
                     .await;
                 if let Err(error) = result {
-                    tracing::trace!(%peer, %error, "UDP packet dropped");
+                    tracing::trace!(%error, "UDP packet dropped");
                 }
                 pending = &pending[1..];
             }
@@ -159,7 +161,15 @@ impl Input<'_> {
         if self.buffer.is_empty() {
             self.buffer.resize(usize::from(u16::MAX), 0);
         }
-        let (size, peer, reply) = self.receiver.try_recv(self.listener, &mut self.buffer)?;
+        let (size, peer, reply) = if let Some(adapter) = &self.route.load().guard.listener {
+            let (size, peer, local) = adapter.read_udp(self.listener, &mut self.buffer)?;
+            if size > self.buffer.len() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            (size, peer, pktinfo::ReplyAddress::bound(local))
+        } else {
+            self.receiver.try_recv(self.listener, &mut self.buffer)?
+        };
         let buffer = std::mem::take(&mut self.buffer);
         let result = self
             .forwarder(sessions)
@@ -167,7 +177,7 @@ impl Input<'_> {
             .await;
         self.buffer = buffer;
         if let Err(error) = result {
-            tracing::trace!(%peer, %error, "UDP packet dropped");
+            tracing::trace!(%error, "UDP packet dropped");
         }
         Ok(1)
     }

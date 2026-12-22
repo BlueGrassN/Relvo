@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
-use super::signed::{Ledger, SignedRoutes};
+use super::signed::SignedRoutes;
 use relvo_core::dns::DnsResolver;
 use relvo_core::tunnel_server::{TunnelListener, TunnelServerModule};
 use relvo_transport::registry::TransportRegistry;
@@ -18,11 +18,7 @@ impl AgentRuntime {
         preview: bool,
     ) -> Arc<SnapshotTunnelPolicy> {
         let routes = if preview && let Some(generation) = generation {
-            Arc::new(SignedRoutes::new(
-                &self.config,
-                generation,
-                &mut Ledger::default(),
-            ))
+            Arc::new(SignedRoutes::new(&self.config, generation, &mut None))
         } else {
             self.tunnel_lifetime.routes.clone().unwrap_or_default()
         };
@@ -38,6 +34,9 @@ impl AgentRuntime {
                 Arc::new(super::diagwire::transfer::Receiver {
                     state: self.diag_state.clone(),
                     probes: self.probes.clone(),
+                    dial: self.diag_dialer(),
+                    routes: routes.clone(),
+                    local: self.config().node_id,
                     store: self.store.clone(),
                     epoch: snapshot.cluster_epoch.clone(),
                     version: snapshot.config_version,
@@ -71,12 +70,24 @@ impl AgentRuntime {
         if let Some(view) = self.store.current() {
             for (id, rule) in &view.rules {
                 if !rule.hops.is_empty() || rule.tunnel_assignment.is_some() {
-                    sources.insert(*id, self.metrics_for(*id));
+                    let metrics = self.metrics_for(*id);
+                    if rule
+                        .pro_extensions
+                        .contains_key(relvo_proto::SIGNED_PEER_CAPABILITY)
+                        || rule
+                            .pro_extensions
+                            .get(relvo_proto::stage::CAPABILITY)
+                            .is_some_and(|v| relvo_proto::stage::Stage::directional(v))
+                    {
+                        metrics.enable_forwarded_directions();
+                    }
+                    sources.insert(*id, metrics);
                 }
             }
-            for id in view.egress.keys() {
-                sources.entry(*id).or_insert_with(|| self.metrics_for(*id));
-            }
+            // The panel also supplies an egress policy for every direct
+            // listener. That policy alone never grants tunnel admission.
+            // SignedRoutes requires the corresponding tunnel rule above.
+            // Direct listeners own their meters through the engine.
         }
         let diag = self.diag_state.clone();
         let metrics_registry = self.registry.clone();
@@ -112,9 +123,7 @@ impl AgentRuntime {
                 .as_ref()
                 .map(|s| s.grants.clone())
                 .unwrap_or_default();
-            server
-                .with_grant_budgets(grants.budgets())
-                .with_grant_verifier(Some(grants))
+            server.with_grant_verifier(Some(grants))
         } else {
             server
         }
@@ -251,8 +260,13 @@ impl AgentRuntime {
         let server = self
             .tunnel_server()
             .ok_or(RuntimeError::TunnelNotInstalled)?;
-        if crate::config::tunnel::ASSIGNED_TRANSPORTS.contains(&cfg.scheme.as_str())
-            && (!self.config.known_extensions.contains(&cfg.scheme)
+        if cfg.scheme == "cdn_wss" && !self.config.enrolled_cdn {
+            return Err(RuntimeError::Engine(io::Error::other(
+                "CDN listener requires an enrolled transport",
+            )));
+        }
+        if relvo_proto::is_extension_scheme(&cfg.scheme)
+            && (!self.config.assigned_streams.contains(&cfg.scheme)
                 || !server.is_assigned_stream(&cfg.scheme))
         {
             return Err(RuntimeError::Engine(io::Error::other(format!(
@@ -275,7 +289,7 @@ impl AgentRuntime {
     pub(crate) fn diagnostic_endpoint(&self, cfg: &relvo_core::ListenerConfig) -> Option<String> {
         use super::compile::Disposition;
         use relvo_proto::diag::native_scheme;
-        if !matches!(cfg.scheme.as_str(), "tls" | "wss")
+        if native_scheme(&cfg.scheme).is_none()
             || self
                 .config
                 .known_extensions
@@ -308,16 +322,15 @@ impl AgentRuntime {
         let mut endpoints = snapshot.rules.iter().filter_map(|(id, rule)| {
             // Return assignments carry the remote ingress address. They
             // never describe a listener on this node, even on mixed exits.
-            if rule.tunnel_direction == i32::from(relvo_proto::v1::TunnelDirection::Reverse)
+            if !relvo_proto::requires_route_stage(rule)
                 || !matches!(routes.disposition(*id), Disposition::Receiver)
             {
                 return None;
             }
-            let assigned = rule.tunnel_assignment.as_ref()?;
-            let hop = rule.hops.get(assigned.hop_index? as usize)?;
+            let hop = rule.hops.first()?;
             (native_scheme(&hop.scheme) == Some(cfg.scheme.as_str())
                 && !hop.endpoint.is_empty()
-                && (count == 1 || hop.endpoint.ends_with(&suffix)))
+                && (count == 1 || hop.endpoint.split('/').next()?.ends_with(&suffix)))
             .then_some(&hop.endpoint)
         });
         let endpoint = endpoints.next()?;

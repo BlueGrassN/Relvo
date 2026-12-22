@@ -6,14 +6,14 @@ use crate::udp::{PortMapping, expand_udp_ports};
 
 /// Returns `(listen, target)` port pairs in ascending listen order for one rule target.
 /// `PortToPort` sends every listen port to `target_port`. `Range1To1` uses it as the
-/// base of a consecutive target range. The caller supplies the plan's remaining quota.
+/// base of a consecutive target range. The caller supplies the remaining port allowance.
 ///
 /// Returns `InvalidInput` for an unknown or unspecified mode, an empty range, a port
-/// outside `1..=65535`, or a range wider than `min(plan_limit, 256)`.
+/// outside `1..=65535`, or a range wider than `min(port_limit, 256)`.
 pub fn expand_rule_ports(
     rule: &RuleSpec,
     target_port: u32,
-    plan_limit: usize,
+    port_limit: usize,
 ) -> io::Result<Vec<(u16, u16)>> {
     let start = checked_port(rule.listen_port_start)?;
     let end = checked_port(rule.listen_port_end)?;
@@ -28,7 +28,7 @@ pub fn expand_rule_ports(
             ));
         }
     };
-    expand_udp_ports(start..=end, mapping, plan_limit)
+    expand_udp_ports(start..=end, mapping, port_limit)
 }
 
 fn checked_port(port: u32) -> io::Result<u16> {

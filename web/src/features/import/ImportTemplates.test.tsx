@@ -10,7 +10,8 @@ import zh from '../../locales/zh/import.json';
 import { buildCreatePayload, emptyRouteForm, emptyTarget } from '../routes/routeForm';
 import { commitImport, previewImport, type ImportPreviewOutcome } from './api';
 import { ImportPage } from './ImportPage';
-import { MAX_IMPORT_BYTES, type DirectTemplate } from './importLogic';
+import { MAX_IMPORT_BYTES, type DirectTemplate, validateImportFile } from './importLogic';
+import { inspectImportSource } from './importSource';
 import {
   createImportPreviewController, currentPreview, previewForCommit, type ImportPreviewController,
 } from './importPreviewController';
@@ -72,7 +73,7 @@ function outcome(format: DirectTemplate): ImportPreviewOutcome {
     index: 0, ok: false, warnings: [],
     error: {
       code: 'VALIDATION_FAILED' as const, message: 'fixture-private-error',
-      params: { field: 'target', reason_code: 'multiple_targets' },
+      request_id: 'r1', details: { field: 'target', reason_code: 'multiple_targets' },
     },
   };
   const accepted = { index: 1, ok: true, external_ref, warnings: [] };
@@ -111,7 +112,7 @@ describe.each(['flux', 'nyanpass_legacy'] as const)('explicit %s template', (for
     expect(before).toContain(copy.templates.omitted);
     expect(before).not.toContain(confirm);
     expect(before).not.toContain(copy.format.noDetect);
-    expect(before).toContain(format === 'flux' ? 'accept=".txt,.json"' : 'accept=".txt"');
+    expect(before).toContain('accept=".txt,.json"');
     expect(before).toContain(examples[format]);
     expect(before).toContain('download="' + format + '.txt"');
     expect(before).toContain(encodeURIComponent(examples[format] + '\n'));
@@ -227,7 +228,7 @@ describe.each(['flux', 'nyanpass_legacy'] as const)('explicit %s template', (for
     await controller.selectFile(file);
     post.mockResolvedValueOnce({
       response: new Response(null, { status: 422 }),
-      error: { code: 'VALIDATION_FAILED', message: 'fixture-private-error', params: { format, reason_code: 'too_many_items' } },
+      error: { code: 'VALIDATION_FAILED', message: 'fixture-private-error', request_id: 'r2', details: { format, reason_code: 'too_many_items' } },
     });
     await controller.runPreview();
     const html = await render(controller);
@@ -386,4 +387,23 @@ it.each([
   expect(post).toHaveBeenCalledOnce();
   expect(currentPreview(controller.getSnapshot())).toBeNull();
   expect(await render(controller)).toContain(en.validation.templateMismatch);
+});
+
+it.each([
+  ['flux', 'flux.txt'], ['flux', 'flvx.json'], ['nyanpass_legacy', 'nyanpass_legacy.txt'],
+  ['nyanpass_legacy', 'nyanpass_legacy.json'], ['nyanpass', 'nyanpass.json'],
+  ['aurora', 'aurora.json'], ['nyanpass', 'nyanpass.jsonl'], ['gost_v3', 'gost-v3.yaml'],
+  ['realm', 'realm.toml'], ['generic_json', 'rules.json'], ['generic_csv', 'rules.csv'],
+] as const)('offers a locally accepted sample for %s (%s)', async (format, filename) => {
+  const controller = createImportPreviewController({ previewImport, commitImport });
+  controller.selectFormat(format);
+  const html = await render(controller);
+  const file = [...html.matchAll(/download="([^"]+)" href="data:text\/plain;charset=utf-8,([^"]+)"/g)]
+    .find(match => match[1] === filename);
+  expect(file).toBeDefined();
+  const text = decodeURIComponent(file![2]);
+  expect(validateImportFile(filename, Buffer.byteLength(text), format)).toBeNull();
+  expect(() => inspectImportSource(format, filename, text)).not.toThrow();
+  expect(text).toContain('18080');
+  expect(post).not.toHaveBeenCalled();
 });

@@ -211,7 +211,7 @@ async fn recovers_each_abrupt_exit_with_wal_and_second_boot() {
         let live = case.join("live.db");
         let secret = case.join("secret");
         let marker = read_pending_restore(&dir)
-            .expect("read v1 marker")
+            .expect("read v2 marker")
             .expect("pending");
         interrupt(&case, stop);
         let intent = Switch::load(&dir)
@@ -286,6 +286,63 @@ async fn recovers_each_abrupt_exit_with_wal_and_second_boot() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn boot_rejects_stale_marker_and_receipt_without_changing_the_database() {
+    use serde_json::{Value, json};
+    let scratch = Scratch::new();
+    template(&scratch.0).await;
+    let dir = scratch.0.join("staging");
+    let live = scratch.0.join("live.db");
+    let secret = scratch.0.join("secret");
+    let schema = Schema::new(Migrator);
+    let marker_path = dir.join(PENDING_MARKER_FILENAME);
+    let marker = fs::read(&marker_path).expect("pending marker");
+    let mut stale: Value = serde_json::from_slice(&marker).expect("parse marker");
+    stale["old_db_name"] = json!("old.db");
+    fs::write(&marker_path, stale.to_string()).expect("alter fixture marker");
+    assert!(
+        activate_pending_restore(&dir, &live, &secret, &schema)
+            .await
+            .is_err()
+    );
+    let receipt = journal::journal_path(&dir);
+    assert!(!receipt.exists());
+    fs::write(&marker_path, marker).expect("put back current marker");
+    activate_pending_restore(&dir, &live, &secret, &schema)
+        .await
+        .expect("install");
+    assert!(!marker_path.exists());
+    let original = fs::read(&receipt).expect("receipt");
+    let image = Image::of(&live).expect("installed database");
+    for (pointer, key, value) in [
+        ("/marker", "format", json!(1)),
+        ("/marker", "staged_ca_file", json!("../other.bin")),
+        ("/marker", "old_db_name", json!("old.db")),
+        ("/phase/Installed", "old_hash", json!(0)),
+        ("", "old_target", json!("old.db")),
+    ] {
+        let mut stale: Value = serde_json::from_slice(&original).expect("parse receipt");
+        stale.pointer_mut(pointer).expect("receipt field")[key] = value;
+        let bytes = serde_json::to_vec(&stale).expect("serialize fixture");
+        fs::write(&receipt, &bytes).expect("alter fixture receipt");
+        assert!(
+            activate_pending_restore(&dir, &live, &secret, &schema)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&receipt).expect("receipt retained"), bytes);
+        assert!(!marker_path.exists());
+        image.verify(&live).expect("installed database unchanged");
+    }
+    fs::write(&receipt, original).expect("put back current receipt");
+    assert_eq!(
+        activate_pending_restore(&dir, &live, &secret, &schema)
+            .await
+            .expect("restart"),
+        ActivationOutcome::None
+    );
 }
 
 #[tokio::test]

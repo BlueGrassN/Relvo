@@ -478,8 +478,21 @@ impl GraceState {
         }
     }
 
-    pub(crate) fn set(&self, connected: bool, max_offline_secs: Option<u64>) {
+    pub(crate) fn observe(&self, online: bool, cap: Option<u64>, expiry: i64) {
+        if !online && !self.connected.load(Ordering::Acquire) {
+            return;
+        }
         let now = wall_now_u64();
+        let grace =
+            effective_offline_grace_secs(cap, expiry, i64::try_from(now).unwrap_or(i64::MAX));
+        self.set_at(online, Some(grace), now);
+    }
+
+    pub(crate) fn set(&self, connected: bool, max_offline_secs: Option<u64>) {
+        self.set_at(connected, max_offline_secs, wall_now_u64());
+    }
+
+    fn set_at(&self, connected: bool, max_offline_secs: Option<u64>, now: u64) {
         if connected {
             self.connected.store(true, Ordering::Release);
             self.disconnected_at.store(0, Ordering::Release);
@@ -499,7 +512,7 @@ impl GraceState {
 
     pub(crate) fn active_at(&self, now: u64) -> bool {
         let deadline = self.deadline.load(Ordering::Acquire);
-        deadline > 0 && now < deadline
+        deadline > 0 && now < deadline && !self.connected.load(Ordering::Acquire)
     }
 
     pub(crate) fn deadline(&self) -> u64 {

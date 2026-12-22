@@ -1,18 +1,25 @@
+import { matchesBatchSelection, parseTagInput, buildRateLimitParams, type RateLimitFieldState } from './batchDraft';
 import { parseUint } from './routeValidate';
 import { Panel, usePanel } from '../../components/shared/Panel';
+import { SortRules } from './SortRules';
 import { Layers } from 'lucide-react';
 import './rule-dialog.css';
 import { useMemo, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { apiRequest } from '../../api/request';
-import { getBootConfig } from '../../lib/boot';
+import { usePortExport } from './portExport';
+import { entryOptions, isIngress } from './paths/entries';
+import { ingressNodes, type PathInventory } from './paths/inventory';
+export { portTableCsv, copyAddressesText, type PortTableRow } from './portExport';
+export { copyText } from './copyFeedback';
 import { FormField } from '../../components/shared/FormField';
 import { BATCH_OP_KINDS, verifyBatchReceipt, type BatchOpKind, type BatchOpParams, type BatchOpsRequest, type BatchReceipt } from '../status/batchReceipt';
-import { buildSortOrders, moveSortDraftItem, reconcileSortDraft, type SortOrderItem } from '../status/sortSelection';
+import { buildSortOrders, reconcileSortDraft, type SortOrderItem } from '../status/sortSelection';
 import { localizedBodyError, localizedError } from './routeErrors';
 import { listGroups, listNodes, type BatchMode, type TargetDto } from './routesApi';
-// RoutesPage owns selection. Users can sort with numeric input or the up/down controls.
+import { BatchPreview } from './BatchPreview';
+import { combineReceipts, needsPreview, reviewBatch, type ReviewedBatch } from '../status/batchPreview';
 // The shared request adapter handles batch bodies omitted from the generated types.
 /** Status-namespace label keys per op (camelCase locale keys); suspend/resume use routes-namespace keys. */
 export const BATCH_OP_STATUS_LABEL_KEYS = {
@@ -24,8 +31,8 @@ export const BATCH_OP_STATUS_LABEL_KEYS = {
   set_rate_limit: 'batch.op.setRateLimit',
 } as const;
 export type { BatchOpKind, BatchOpParams, BatchOpsRequest, BatchOpItemResult, BatchOpsResponse } from '../status/batchReceipt';
-export interface PortTableRow { route_id: string; remark: string; external_ref?: string | null; protocol: string; host: string; port_start: number; port_end: number }
 export interface BatchBarProps {
+  inventory?: PathInventory;
   workspaceId?: string;
   selectedIds: readonly string[];
   labels?: Readonly<Record<string, string>>;
@@ -33,91 +40,18 @@ export interface BatchBarProps {
   onApplied?: () => void;
   groupsQueryFn?: () => ReturnType<typeof listGroups>;
 }
-/** Comma/whitespace split, trim, dedupe (replace semantics; empty clears). */
-export function parseTagInput(text: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of text.split(/[\s,]+/)) {
-    if (part && !seen.has(part)) { seen.add(part); out.push(part); }
-  }
-  return out;
-}
-export type RateLimitFieldState = { mode: 'unchanged' } | { mode: 'set'; value: number } | { mode: 'clear' };
-/** Double-Option rule: unchanged omitted, clear = null, set = value; null if both unchanged. */
-export function buildRateLimitParams(up: RateLimitFieldState, down: RateLimitFieldState) {
-  const params: { bandwidth_up_bps?: number | null; bandwidth_down_bps?: number | null } = {};
-  if (up.mode === 'set') params.bandwidth_up_bps = up.value;
-  if (up.mode === 'clear') params.bandwidth_up_bps = null;
-  if (down.mode === 'set') params.bandwidth_down_bps = down.value;
-  if (down.mode === 'clear') params.bandwidth_down_bps = null;
-  return params.bandwidth_up_bps === undefined && params.bandwidth_down_bps === undefined ? null : params;
-}
 export { buildSortOrders };
-/** A batch confirmation is valid only for the same nonempty set of route IDs. */
-export function matchesBatchSelection(openedIds: readonly string[] | null, selectedIds: readonly string[]): boolean {
-  if (!openedIds?.length || openedIds.length !== selectedIds.length) return false;
-  const remaining = new Set(selectedIds);
-  return openedIds.every((id) => remaining.delete(id));
-}
-function csvEscape(field: string): string {
-  const trimmed = field.replace(/^[ \t]+/, '');
-  const value = /^[=+\-@|%\t\r]/.test(trimmed) ? `'${field}` : field;
-  return value.includes(',') || value.includes('"') || value.includes('\n') || value.includes('\r') ? `"${value.replaceAll('"', '""')}"` : value;
-}
-/** RFC 4180 CSV with the same columns as the server export. */
-export function portTableCsv(rows: readonly PortTableRow[]): string {
-  return ['route_id,remark,protocol,host,port_start,port_end', ...rows.map((r) => [r.route_id, r.remark, r.protocol, r.host, String(r.port_start), String(r.port_end)].map(csvEscape).join(','))].join('\n') + '\n';
-}
-/** Deduped host:port lines from GeoDNS-preferred server rows. */
-export function copyAddressesText(rows: readonly PortTableRow[]): string {
-  const seen = new Set<string>();
-  const lines: string[] = [];
-  for (const r of rows) {
-    const ports = r.port_end === r.port_start ? String(r.port_start) : r.port_start + '-' + r.port_end;
-    const line = r.host.includes(':') && !r.host.startsWith('[') ? `[${r.host}]:${ports}` : `${r.host}:${ports}`;
-    if (!seen.has(line)) { seen.add(line); lines.push(line); }
-  }
-  return lines.join('\n');
-}
-function fetchPortTableJson(workspaceId?: string): Promise<{ rows: PortTableRow[]; total: number }> {
-  return apiRequest('GET', '/api/v1/routes/export-port-table', { params: { query: { fmt: 'json', workspace_id: workspaceId } } });
-}
-async function fetchPortTableCsvText(workspaceId?: string): Promise<string> {
-  const { secretBasePath, apiBasePath } = getBootConfig();
-  const apiPrefix = apiBasePath === '/' ? '' : apiBasePath;
-  const params = new URLSearchParams({ fmt: 'csv' });
-  if (workspaceId) params.set('workspace_id', workspaceId);
-  const response = await fetch(`${secretBasePath}${apiPrefix}/routes/export-port-table?${params}`, { credentials: 'include' });
-  if (!response.ok) throw new Error(`export csv ${response.status}`);
-  return response.text();
-}
-export async function copyText(text: string): Promise<void> {
-  if (!text) throw new Error('nothing to copy');
-  try { await navigator.clipboard.writeText(text); return; } catch { /* fall through to the textarea fallback */ }
-  if (typeof document === 'undefined') throw new Error('clipboard unavailable');
-  const area = document.createElement('textarea');
-  area.value = text;
-  document.body.appendChild(area);
-  try {
-    area.select();
-    if (!document.execCommand('copy')) throw new Error('clipboard copy failed');
-  } finally { area.remove(); }
-}
-function downloadText(filename: string, text: string, mime: string): void {
-  const url = URL.createObjectURL(new Blob([text], { type: mime }));
-  const anchor = document.createElement('a');
-  anchor.href = url; anchor.download = filename; anchor.click(); URL.revokeObjectURL(url);
-}
+export { matchesBatchSelection, parseTagInput, buildRateLimitParams, type RateLimitFieldState } from './batchDraft';
 const inputClass = 'rv-field';
 const smallButtonClass = 'rv-btn text-xs';
 const primaryButtonClass = 'rv-btn rv-primary';
 interface FormState {
   host: string; portStr: string; allowLan: boolean; groupId: string; pinnedNodeId: string;
-  egressNodeId: string; tagsText: string;
+  exitGroup: string; provider: boolean; egressNodeId: string; egressEndpoint: string; tagsText: string;
   upMode: RateLimitFieldState['mode']; upVal: string; downMode: RateLimitFieldState['mode']; downVal: string;
 }
-const emptyForm = (): FormState => ({ host: '', portStr: '', allowLan: false, groupId: '', pinnedNodeId: '', egressNodeId: '', tagsText: '', upMode: 'unchanged', upVal: '', downMode: 'unchanged', downVal: '' });
-export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, onApplied, groupsQueryFn }: BatchBarProps) {
+const emptyForm = (): FormState => ({ host: '', portStr: '', allowLan: false, groupId: '', pinnedNodeId: '', exitGroup: '', provider: false, egressNodeId: '', egressEndpoint: '', tagsText: '', upMode: 'unchanged', upVal: '', downMode: 'unchanged', downVal: '' });
+export function BatchBar({ inventory, workspaceId, selectedIds, labels, onClearSelection, onApplied, groupsQueryFn }: BatchBarProps) {
   const { t } = useTranslation('status');
   const { t: tRoutes } = useTranslation('routes');
   const { t: tCommon } = useTranslation('common');
@@ -129,16 +63,27 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [review, setReview] = useState<ReviewedBatch | null>(null);
   const [results, setResults] = useState<BatchReceipt | null>(null);
+  const exportPorts = usePortExport(workspaceId);
+  const [receiptLabels, setReceiptLabels] = useState(labels);
   const [copied, setCopied] = useState(false);
   const [f, setF] = useState<FormState>(emptyForm());
   const [sortItems, setSortItems] = useState<readonly SortOrderItem[] | null>([]);
   const patch = (p: Partial<FormState>) => setF((prev) => ({ ...prev, ...p }));
-  const groupsQuery = useQuery({ queryKey: ['node-groups'], queryFn: groupsQueryFn ?? (() => listGroups()), enabled: dialog !== null });
-  const nodesQuery = useQuery({ queryKey: ['nodes'], queryFn: () => listNodes(), enabled: dialog !== null });
-  const groups = useMemo(() => groupsQuery.data?.items ?? [], [groupsQuery.data]);
-  const nodes = useMemo(() => nodesQuery.data?.items ?? [], [nodesQuery.data]);
-  const closeDialog = () => { setDialog(null); setStage('form'); };
+  const groupsQuery = useQuery({ queryKey: ['node-groups'], queryFn: groupsQueryFn ?? (() => listGroups()), enabled: !inventory && dialog !== null });
+  const nodesQuery = useQuery({ queryKey: ['nodes'], queryFn: () => listNodes(), enabled: !inventory && dialog !== null });
+  const groups = useMemo(() => inventory?.groups ?? groupsQuery.data?.items ?? [], [inventory, groupsQuery.data]);
+  const nodes = useMemo(() => inventory?.nodes ?? nodesQuery.data?.items ?? [], [inventory, nodesQuery.data]);
+  const BatchExit = inventory?.pathEditor?.hop?.BatchExit;
+  const entries = inventory && entryOptions(inventory);
+  const ingress = entries?.groups ?? groups.filter(isIngress);
+  const pins = inventory && f.groupId ? ingressNodes(inventory, f.groupId) : entries?.nodes ?? nodes;
+  const exits = groups.filter(group => group.role === 'egress' || group.role === 'hybrid');
+  const memberIds = new Set(inventory?.members.filter(m => m.group_id === f.exitGroup).map(m => m.node_id));
+  const exitNodes = f.exitGroup ? nodes.filter(node => memberIds.has(node.id)) : nodes;
+  const byGroup = Boolean(BatchExit && f.provider && f.exitGroup);
+  const closeDialog = () => { setDialog(null); setReview(null); setStage('form'); };
   const panel = usePanel(closeDialog);
   const invalidateSortDraft = () => { setSortItems(null); closeDialog(); };
   // Leave submitted requests alone; otherwise close stale drafts before the empty-selection return.
@@ -165,7 +110,8 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
       {results.kind === 'verified' ? <ul className="space-y-1 text-sm">
         {results.results.map((r) => (
           <li key={r.index} className="rounded border border-border px-2 py-1.5">
-            <span className="font-medium">{labels?.[r.route_id] ?? r.route_id}</span>{' · '}
+            <span className="font-medium">{receiptLabels?.[r.route_id] ?? r.route_id}</span>{' · '}
+            {r.skipped && <span className="text-muted-foreground">{t('batch.preview.skipped')} · </span>}
             {r.ok ? t('batch.itemOk') : r.error ? localizedBodyError(r.error, (k, o) => tRoutes(k, o)) : t('batch.itemFailed')}
           </li>
         ))}
@@ -207,12 +153,28 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
         const target: TargetDto = { host: f.host.trim(), port, weight: 1, dns_policy: null, allow_private_lan: f.allowLan };
         return { targets: [target] };
       }
-      case 'switch_ingress':
+      case 'switch_ingress': {
         if (!f.groupId && !f.pinnedNodeId) { setFormError(t('batch.validation.groupRequired')); return null; }
-        return { ...(f.groupId ? { ingress_group_id: f.groupId } : {}), ...(f.pinnedNodeId ? { pinned_ingress_node_id: f.pinnedNodeId } : {}) };
+        const group = f.groupId || entries?.entry(f.pinnedNodeId).group;
+        if ((inventory && !group) || (group && !ingress.some(g => g.id === group))) {
+          setFormError(t('batch.validation.groupRequired')); return null;
+        }
+        if (f.pinnedNodeId && !pins.some(node => node.id === f.pinnedNodeId)) {
+          setFormError(t('batch.validation.pinRequired')); return null;
+        }
+        return { ...(group && { ingress_group_id: group }), ...(f.pinnedNodeId && { pinned_ingress_node_id: f.pinnedNodeId }) };
+      }
       case 'switch_egress':
-        if (!f.egressNodeId) { setFormError(t('batch.validation.nodeRequired')); return null; }
-        return { egress_node_id: f.egressNodeId };
+        if (f.exitGroup && !exits.some(group => group.id === f.exitGroup)) {
+          setFormError(tRoutes('errors.EGRESS_MEMBERSHIP')); return null;
+        }
+        if (byGroup) return { egress_group_id: f.exitGroup };
+        if (!f.egressNodeId || !exitNodes.some(node => node.id === f.egressNodeId)) { setFormError(t('batch.validation.nodeRequired')); return null; }
+        return {
+          egress_node_id: f.egressNodeId,
+          ...(f.exitGroup && { egress_group_id: f.exitGroup }),
+          ...(f.egressEndpoint.trim() && { egress_endpoint: f.egressEndpoint.trim() }),
+        };
       case 'set_tags': return { tags: parseTagInput(f.tagsText) };
       case 'set_rate_limit': {
         const up = rateField(f.upMode, f.upVal); const down = rateField(f.downMode, f.downVal);
@@ -229,8 +191,26 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
       default: return {};
     }
   };
+  const preview = async () => {
+    if (!dialog || busy) return;
+    setFormError(null);
+    const params = buildParams(sortItems);
+    if (!params) return;
+    if (!needsPreview(dialog)) { setStage('confirm'); return; }
+    const body = { op: dialog, mode, route_ids: [...selectedIds], params };
+    setBusy(true); setReview(null);
+    try {
+      const data = await apiRequest('POST', '/api/v1/routes/batch-ops/preview', { body });
+      const checked = reviewBatch(data, body);
+      if (!checked) { setFormError(t('batch.preview.unverified')); return; }
+      setReview(checked);
+      setStage('confirm');
+    } catch (e) {
+      setFormError(localizedError(e, (k, o) => tRoutes(k, o)));
+    } finally { setBusy(false); }
+  };
   const apply = async () => {
-    if (!dialog) return;
+    if (!dialog || busy || (needsPreview(dialog) && !review?.allowed)) return;
     if (dialog !== 'set_sort_order' && !matchesBatchSelection(batchIds, selectedIds)) { invalidateBatchDraft(); return; }
     const draft = dialog === 'set_sort_order' ? reconcileSortDraft(sortItems, selectedIds) : null;
     if (dialog === 'set_sort_order' && !draft) { invalidateSortDraft(); return; }
@@ -239,9 +219,10 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
     setBusy(true); setError(null); setResults(null);
     try {
       const routeIds = draft ? draft.map((i) => i.route_id) : [...selectedIds];
-      const body = { mode, op: dialog, route_ids: routeIds, params } satisfies BatchOpsRequest;
+      const body = review?.request ?? { mode, op: dialog, route_ids: routeIds, params } satisfies BatchOpsRequest;
       const response = await apiRequest('POST', '/api/v1/routes/batch-ops', { body });
-      const receipt = verifyBatchReceipt(response, body);
+      const receipt = combineReceipts(verifyBatchReceipt(response, body), review);
+      setReceiptLabels(labels);
       setResults(receipt);
       void queryClient.invalidateQueries({ queryKey: ['routes'] });
       panel.finish(() => {
@@ -259,15 +240,12 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
   const runExport = async (kind: 'copy' | 'json' | 'csv') => {
     setError(null); setCopied(false);
     try {
-      if (kind === 'csv') { downloadText('port-table.csv', await fetchPortTableCsvText(workspaceId), 'text/csv;charset=utf-8'); return; }
-      const { rows, total } = await fetchPortTableJson(workspaceId);
-      if (kind === 'json') downloadText('port-table.json', JSON.stringify({ rows, total }, null, 2), 'application/json');
-      else if (rows.length === 0) setError(t('batch.noAddressesToCopy'));
-      else { await copyText(copyAddressesText(rows)); setCopied(true); }
+      const outcome = await exportPorts(kind);
+      if (outcome === 'empty') setError(t('batch.noAddressesToCopy'));
+      if (outcome === 'copied') setCopied(true);
     } catch (e) { setError(localizedError(e, (k, o) => tRoutes(k, o))); }
   };
-  const moveSort = (index: number, dir: -1 | 1) => setSortItems((items) => moveSortDraftItem(items, index, dir));
-  const selectField = (id: string, label: string, value: string, onChange: (v: string) => void, options: { id: string; name: string }[]) => (
+  const selectField = (id: string, label: string, value: string, onChange: (v: string) => void, options: readonly { id: string; name: string }[]) => (
     <FormField id={id} label={label}>
       <select id={id} className={inputClass} value={value} onChange={(e) => onChange(e.target.value)}>
         <option value="" />
@@ -306,11 +284,29 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
     );
     if (dialog === 'switch_ingress') return (
       <div className="space-y-3">
-        {selectField('batch-group', t('batch.fields.ingressGroup'), f.groupId, (v) => patch({ groupId: v }), groups)}
-        {selectField('batch-pinned', t('batch.fields.pinnedNode'), f.pinnedNodeId, (v) => patch({ pinnedNodeId: v }), nodes)}
+        {selectField('batch-group', t('batch.fields.ingressGroup'), f.groupId, groupId => patch({ groupId, pinnedNodeId: '' }), ingress)}
+        {selectField('batch-pinned', t('batch.fields.pinnedNode'), f.pinnedNodeId, pinnedNodeId => patch({ pinnedNodeId }), pins)}
       </div>
     );
-    if (dialog === 'switch_egress') return selectField('batch-egress', t('batch.fields.egressNode'), f.egressNodeId, (v) => patch({ egressNodeId: v }), nodes);
+    if (dialog === 'switch_egress') return (
+      <div className="space-y-3">
+        {inventory && selectField('batch-egress-group', t('batch.fields.egressGroup'), f.exitGroup,
+          exitGroup => patch({ exitGroup, provider: false, egressNodeId: '', egressEndpoint: '' }), exits)}
+        {BatchExit && f.exitGroup && <BatchExit active={f.provider}
+          onChange={provider => patch({ provider, egressNodeId: '', egressEndpoint: '' })} />}
+        {!byGroup && <>
+          {selectField('batch-egress', t('batch.fields.egressNode'), f.egressNodeId, (v) => patch({ egressNodeId: v, egressEndpoint: '' }), exitNodes)}
+          <FormField id="batch-egress-endpoint" label={t('batch.fields.egressEndpoint')} hint={t('batch.fields.egressHint')}>
+            <input id="batch-egress-endpoint" className={inputClass} value={f.egressEndpoint} maxLength={512}
+              placeholder="edge.example.com:8443/path" autoComplete="off"
+              onChange={event => patch({ egressEndpoint: event.target.value })} />
+          </FormField>
+          {f.exitGroup && !exitNodes.length && <p role="status" className="text-sm text-muted-foreground">
+            {t('batch.fields.noMembers')}
+          </p>}
+        </>}
+      </div>
+    );
     if (dialog === 'set_tags') return textField('batch-tags', t('batch.fields.tags'), f.tagsText, (v) => patch({ tagsText: v }));
     if (dialog === 'set_rate_limit') return (
       <div className="grid gap-3 sm:grid-cols-2">
@@ -319,21 +315,7 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
         {rateControls('batch-down', t('batch.fields.bandwidthDown'), f.downMode, (m) => patch({ downMode: m }), f.downVal, (v) => patch({ downVal: v }))}
       </div>
     );
-    if (dialog === 'set_sort_order') return (
-      <div className="space-y-2">
-        <p className="text-xs text-muted-foreground">{t('batch.fields.dragHint')}</p>
-        <ul className="space-y-1.5">
-          {sortItems?.map((row, index) => (
-            <li key={row.route_id} className="flex items-center gap-2 rounded border border-border px-2 py-1.5">
-              <span className="min-w-0 flex-1 truncate text-sm">{labels?.[row.route_id] ?? row.route_id}</span>
-              <input className="rv-field w-20" inputMode="numeric" aria-label={t('batch.fields.sortOrder')} value={String(row.sort_order)} onChange={(e) => setSortItems((items) => items && items.map((i, j) => (j === index ? { ...i, sort_order: Number(e.target.value) } : i)))} />
-              <button type="button" className={smallButtonClass} aria-label={t('batch.fields.moveUp')} onClick={() => moveSort(index, -1)}>↑</button>
-              <button type="button" className={smallButtonClass} aria-label={t('batch.fields.moveDown')} onClick={() => moveSort(index, 1)}>↓</button>
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
+    if (dialog === 'set_sort_order') return <SortRules rows={sortItems ?? []} labels={labels} onChange={setSortItems} />;
     return null;
   };
   const summary = dialog ? t('batch.confirmSummary', { op: opLabel(dialog), count: selectedIds.length, mode: tRoutes(`batch.${mode}`) }) : '';
@@ -354,7 +336,7 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
       </div>
       <p className="text-xs text-muted-foreground">{modeHint}</p>
       <div className="flex flex-wrap gap-1.5">
-        {BATCH_OP_KINDS.map((op) => <button key={op} type="button" className={smallButtonClass} onClick={() => openDialog(op)}>{opLabel(op)}</button>)}
+        {BATCH_OP_KINDS.map((op) => <button key={op} data-batch-op={op} type="button" className={smallButtonClass} onClick={() => openDialog(op)}>{opLabel(op)}</button>)}
       </div>
       <div className="flex flex-wrap items-center gap-2 border-t border-border pt-3">
         <span className="text-xs text-muted-foreground">{tRoutes('batch.exports')}</span>
@@ -374,6 +356,12 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
             {stage === 'form' ? dialogBody() : (
               <>
                 <p className="text-sm">{summary}</p>
+                {!review && <ol data-batch-selection className="space-y-1 text-sm break-all">
+                  {(dialog === 'set_sort_order' ? sortItems?.map(row => row.route_id) : selectedIds)?.map(id =>
+                    <li key={id}>{labels?.[id] ?? id}</li>)}
+                </ol>}
+                {review && <BatchPreview preview={review} labels={labels}
+                  names={new Map([...groups, ...nodes].map(v => [v.id, v.name]))} />}
                 <p className="text-xs text-muted-foreground">{modeHint}</p>
               </>
             )}
@@ -384,12 +372,12 @@ export function BatchBar({ workspaceId, selectedIds, labels, onClearSelection, o
             {stage === 'form' || dialog === 'suspend' || dialog === 'resume' ? (
               <button type="button" className="rv-btn" disabled={busy} onClick={panel.close}>{tCommon('actions.cancel')}</button>
             ) : (
-              <button type="button" className="rv-btn" disabled={busy} onClick={() => setStage('form')}>{tRoutes('wizard.back')}</button>
+              <button type="button" className="rv-btn" disabled={busy} onClick={() => { setReview(null); setError(null); setStage('form'); }}>{tRoutes('wizard.back')}</button>
             )}
             {stage === 'form' ? (
-              <button type="button" className={primaryButtonClass} onClick={() => { setFormError(null); if (buildParams(sortItems)) setStage('confirm'); }}>{tRoutes('batch.review')}</button>
+              <button type="button" className={primaryButtonClass} disabled={busy} onClick={() => void preview()}>{tRoutes('batch.review')}</button>
             ) : (
-              <button type="button" className={primaryButtonClass} disabled={busy} onClick={() => void apply()}>{opLabel(dialog)}</button>
+              <button type="button" className={primaryButtonClass} disabled={busy || (needsPreview(dialog) && !review?.allowed)} onClick={() => void apply()}>{opLabel(dialog)}</button>
             )}
           </footer>
         </Panel>

@@ -1,5 +1,4 @@
 //! Initial community schema. PostgreSQL and SQLite use the same migration list.
-//! Pro records its additional migrations in a separate history table.
 
 pub mod m0001_workspace_user;
 pub mod m0002_quota;
@@ -83,7 +82,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use uuid::Uuid;
 
-    const CORE_TABLES: [&str; 29] = [
+    const CORE_TABLES: [&str; 39] = [
         "agent_control",
         "workspace",
         "user",
@@ -92,13 +91,21 @@ mod tests {
         "system_meta",
         "quota_policy",
         "quota_grant",
+        "session",
+        "login_attempt",
+        "ca_store",
         "node_group",
         "node",
+        "node_user_rate",
         "node_group_member",
+        "enroll_token",
         "node_snapshot_view",
         "route",
         "route_node_status",
         "traffic_batch",
+        "traffic_receipt_gap",
+        "traffic_receipt_segment",
+        "route_rate_snapshot",
         "route_usage_period",
         "grant_usage_period",
         "traffic_delta",
@@ -107,7 +114,9 @@ mod tests {
         "retired_route",
         "late_traffic_delta",
         "node_traffic_rollup",
+        "node_interface_rollup",
         "announcement",
+        "expiry_notices",
         "login_lockout",
         "security_event",
         "invite_code",
@@ -181,6 +190,14 @@ mod tests {
             assert!(names.iter().any(|n| n == t), "missing table {t}");
         }
         assert!(names.iter().any(|n| n == "seaql_migrations"));
+        for name in &names {
+            assert!(
+                name.starts_with("sqlite_")
+                    || name == "seaql_migrations"
+                    || CORE_TABLES.contains(&name.as_str()),
+                "unexpected table {name}"
+            );
+        }
 
         let applied = Migrator::get_applied_migrations(&db)
             .await
@@ -194,6 +211,14 @@ mod tests {
                 .unwrap()
         );
         assert!(schema.has_table("node_snapshot_view").await.unwrap());
+        for (table, column) in [
+            ("expiry_notices", "deadline"),
+            ("grant_usage_period", "expires_at"),
+            ("route_rate_snapshot", "rate_from"),
+            ("route_rate_snapshot", "external_ref"),
+        ] {
+            assert!(schema.has_column(table, column).await.unwrap());
+        }
 
         let mode = db
             .query_one_raw(Statement::from_string(
@@ -752,7 +777,9 @@ mod tests {
             node_id: Set(node_id),
             state: Set("synced".to_owned()),
             last_error: Set(String::new()),
+            reported_version: Set(42),
             applied_version: Set(42),
+            actual_listen_port: Set(None),
             updated_at: Set(status_at),
         }
         .insert(db)

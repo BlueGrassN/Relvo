@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::pending::ReplyKind;
 use super::web::{mark_viewer, project_diag_progress};
-use super::{Hub, make_envelope, reply_envelope};
+use super::{Hub, Slot, make_envelope, reply_envelope};
 use crate::hub::seams::now_unix;
 use crate::traits::PanelEvent;
 pub(crate) fn error_detail(code: &str, message: &str) -> Payload {
@@ -75,6 +75,53 @@ pub(crate) fn node_binding_ok(wire_node_id: &str, authed: Uuid) -> bool {
 
 pub(super) mod status;
 
+pub(crate) async fn handle_traffic_page(
+    hub: &Arc<Hub>,
+    node_id: Uuid,
+    outbound: &mpsc::Sender<ControlEnvelope>,
+    envelope: &ControlEnvelope,
+    frame: &relvo_proto::v1::TrafficPageFrame,
+) -> bool {
+    // Only the current, revision-checked control connection may
+    // request expansion and settlement of an archive.
+    if !hub
+        .slot(node_id)
+        .is_some_and(|slot| slot.tx.same_channel(outbound) && slot.resumed.get().is_some())
+    {
+        return false;
+    }
+    let result = async {
+        if frame.item_count as usize > hub.limits.max_traffic_items {
+            return Err(crate::services::billing::types::validation(
+                "traffic replay item limit exceeded",
+            ));
+        }
+        let page = frame
+            .unpack()
+            .map_err(|_| crate::services::billing::types::validation("invalid traffic frame"))?;
+        crate::services::billing::types::validate_page(
+            node_id,
+            &page,
+            hub.limits.max_traffic_items,
+        )?;
+        hub.traffic.ingest_page(node_id, &page).await
+    }
+    .await;
+    let payload = match result {
+        Ok(ack) => Payload::TrafficBatchAck(ack),
+        Err(err) => {
+            tracing::warn!(%node_id, code = err.code.as_str(), "traffic replay rejected");
+            error_detail(err.code.as_str(), "traffic replay rejected")
+        }
+    };
+    queue(
+        hub,
+        Some(node_id),
+        outbound,
+        reply_envelope(envelope, payload),
+    )
+}
+
 pub(crate) async fn handle_traffic(
     hub: &Arc<Hub>,
     node_id: Uuid,
@@ -127,14 +174,26 @@ pub(crate) async fn handle_traffic(
     }
 }
 
-pub(crate) async fn handle_metrics(hub: &Arc<Hub>, node_id: Uuid, metrics: &NodeMetrics) {
+pub(crate) async fn handle_metrics(
+    hub: &Arc<Hub>,
+    node_id: Uuid,
+    session: Uuid,
+    metrics: &NodeMetrics,
+) {
     if !node_binding_ok(&metrics.node_id, node_id) {
         tracing::debug!(node_id = %node_id, "metrics node mismatch dropped");
         return;
     }
-    let known = hub.latest_metrics.contains_key(&node_id);
-    if known || hub.latest_metrics.len() < hub.limits.metrics_cache_nodes {
-        hub.latest_metrics.insert(node_id, metrics.clone());
+    if let Some(sender) = hub.interface_samples.get() {
+        let reading = crate::services::rollup::interfaces::Reading::new(
+            node_id,
+            session,
+            metrics,
+            now_unix(),
+        );
+        if sender.try_send(reading).is_err() {
+            tracing::debug!(%node_id, "interface history queue unavailable");
+        }
     }
     publish(
         hub,
@@ -148,6 +207,10 @@ pub(crate) async fn handle_metrics(hub: &Arc<Hub>, node_id: Uuid, metrics: &Node
             "load_1m": metrics.load_1m,
             "active_tcp_conns": metrics.active_tcp_conns,
             "active_udp_sessions": metrics.active_udp_sessions,
+            "nic_rx_bps":metrics.nic_rx_bps,
+            "nic_tx_bps":metrics.nic_tx_bps,
+            "fd_used":metrics.fd_used,
+            "fd_limit":metrics.fd_limit,
             "nic_rx_bytes_total": metrics.nic_rx_bytes_total,
             "nic_tx_bytes_total": metrics.nic_tx_bytes_total,
             "agent_version": metrics.agent_version,
@@ -155,6 +218,62 @@ pub(crate) async fn handle_metrics(hub: &Arc<Hub>, node_id: Uuid, metrics: &Node
         }),
     )
     .await;
+    if !metrics.rule_rates.is_empty() {
+        publish_rates(hub, node_id, metrics).await;
+    }
+}
+
+async fn publish_rates(hub: &Hub, node: Uuid, sample: &NodeMetrics) {
+    use std::collections::HashSet;
+    const MAX_ROWS: usize = 1024;
+    if sample.rule_rates.len() > MAX_ROWS {
+        return;
+    }
+    let permitted: HashSet<Uuid> = {
+        let Some(sent) = hub.sent.get(&node) else {
+            return;
+        };
+        if sent.snapshot.config_version != sample.config_version {
+            return;
+        }
+        sent.snapshot
+            .rules
+            .iter()
+            .filter_map(|r| r.rule_id.parse().ok())
+            .collect()
+    };
+    let mut seen = HashSet::new();
+    let rows: Vec<_> = sample
+        .rule_rates
+        .iter()
+        .filter_map(|row| {
+            let id = row.rule_id.parse::<Uuid>().ok()?;
+            (permitted.contains(&id) && seen.insert(id)).then_some((id, row))
+        })
+        .collect();
+    // Never accept tenant identity from a reporting agent. Early tenant
+    // filtering prevents a DB lookup per unrelated SSE subscriber.
+    let ids: Vec<_> = rows.iter().map(|(id, _)| *id).collect();
+    let Ok(owners) = hub.snapshots.rate_owners(&ids).await else {
+        return;
+    };
+    for (route_id, row) in rows {
+        let Some(owner) = owners.get(&route_id) else {
+            continue;
+        };
+        publish(
+            hub,
+            "route.rate",
+            Some(node),
+            serde_json::json!({
+                "node_id": node, "route_id": route_id, "workspace_id": owner,
+                "version": sample.config_version, "raw_in_bps": row.raw_in_bps,
+                "raw_out_bps": row.raw_out_bps, "active_tcp": row.active_tcp,
+                "active_udp": row.active_udp, "collected_at_unix": sample.collected_at_unix
+            }),
+        )
+        .await;
+    }
 }
 
 pub(crate) fn handle_heartbeat(
@@ -163,6 +282,12 @@ pub(crate) fn handle_heartbeat(
     outbound: &mpsc::Sender<ControlEnvelope>,
     heartbeat: &Heartbeat,
 ) -> bool {
+    let Some(slot) = hub
+        .slot(node_id)
+        .filter(|slot| slot.tx.same_channel(outbound))
+    else {
+        return false;
+    };
     if hub.session_extension.get().is_some() {
         let mut ack = make_envelope(
             Payload::Heartbeat(Heartbeat {
@@ -177,17 +302,52 @@ pub(crate) fn handle_heartbeat(
             return false;
         }
     }
-    // last-seen is touched by the read loop. Version sanity here is
-    // deliberately shallow (config truth arrives via ResumeCheck):
-    // a stale heartbeat CRL version triggers the same catch-up push
-    // as resume.
-    if let Ok((current, update)) = hub.crl.current()
-        && heartbeat.crl_version < current
+    sync_crl(
+        hub,
+        node_id,
+        &slot,
+        heartbeat.crl_version,
+        heartbeat.refresh_crl,
+    )
+}
+
+/// Retry a requested refresh only until a signed list is available.
+/// Never offer a lower version, including on a replacement panel.
+pub(super) fn sync_crl(
+    hub: &Hub,
+    node_id: Uuid,
+    slot: &Slot,
+    reported: u64,
+    refresh: bool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+
+    if !refresh
+        && !slot.crl_seed_pending.load(Ordering::Relaxed)
+        && hub
+            .crl
+            .version_hint()
+            .is_some_and(|version| reported >= version)
     {
+        return true;
+    }
+    let (current, update) = match hub.crl.current() {
+        Ok(crl) => crl,
+        Err(error) => {
+            if refresh {
+                tracing::warn!(%node_id, %error, "CRL source unavailable during refresh");
+                slot.crl_seed_pending.store(true, Ordering::Relaxed);
+            }
+            return true;
+        }
+    };
+    // A queue failure closes this session. The next one negotiates its own seed.
+    let pending = slot.crl_seed_pending.swap(false, Ordering::Relaxed);
+    if reported < current || ((refresh || pending) && reported == current) {
         return queue(
             hub,
             Some(node_id),
-            outbound,
+            &slot.tx,
             make_envelope(Payload::CrlUpdate(update), "", ""),
         );
     }
@@ -202,14 +362,19 @@ pub(crate) async fn handle_diag_progress(
 ) -> bool {
     // Pending waiter gets the full proto event (all segments);
     // only the web projection below is capped (see web.rs).
-    let (_, viewer) = hub.pending.deliver_bound(
+    let (delivered, viewer) = hub.pending.deliver_bound(
         node_id,
         envelope,
         &event.task_id,
         Some(event.seq),
         Some(ReplyKind::Progress),
     );
-    let projection = project_diag_progress(event);
+    // Agent-local segments and periodic sweeps have an internal waiter.
+    // Only their correlated parent may publish user-visible events.
+    if delivered && viewer.is_none() {
+        return true;
+    }
+    let projection = project_diag_progress(event, hub.snapshots.path_limit());
     let Ok(mut payload) = serde_json::to_value(&projection) else {
         tracing::warn!(task_id = %event.task_id, "diag progress projection failed");
         return true;

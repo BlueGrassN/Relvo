@@ -3,18 +3,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use relvo_transport::frame::{
-    DEFAULT_HOP_TTL, FLAG_HAS_GRANT, FLAG_REVERSE_DIR, FrameCmd, FrameError, GrantAuth,
-    MAX_GRANT_PROOF_LEN, MAX_REMAINING_HOPS, MAX_TARGET_LEN, MAX_UDP_DGRAM_LEN, NextHopSpec,
-    RvFrameHeader, read_header, read_udp_dgram, write_header, write_udp_dgram,
+    DEFAULT_HOP_TTL, FLAG_HAS_GRANT, FLAG_PROXY_PROTO, FLAG_REVERSE_DIR, FrameCmd, FrameError,
+    GrantAuth, MAX_GRANT_PROOF_LEN, MAX_TARGET_LEN, MAX_UDP_DGRAM_LEN, RvFrameHeader, read_header,
+    read_udp_dgram, write_header, write_udp_dgram,
 };
 use tokio::io::{AsyncWrite, AsyncWriteExt, duplex};
 use uuid::Uuid;
 
-const UDP_GRANT_WIRE: &[u8] = b"\
-\x52\x56\x01\x05\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x01\
-\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x11\x01\x00\x03\x61\x3a\x31\x00\x03\x63\x3a\x33\
-\x00\x03\x62\x3a\x32\
-\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x00\x02\xde\xad";
+const UDP_GRANT_WIRE: &[u8] = b"\x52\x56\x02\x05\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x62\x3a\x32\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x22\x00\x02\xde\xad";
 
 fn tcp_header() -> RvFrameHeader {
     RvFrameHeader {
@@ -22,18 +18,9 @@ fn tcp_header() -> RvFrameHeader {
         hop_ttl: DEFAULT_HOP_TTL,
         rule_id: Uuid::from_bytes([0x48; 16]),
         cmd: FrameCmd::TcpConnect,
-        remaining_hops: vec![],
+        plan: None,
         target: "ExAmPlE.invalid:443".into(),
         grant: None,
-    }
-}
-
-fn hop(id: u8, scheme_code: u8) -> NextHopSpec {
-    NextHopSpec {
-        next_node_id: Uuid::from_bytes([id; 16]),
-        scheme_code,
-        endpoint: "relay.invalid:443".into(),
-        via_endpoint: None,
     }
 }
 
@@ -58,8 +45,7 @@ fn assert_unexpected_eof<T: std::fmt::Debug>(result: &Result<T, FrameError>) {
 
 #[tokio::test]
 async fn test_roundtrip_single_hop_tcp_without_grant() {
-    let mut header = tcp_header();
-    header.remaining_hops.push(hop(1, 1));
+    let header = tcp_header();
     let (mut writer, mut reader) = duplex(1);
     let expected = &header;
     let (encoded, decoded) = tokio::join!(
@@ -71,51 +57,17 @@ async fn test_roundtrip_single_hop_tcp_without_grant() {
 }
 
 #[tokio::test]
-async fn test_roundtrip_three_hops_with_via_endpoint() {
-    const FIXTURE_SCHEME_OFFSET: usize = 23 + 16;
-
-    let mut header = tcp_header();
-    header.flags = FLAG_REVERSE_DIR;
-    header.remaining_hops = vec![hop(1, 2), hop(2, 3), hop(3, 0xff)];
-    header.remaining_hops[1].via_endpoint = Some("[2001:db8::1]:8443".into());
-    let mut wire = encode(&header).await.unwrap();
-    wire.extend_from_slice(b"first payload");
-    let mut input = wire.as_slice();
-    assert_eq!(read_header(&mut input).await.unwrap(), header);
+async fn reverse_request_uses_the_same_header_and_preserves_payload() {
+    let frame = RvFrameHeader {
+        flags: FLAG_REVERSE_DIR,
+        target: "e".repeat(MAX_TARGET_LEN),
+        ..tcp_header()
+    };
+    let mut bytes = encode(&frame).await.unwrap();
+    bytes.extend_from_slice(b"first payload");
+    let mut input = bytes.as_slice();
+    assert_eq!(read_header(&mut input).await.unwrap(), frame);
     assert_eq!(input, b"first payload");
-
-    // The wire limit is independent of the Community rule limit.
-    header.remaining_hops.resize(MAX_REMAINING_HOPS, hop(4, 4));
-    header.remaining_hops[0].endpoint = "e".repeat(MAX_TARGET_LEN);
-    header.remaining_hops[0].via_endpoint = Some("v".repeat(MAX_TARGET_LEN));
-    header.target = "é".repeat(MAX_TARGET_LEN / 2);
-    let wire = encode(&header).await.unwrap();
-    assert_eq!(read_header(&mut wire.as_slice()).await.unwrap(), header);
-
-    for code in [0x01, 0x04, 0x10, 0xff] {
-        header.remaining_hops.last_mut().unwrap().scheme_code = code;
-        let wire = encode(&header).await.unwrap();
-        assert_eq!(read_header(&mut wire.as_slice()).await.unwrap(), header);
-    }
-
-    for code in std::iter::once(0x00).chain(0x05..=0x0f) {
-        header.remaining_hops.last_mut().unwrap().scheme_code = code;
-        let mut output = Vec::new();
-        let encoded = write_header(&mut output, &header).await;
-
-        let mut wire = UDP_GRANT_WIRE.to_vec();
-        wire[FIXTURE_SCHEME_OFFSET] = code;
-        let mut input = wire.as_slice();
-        let decoded = read_header(&mut input).await;
-
-        assert!(
-            matches!(&encoded, Err(FrameError::InvalidSchemeCode(n)) if *n == code)
-                && matches!(&decoded, Err(FrameError::InvalidSchemeCode(n)) if *n == code),
-            "scheme {code:#04x}: encode {encoded:?}, decode {decoded:?}"
-        );
-        assert_eq!(output.as_slice(), b"");
-        assert_eq!(input, &wire[FIXTURE_SCHEME_OFFSET + 1..]);
-    }
 }
 
 #[tokio::test]
@@ -125,12 +77,7 @@ async fn test_roundtrip_udp_with_grant_proof_and_flags() {
         hop_ttl: 8,
         rule_id: Uuid::nil(),
         cmd: FrameCmd::UdpStream,
-        remaining_hops: vec![NextHopSpec {
-            next_node_id: Uuid::from_bytes([0x11; 16]),
-            scheme_code: 0x01,
-            endpoint: "a:1".into(),
-            via_endpoint: Some("c:3".into()),
-        }],
+        plan: None,
         target: "b:2".into(),
         grant: Some(GrantAuth {
             grant_id: Uuid::from_bytes([0x22; 16]),
@@ -178,8 +125,8 @@ async fn test_reject_bad_magic_and_version() {
         Err(FrameError::InvalidMagic([0, b'V']))
     ));
     assert!(matches!(
-        decode_with_byte(2, 2).await,
-        Err(FrameError::UnsupportedVersion(2))
+        decode_with_byte(2, 1).await,
+        Err(FrameError::UnsupportedVersion(1))
     ));
     assert!(matches!(
         decode_with_byte(21, 0xfe).await,
@@ -188,7 +135,7 @@ async fn test_reject_bad_magic_and_version() {
 }
 
 #[tokio::test]
-async fn test_reject_reserved_flags_and_too_many_hops() {
+async fn test_reject_reserved_flags() {
     let mut header = tcp_header();
     for bit in 3..8 {
         header.flags = 1 << bit;
@@ -199,16 +146,6 @@ async fn test_reject_reserved_flags_and_too_many_hops() {
             matches!(decode_with_byte(3, header.flags).await, Err(FrameError::InvalidFlags(flags)) if flags == header.flags)
         );
     }
-    header.flags = 0;
-    header.remaining_hops = vec![hop(1, 1); 8];
-    assert!(matches!(
-        encode(&header).await,
-        Err(FrameError::TooManyHops(8))
-    ));
-    assert!(matches!(
-        decode_with_byte(22, 8).await,
-        Err(FrameError::TooManyHops(8))
-    ));
 }
 
 #[tokio::test]
@@ -234,43 +171,17 @@ async fn test_reject_oversized_target_proof_and_invalid_utf8() {
         Err(FrameError::InvalidAddrLen(513))
     ));
 
-    for offset in [40, 45, 50] {
-        let mut wire = UDP_GRANT_WIRE[..offset].to_vec();
-        wire.extend_from_slice(&[2, 1]);
-        assert!(matches!(
-            read_header(&mut wire.as_slice()).await,
-            Err(FrameError::InvalidAddrLen(513))
-        ));
-        assert!(matches!(
-            decode_with_byte(offset + 2, 0xff).await,
-            Err(FrameError::InvalidAddrUtf8)
-        ));
-    }
-
-    header.target = "b:2".into();
-    header.remaining_hops = vec![hop(1, 1)];
-    header.remaining_hops[0].endpoint.clear();
+    let mut wire = UDP_GRANT_WIRE[..38].to_vec();
+    wire.extend_from_slice(&[2, 1]);
     assert!(matches!(
-        encode(&header).await,
-        Err(FrameError::InvalidAddrLen(0))
-    ));
-    assert!(matches!(
-        decode_with_byte(41, 0).await,
-        Err(FrameError::InvalidAddrLen(0))
-    ));
-    header.remaining_hops[0].endpoint = "e".repeat(513);
-    assert!(matches!(
-        encode(&header).await,
+        read_header(&mut wire.as_slice()).await,
         Err(FrameError::InvalidAddrLen(513))
     ));
-    header.remaining_hops[0].endpoint = "a:1".into();
-    header.remaining_hops[0].via_endpoint = Some("v".repeat(513));
     assert!(matches!(
-        encode(&header).await,
-        Err(FrameError::InvalidAddrLen(513))
+        decode_with_byte(40, 0xff).await,
+        Err(FrameError::InvalidAddrUtf8)
     ));
-    header.remaining_hops[0].via_endpoint = None;
-
+    header.target = "a".repeat(MAX_TARGET_LEN);
     header.flags = FLAG_HAS_GRANT;
     assert!(matches!(
         encode(&header).await,
@@ -298,7 +209,7 @@ async fn test_reject_oversized_target_proof_and_invalid_utf8() {
         assert!(
             matches!(encode(&header).await, Err(FrameError::InvalidGrantProofLen(n)) if n == usize::from(len))
         );
-        let mut wire = UDP_GRANT_WIRE[..71].to_vec();
+        let mut wire = UDP_GRANT_WIRE[..59].to_vec();
         wire.extend_from_slice(&len.to_be_bytes());
         assert!(
             matches!(read_header(&mut wire.as_slice()).await, Err(FrameError::InvalidGrantProofLen(n)) if n == usize::from(len))
@@ -392,4 +303,125 @@ async fn test_write_udp_dgram_single_write() {
     write_udp_dgram(&mut writer, b"").await.unwrap();
     assert_eq!(writer.writes, 2);
     assert_eq!(&writer.wire[5..], b"\x00\x00");
+}
+
+#[tokio::test]
+async fn local_plan_has_constant_size_and_preserves_payload() {
+    for cmd in [FrameCmd::TcpConnect, FrameCmd::UdpMux] {
+        for hop_ttl in [1, 3, 4, 8, 9, u8::MAX] {
+            let frame = RvFrameHeader {
+                cmd,
+                hop_ttl,
+                plan: Some([7; 16]),
+                ..tcp_header()
+            };
+            let mut bytes = encode(&frame).await.unwrap();
+            assert_eq!(&bytes[..4], b"RV\x02\x00");
+            assert_eq!(&bytes[22..38], &[7; 16]);
+            assert_eq!(bytes.len(), 40 + frame.target.len());
+            for end in 0..bytes.len() {
+                assert_unexpected_eof(&read_header(&mut &bytes[..end]).await);
+            }
+            bytes.extend_from_slice(b"body");
+            let mut input = bytes.as_slice();
+            assert_eq!(read_header(&mut input).await.unwrap(), frame);
+            assert_eq!(input, b"body");
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_plan_preserves_proxy_flag_and_first_application_byte() {
+    for cmd in [FrameCmd::TcpConnect, FrameCmd::UdpMux] {
+        let frame = RvFrameHeader {
+            cmd,
+            flags: FLAG_PROXY_PROTO,
+            plan: Some([7; 16]),
+            ..tcp_header()
+        };
+        let mut wire = encode(&frame).await.unwrap();
+        assert_eq!(wire[3], FLAG_PROXY_PROTO);
+        wire.extend_from_slice(b"body");
+        let mut input = wire.as_slice();
+        assert_eq!(read_header(&mut input).await.unwrap(), frame);
+        assert_eq!(input, b"body");
+    }
+}
+
+#[tokio::test]
+async fn local_plan_rejects_flags_unsupported_commands_and_empty_identifiers() {
+    let frame = RvFrameHeader {
+        plan: Some([7; 16]),
+        ..tcp_header()
+    };
+    let valid = encode(&frame).await.unwrap();
+    for (offset, byte) in [
+        (3, FLAG_REVERSE_DIR),
+        (3, FLAG_HAS_GRANT),
+        (3, FLAG_PROXY_PROTO | FLAG_REVERSE_DIR),
+        (3, FLAG_PROXY_PROTO | FLAG_HAS_GRANT),
+        (21, FrameCmd::UdpStream as u8),
+        (21, FrameCmd::DiagEcho as u8),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[offset] = byte;
+        assert!(matches!(
+            read_header(&mut invalid.as_slice()).await,
+            Err(FrameError::InvalidRouteStage)
+        ));
+    }
+    let mut out = vec![];
+    for bad in [
+        RvFrameHeader {
+            flags: FLAG_PROXY_PROTO | FLAG_REVERSE_DIR,
+            ..frame.clone()
+        },
+        RvFrameHeader {
+            plan: Some([0; 16]),
+            ..frame.clone()
+        },
+        RvFrameHeader {
+            flags: FLAG_HAS_GRANT,
+            ..frame.clone()
+        },
+        RvFrameHeader {
+            cmd: FrameCmd::DiagThroughput,
+            ..frame
+        },
+    ] {
+        assert!(matches!(
+            write_header(&mut out, &bad).await,
+            Err(FrameError::InvalidRouteStage)
+        ));
+    }
+    assert_eq!(out, [] as [u8; 0]);
+}
+
+#[tokio::test]
+async fn scoped_header_is_limited_to_the_first_tcp_edge() {
+    let frame = RvFrameHeader {
+        plan: Some([7; 16]),
+        flags: FLAG_HAS_GRANT,
+        hop_ttl: 2,
+        grant: Some(GrantAuth {
+            grant_id: Uuid::new_v4(),
+            proof: vec![5; 32],
+        }),
+        ..tcp_header()
+    };
+    let wire = encode(&frame).await.unwrap();
+    assert_eq!(read_header(&mut wire.as_slice()).await.unwrap(), frame);
+    for (offset, byte) in [
+        (3, FLAG_HAS_GRANT | FLAG_REVERSE_DIR),
+        (4, 1),
+        (4, 3),
+        (21, FrameCmd::UdpMux as u8),
+    ] {
+        let mut bad = wire.clone();
+        bad[offset] = byte;
+        assert!(matches!(
+            read_header(&mut bad.as_slice()).await,
+            Err(FrameError::InvalidRouteStage)
+        ));
+    }
 }

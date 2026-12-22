@@ -285,13 +285,11 @@ fn port_grammar_vectors() {
 }
 
 #[tokio::test]
-async fn node_create_defaults_origin_override_and_list() {
+async fn node_create_defaults_server_assigned_origin_and_list() {
     let (state, path) = migrated_state().await;
     let svc = NodeService::from_state(&state);
 
     let req = node_req(json!({
-        "origin": "peer",
-        "peer_grant_id": Uuid::new_v4().to_string(),
         "port_pool_spec": "20050-20099,20000-20060",
         "public_addrs": ["Edge.Example.COM."],
         "billing_reset_day": 5,
@@ -745,6 +743,22 @@ async fn group_validation_delete_and_group_pool_intersection() {
         assert_eq!(err.code, expected, "overrides: {overrides}");
     }
 
+    let free = groups
+        .create_group(group_req(
+            json!({"name":"explicit-free","multiplier_bps":0,"confirm_free_rate":true}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(free.multiplier_bps, 0);
+    let unchanged = groups
+        .update_group(
+            free.id,
+            serde_json::from_value(json!({"name":"free-updated"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged.multiplier_bps, 0);
+    groups.delete_group(free.id).await.unwrap();
     let a = nodes
         .create_node(node_req(
             json!({"name": "ga", "port_pool_spec": "20000-20099", "reserved_ports": "20010"}),
@@ -1167,6 +1181,12 @@ async fn routes_oneshot_nodes_groups_and_auth() {
     let denied_app = nodes::router()
         .with_state(deny_state)
         .layer(Extension(subject()));
+    let rates_url = format!("/api/v1/nodes/{node_id}/user-rates/{}", Uuid::new_v4());
+    let limits = json!({"upload_bps":8, "download_bps":16});
+    for (verb, body) in [("GET", None), ("PUT", Some(limits))] {
+        let (status, _) = oneshot_json(denied_app.clone(), verb, &rates_url, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
     let (status, body) =
         oneshot_json(denied_app, "GET", &format!("/api/v1/nodes/{node_id}"), None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -1212,5 +1232,58 @@ async fn reaudit_node_null_should_clear_monthly_limit() {
     }
     drop(svc);
     drop(state);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn group_sources_validate_cas_and_update_node_generation_together() {
+    use relvo_panel_core::services::node_group::sources::GroupSources;
+    let (state, path) = migrated_state().await;
+    let nodes = NodeService::from_state(&state);
+    let groups = NodeGroupService::from_state(&state);
+    let node = nodes
+        .create_node(node_req(json!({"name":"source"})))
+        .await
+        .unwrap();
+    let group = groups.create_group(group_req(json!({}))).await.unwrap().id;
+    groups
+        .add_member(group, member(group, node.id))
+        .await
+        .unwrap();
+    assert!(groups.sources(group).await.unwrap().revision.is_none());
+    let policy = GroupSources {
+        allow: vec!["::ffff:192.0.2.9/120".into()],
+        deny: vec!["192.0.2.45".into()],
+        revision: None,
+    };
+    let updated = groups.set_sources(group, policy.clone()).await.unwrap();
+    assert_eq!(updated.allow, ["192.0.2.0/24"]);
+    assert_eq!(groups.sources(group).await.unwrap().deny, ["192.0.2.45/32"]);
+    assert_eq!(nodes.get_node(node.id).await.unwrap().config_version, 2);
+    assert_eq!(
+        groups.set_sources(group, policy).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    let mut bad = updated.clone();
+    bad.allow.push("invalid".into());
+    assert_eq!(
+        groups.set_sources(group, bad).await.unwrap_err().code,
+        ErrorCode::BadRequest
+    );
+    assert_eq!(nodes.get_node(node.id).await.unwrap().config_version, 2);
+    let cleared = groups
+        .set_sources(
+            group,
+            GroupSources {
+                revision: updated.revision,
+                ..GroupSources::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_ne!(cleared.revision, updated.revision);
+    assert_eq!(groups.sources(group).await.unwrap().allow.len(), 0);
+    assert_eq!(nodes.get_node(node.id).await.unwrap().config_version, 3);
+    state.db.close().await.unwrap();
     cleanup(&path);
 }

@@ -75,7 +75,7 @@ async fn required_token_must_exist_before_replay_recording_or_download() {
 }
 
 #[test]
-#[ignore = "requires the forwarded task from scripts/test-release.py --check-managed-upgrade"]
+#[ignore = "requires a forwarded task in RELVO_UPGRADE_FIXTURE_DIR"]
 fn accepts_offline_release_fixture() {
     let dir = PathBuf::from(std::env::var_os("RELVO_UPGRADE_FIXTURE_DIR").unwrap());
     let task =

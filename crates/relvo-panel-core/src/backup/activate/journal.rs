@@ -1,5 +1,4 @@
-//! Private, bounded switch journal. The v1 backup and pending marker stay
-//! unchanged. Keep the last installed receipt until the next restore: no
+//! Private, bounded switch journal. Keep the last installed receipt until the next restore: no
 //! crash window ever deletes the only evidence of the preceding transition.
 use super::super::{PendingRestore, atomic, internal, read_bounded_sync};
 use super::files::{Image, disjoint, regular, sync_dir};
@@ -20,6 +19,7 @@ pub(super) enum Phase {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Switch {
     pub id: Uuid,
     pub marker: PendingRestore,
@@ -34,8 +34,9 @@ impl Switch {
         if !regular(&path)? {
             return Ok(None);
         }
-        let j = serde_json::from_slice(&read_bounded_sync(&path, 128 * 1024)?)
+        let j: Self = serde_json::from_slice(&read_bounded_sync(&path, 128 * 1024)?)
             .map_err(|_| internal("unreadable restore switch journal"))?;
+        j.marker.validate_identity()?;
         Ok(Some(j))
     }
     pub(super) async fn begin_or_resume(

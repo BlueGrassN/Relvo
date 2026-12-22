@@ -634,7 +634,7 @@ mod inline_tests {
         // registration (disconnect race), entry must be rolled back.
         let (tx, rx) = mpsc::channel::<ControlEnvelope>(1);
         drop(rx);
-        let _close_rx = hub.open_slot(node_id, tx);
+        let _close_rx = hub.open_slot(node_id, tx, uuid::Uuid::new_v4());
         let err = hub
             .dispatch_with_pending(
                 node_id,
@@ -653,7 +653,7 @@ mod inline_tests {
         let hub = test_hub(Duration::from_secs(60));
         let node_id = Uuid::new_v4();
         let (tx, mut rx) = mpsc::channel::<ControlEnvelope>(8);
-        let _close_rx = hub.open_slot(node_id, tx);
+        let _close_rx = hub.open_slot(node_id, tx, uuid::Uuid::new_v4());
         // Fake agent: answers each payload-28 with latency_ms = port,
         // after a delay so both probes are in flight together.
         let agent_hub = hub.clone();

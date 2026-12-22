@@ -158,6 +158,7 @@ async fn seed_group(db: &DatabaseConnection, id: Uuid, name: &str, role: &str) {
         multiplier_bps: Set(10_000),
         overhead_factor_bps: Set(10_000),
         allow_private_targets: Set(false),
+        source_policy: Set(None),
     }
     .insert(db)
     .await
@@ -269,6 +270,7 @@ async fn seed_policy_and_grant(
         workspace_id: Set(ws),
         policy_id: Set(policy_id),
         total_bytes: Set(1_000_000),
+        read_only: Set(false),
         used_bytes: Set(0),
         reset_at: Set(None),
         expires_at: Set(grant_expires),
@@ -535,7 +537,8 @@ async fn invalid_stored_hops_never_become_a_direct_route_on_read_or_edit() {
         json!([hop(0, Uuid::nil(), "egress.example:9002")]),
         json!([hop(1, w.node_egress, "egress.example:9002")]),
         json!([{"node_id":w.node_egress,"hop_index":0,"scheme":"raw","endpoint":"egress.example:9002"}]),
-        json!([{"node_id":w.node_egress,"hop_index":0,"scheme":"cdn_wss","endpoint":"egress.example:9002"}]),
+        json!([{"node_id":w.node_egress,"hop_index":0,"scheme":"invalid!","endpoint":"egress.example:9002"}]),
+        json!([{"node_id":w.node_egress,"hop_index":0,"scheme":"cdn_wss","endpoint":"egress.example:9002/a#b"}]),
     ] {
         route::ActiveModel {
             id: Set(created.id),
@@ -674,12 +677,14 @@ async fn incompatible_udp_tunnel_writes_fail_without_changing_direct_routes() {
     let held = node_version(&w.db, w.node_egress).await;
     let mut events = w.state.event_bus.subscribe();
     for (proto, port) in [(Protocol::Udp, "18100"), (Protocol::TcpUdp, "18101")] {
-        let route_hops = vec![hop(0, w.node_egress, "egress.example:9002")];
+        // UDP requires contiguous hop indices starting at zero. A combined
+        // TCP/UDP rule cannot use a tunnel even with a well-formed hop.
+        let first = u32::from(proto == Protocol::Udp);
+        let route_hops = vec![hop(first, w.node_egress, "egress.example:9002")];
         let mut req = make_req(w.ws, w.group_in, port);
         req.protocol = proto;
         if proto == Protocol::Udp {
-            req.outbound_proxy_protocol =
-                relvo_panel_core::dto::enums::OutboundProxyProto::UdpDgram;
+            req.outbound_proxy_protocol = relvo_panel_core::dto::enums::OutboundProxyProto::V2;
         }
         req.hops.clone_from(&route_hops);
         let denied = svc.create(&req, None).await.unwrap_err();
@@ -1070,20 +1075,16 @@ async fn proxy_protocol_must_match_transport_and_have_trusted_sources() {
     let w = setup(PolicySpec::default()).await;
     let svc = w.routes();
     let mut req = make_req(w.ws, w.group_in, "18110");
-    for (protocol, outbound) in [
-        (Protocol::Udp, OutboundProxyProto::TcpStream),
-        (Protocol::Tcp, OutboundProxyProto::UdpDgram),
-        (Protocol::TcpUdp, OutboundProxyProto::UdpDgram),
-    ] {
+    req.outbound_proxy_protocol = OutboundProxyProto::V1;
+    for protocol in [Protocol::Udp, Protocol::TcpUdp] {
         req.protocol = protocol;
-        req.outbound_proxy_protocol = outbound;
         assert_eq!(
             svc.create(&req, None).await.unwrap_err().code,
             ErrorCode::ValidationFailed
         );
     }
     req.outbound_proxy_protocol = OutboundProxyProto::Off;
-    req.inbound_proxy_protocol = ProxyProtoMode::V1Only;
+    req.inbound_proxy_protocol = ProxyProtoMode::V1;
     req.trusted_proxies = vec!["192.0.2.1/32".into()];
     for protocol in [Protocol::Udp, Protocol::TcpUdp] {
         req.protocol = protocol;
@@ -1094,8 +1095,8 @@ async fn proxy_protocol_must_match_transport_and_have_trusted_sources() {
     }
     req.trusted_proxies.clear();
     req.protocol = Protocol::Tcp;
-    req.outbound_proxy_protocol = OutboundProxyProto::TcpStream;
-    req.inbound_proxy_protocol = ProxyProtoMode::V2Only;
+    req.outbound_proxy_protocol = OutboundProxyProto::V1;
+    req.inbound_proxy_protocol = ProxyProtoMode::V2;
     assert_eq!(
         svc.create(&req, None).await.unwrap_err().code,
         ErrorCode::ValidationFailed
@@ -1107,6 +1108,15 @@ async fn proxy_protocol_must_match_transport_and_have_trusted_sources() {
     ];
     let saved = svc.create(&req, None).await.unwrap();
     assert_eq!(saved.trusted_proxies, ["192.0.2.1/32", "2001:db8::1/128"]);
+    assert_eq!(saved.outbound_proxy_protocol, OutboundProxyProto::V1);
+    assert_eq!(saved.inbound_proxy_protocol, ProxyProtoMode::V2);
+    req.matcher_value = "18111".into();
+    req.protocol = Protocol::TcpUdp;
+    req.inbound_proxy_protocol = ProxyProtoMode::Auto;
+    req.outbound_proxy_protocol = OutboundProxyProto::V2;
+    let dual = svc.create(&req, None).await.unwrap();
+    assert_eq!(dual.protocol, Protocol::TcpUdp);
+    assert_eq!(dual.outbound_proxy_protocol, OutboundProxyProto::V2);
     w.close().await;
 }
 
@@ -1122,6 +1132,21 @@ async fn multiplier_zero_gate_and_ssrf_targets() {
         .expect_err("0x requires confirm");
     assert_eq!(code_of(&err), ErrorCode::ValidationFailed);
     assert!(err.params.contains_key("multiplier_override_bps"));
+    req.confirm_free_rate = true;
+    let free = svc
+        .create(&req, None)
+        .await
+        .expect("explicitly confirmed free traffic");
+    assert_eq!(free.multiplier_override_bps, Some(0));
+    let edit = RouteUpdateRequest {
+        multiplier_override_bps: Some(Some(0)),
+        ..Default::default()
+    };
+    assert_eq!(
+        svc.update(free.id, &edit, None).await.unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+    svc.delete(free.id, None).await.unwrap();
 
     let mut req = make_req(w.ws, w.group_in, "18100");
     req.multiplier_override_bps = Some(-1);
@@ -1591,12 +1616,12 @@ async fn pinned_node_membership_and_missing_refs() {
     let err = svc.create(&req, None).await.expect_err("missing group");
     assert_eq!(code_of(&err), ErrorCode::NotFound);
 
-    // external_ref lookup + duplicate scope.
+    // Import references survive a read by ID and remain unique in this workspace.
     let mut req = make_req(w.ws, w.group_in, "18100");
     req.external_ref = Some("ext-1".to_owned());
-    let created = svc.create(&req, None).await.expect("create by-ref");
-    let found = svc.get_by_ref(w.ws, "ext-1").await.expect("get_by_ref");
-    assert_eq!(found.id, created.id);
+    let created = svc.create(&req, None).await.expect("create with reference");
+    let found = svc.get(created.id).await.expect("get by ID");
+    assert_eq!(found.external_ref, req.external_ref);
     let mut dup = make_req(w.ws, w.group_in, "18101");
     dup.external_ref = Some("ext-1".to_owned());
     let err = svc.create(&dup, None).await.expect_err("dup external_ref");
@@ -1712,6 +1737,44 @@ async fn route_list_defaults_to_session_workspace_for_rows_and_total() {
 }
 
 #[tokio::test]
+async fn route_list_projects_current_public_hosts_without_changing_edit_revision() {
+    use relvo_panel_core::dto::envelope::PageQuery;
+    let w = setup(PolicySpec::default()).await;
+    let svc = w.routes();
+    let mut req = make_req(w.ws, w.group_in, "18228");
+    req.pinned_ingress_node_id = Some(w.node_in);
+    let saved = svc.create(&req, None).await.expect("pinned");
+    node::ActiveModel {
+        id: Set(w.node_in),
+        public_addrs: Set(json!(["203.0.113.100/32"])),
+        ..Default::default()
+    }
+    .update(&w.db)
+    .await
+    .expect("pin host");
+    for expected in ["203.0.113.100", "geo.example"] {
+        if expected == "geo.example" {
+            node_group::ActiveModel {
+                id: Set(w.group_in),
+                public_addrs: Set(Some(json!([expected]))),
+                ..Default::default()
+            }
+            .update(&w.db)
+            .await
+            .expect("group host");
+        }
+        let (rows, total) = svc
+            .list(Some(w.ws), &PageQuery::default())
+            .await
+            .expect("list");
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].ingress_public_addrs, [expected]);
+        assert_eq!(rows[0].config_revision, saved.config_revision);
+    }
+    w.close().await;
+}
+
+#[tokio::test]
 async fn route_list_search_matches_stored_values_within_session_workspace() {
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode};
@@ -1757,7 +1820,11 @@ async fn route_list_search_matches_stored_values_within_session_workspace() {
         ("18220-18224", 1, 1, Some((range.id, "18220-18224"))),
         ("18220", 1, 1, Some((range.id, "18220-18224"))),
         ("18224", 1, 1, Some((range.id, "18220-18224"))),
-        ("18222", 1, 0, None), // Search is textual, not numeric range membership.
+        ("18222", 1, 1, Some((range.id, "18220-18224"))),
+        ("18443", 1, 1, Some((sni.id, "svc.matcher.example"))),
+        ("1.1.1.1%3A443", 1, 3, Some((sni.id, "svc.matcher.example"))),
+        ("%25", 1, 0, None),
+        ("LIST-REF", 1, 1, Some((range.id, "18220-18224"))),
         (
             "matcher.example",
             1,
@@ -1944,6 +2011,8 @@ async fn loop_pinned_object_endpoint_and_unresolved() {
 
 #[tokio::test]
 async fn update_bumps_old_and_new_nodes_keeps_rows() {
+    use relvo_panel_core::entity::route_node_status as history;
+
     let w = setup(PolicySpec::default()).await;
     let svc = w.routes();
     let node_in2 = Uuid::new_v4();
@@ -1983,8 +2052,14 @@ async fn update_bumps_old_and_new_nodes_keeps_rows() {
     );
     let rows = svc.node_status(created.id).await.expect("status");
     let nodes: Vec<Uuid> = rows.iter().map(|r| r.node_id).collect();
-    assert!(nodes.contains(&w.node_in), "old row retained: {nodes:?}");
-    assert!(nodes.contains(&node_in2), "new row present: {nodes:?}");
+    assert_eq!(nodes, [node_in2]);
+    let old = history::Entity::find_by_id((created.id, w.node_in))
+        .one(&w.db)
+        .await
+        .unwrap()
+        .expect("retained delivery history");
+    assert_eq!(old.state, history::WITHDRAWN);
+    assert!(old.actual_listen_port.is_none());
     w.close().await;
 }
 
@@ -2233,6 +2308,9 @@ mod grant_shape;
 #[path = "route_crud/pagination.rs"]
 mod pagination;
 
+#[path = "route_crud/preview.rs"]
+mod preview;
+
 #[path = "route_crud/direct.rs"]
 mod direct;
 
@@ -2251,8 +2329,18 @@ mod udp_cutoff;
 #[path = "route_crud/quota_options.rs"]
 mod quota_options;
 
+#[path = "route_crud/automatic.rs"]
+mod automatic;
+#[path = "route_crud/group_ports.rs"]
+mod group_ports;
 #[path = "route_crud/ingress_ports.rs"]
 mod ingress_ports;
+#[path = "route_crud/listener_recheck.rs"]
+mod listener_recheck;
+#[path = "route_crud/lookup.rs"]
+mod lookup;
+#[path = "route_crud/snapshot_rows.rs"]
+mod snapshot_rows;
 
 #[path = "route_crud/import_ports.rs"]
 mod import_ports;
@@ -2414,4 +2502,182 @@ async fn reaudit_foreign_disabled_legacy_guard_does_not_break_healthy_preview() 
     w.close().await;
     let view = after.expect("unrelated disabled rule blocked the whole snapshot");
     assert_eq!(view.rules[0].rule_id, healthy.id.to_string());
+}
+
+async fn seed_search_member(db: &DatabaseConnection, workspace: Uuid) {
+    use relvo_panel_core::entity::{user, workspace_member};
+    let member_id = Uuid::new_v4();
+    user::ActiveModel {
+        id: Set(member_id),
+        email: Set("billing_unit@example.org".to_owned()),
+        role: Set("user".to_owned()),
+        password_hash: Set(String::new()),
+        tg_chat_id: Set(String::new()),
+        external_ref: Set(Some("uid-search".to_owned())),
+        metadata: Set(None),
+    }
+    .insert(db)
+    .await
+    .expect("user");
+    workspace_member::ActiveModel {
+        user_id: Set(member_id),
+        workspace_id: Set(workspace),
+    }
+    .insert(db)
+    .await
+    .expect("membership");
+}
+
+#[tokio::test]
+async fn route_list_user_search_is_privileged_and_combines_server_filters() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use relvo_panel_core::entity::route_node_status;
+    use relvo_panel_core::services::auth::{ROLE_SUPER_ADMIN, WebSessionAuthorizer};
+    use tower::ServiceExt as _;
+
+    let w = setup(PolicySpec::default()).await;
+    let other = Uuid::new_v4();
+    seed_workspace(&w.db, other, "off-scope").await;
+    seed_search_member(&w.db, w.ws).await;
+    let service = w.routes();
+    let mut rules = Vec::new();
+    for (ws, port) in [
+        (w.ws, "18310"),
+        (w.ws, "18311"),
+        (w.ws, "18312"),
+        (other, "18313"),
+    ] {
+        let mut req = make_req(ws, w.group_in, port);
+        req.sort_order = port.parse().expect("numeric");
+        req.tags = vec![format!("Edge_{port}")];
+        rules.push(service.create(&req, None).await.expect("create"));
+    }
+    service
+        .suspend(rules[2].id, None)
+        .await
+        .expect("suspend third rule");
+    route_node_status::ActiveModel {
+        route_id: Set(rules[1].id),
+        node_id: Set(w.node_in),
+        state: Set("synced".to_owned()),
+        last_error: Set(String::new()),
+        reported_version: Set(1),
+        applied_version: Set(1),
+        actual_listen_port: Set(Some(18401)),
+        updated_at: Set(chrono::Utc::now()),
+    }
+    .update(&w.db)
+    .await
+    .expect("actual port");
+    let mut state = w.state.clone();
+    state.authorizer = Arc::new(WebSessionAuthorizer);
+    let app = relvo_panel_core::routes::routes::router().with_state(state);
+    for (admin, query, total, first) in [
+        (
+            true,
+            "q=billing_unit&protocol=tcp&lifecycle_state=active&page=2",
+            2,
+            Some(1),
+        ),
+        (true, "q=uid-search&lifecycle_state=suspended", 1, Some(2)),
+        (true, "q=uid-search&protocol=udp", 0, None),
+        (true, "q=billingXunit", 0, None),
+        (false, "q=billing_unit", 0, None),
+        (false, "q=uid-search", 0, None),
+        (false, "q=18401", 1, Some(1)),
+        (false, "q=edge_18311", 1, Some(1)),
+        (false, "q=edge_18313", 0, None),
+        (false, "q=edgeX18311", 0, None),
+        (false, "q=18313", 0, None),
+    ] {
+        let mut actor = subject();
+        if admin {
+            actor.role = ROLE_SUPER_ADMIN.to_owned();
+        } else {
+            actor.tenant_id = Some(w.ws);
+        }
+        let response = app
+            .clone()
+            .layer(axum::Extension(actor))
+            .oneshot(
+                Request::get(format!("/api/v1/routes?per_page=1&{query}"))
+                    .body(Body::empty())
+                    .expect("GET"),
+            )
+            .await
+            .expect("list");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 32 * 1024)
+            .await
+            .expect("body");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let data: Value = serde_json::from_slice(&bytes).expect("page");
+        assert_eq!(data["data"]["total"], total, "{query}");
+        assert_eq!(
+            data["data"]["items"][0]["id"],
+            first.map_or(Value::Null, |i: usize| json!(rules[i].id)),
+            "{query}"
+        );
+    }
+    w.close().await;
+}
+
+#[tokio::test]
+async fn extension_pause_survives_manual_actions_deadline_and_traffic_resets() {
+    use relvo_panel_core::entity::route;
+    use sea_orm::IntoActiveModel;
+    let w = setup(PolicySpec::default()).await;
+    let svc = w.routes();
+    let created = svc
+        .create(&make_req(w.ws, w.group_in, "18101"), None)
+        .await
+        .unwrap();
+    let id = created.id;
+    let mut record = route::Entity::find_by_id(id)
+        .one(&w.db)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_active_model();
+    let locked = RouteLifecycleState::SuspendedExtension;
+    record.lifecycle_state = Set(locked);
+    record.update(&w.db).await.unwrap();
+    assert_eq!(svc.suspend(id, None).await.unwrap().lifecycle_state, locked);
+    assert_eq!(
+        code_of(&svc.resume(id, None).await.unwrap_err()),
+        ErrorCode::Conflict
+    );
+    let extension = RouteExtendRequest {
+        extend_days: Some(30),
+        expires_at: None,
+    };
+    assert_eq!(
+        svc.extend(id, &extension, None)
+            .await
+            .unwrap()
+            .lifecycle_state,
+        locked
+    );
+    let reset = TrafficAdjustRequest {
+        delta_bytes: None,
+        reset_used: Some(true),
+    };
+    assert_eq!(
+        svc.adjust_traffic(id, &reset, None)
+            .await
+            .unwrap()
+            .lifecycle_state,
+        locked
+    );
+    assert_eq!(
+        code_of(&svc.resume(id, None).await.unwrap_err()),
+        ErrorCode::Conflict
+    );
+    w.close().await;
 }

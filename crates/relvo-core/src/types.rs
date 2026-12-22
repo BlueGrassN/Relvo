@@ -73,6 +73,27 @@ pub struct ResolvedHop {
     pub pro_extensions: HashMap<String, Bytes>,
 }
 
+impl ResolvedHop {
+    pub(crate) fn selects_stage(&self) -> bool {
+        self.pro_extensions
+            .keys()
+            .any(|key| relvo_proto::stage::is_policy(key))
+    }
+
+    pub(crate) fn valid_stage_metadata(&self) -> bool {
+        self.pro_extensions
+            .contains_key(relvo_proto::stage::CAPABILITY)
+            && (self.pro_extensions.len() == 1
+                || (self.grant.is_none()
+                    && self.pro_extensions.len() == 2
+                    && self.pro_extensions.iter().any(|(key, data)| {
+                        relvo_proto::stage::is_policy(key)
+                            && !data.is_empty()
+                            && data.len() <= 128 * 1024
+                    })))
+    }
+}
+
 // Manual Debug: `tunnel_credential` is a secret and must never be printed.
 impl fmt::Debug for ResolvedHop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

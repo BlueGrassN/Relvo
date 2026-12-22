@@ -42,6 +42,12 @@ pub enum AuthResource {
 
 #[async_trait]
 pub trait PolicyAuthorizer: Send + Sync {
+    /// Optional policy-specific UI hints for authenticated viewers. Every
+    /// endpoint still authorizes each request against current authority.
+    async fn session_capabilities(&self, _subject: &AuthSubject) -> Vec<String> {
+        Vec::new()
+    }
+
     async fn authorize(
         &self,
         subject: &AuthSubject,
@@ -100,6 +106,47 @@ pub struct PanelEvent {
 
 #[async_trait]
 pub trait EventBus: Send + Sync {
+    /// Append to an optional persistent journal in the caller's transaction.
+    /// No I/O to subscribers is permitted until the caller commits.
+    async fn stage(
+        &self,
+        _tx: &sea_orm::DatabaseTransaction,
+        _event: &PanelEvent,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    /// Additional due notices must be committed with the sweep. Return
+    /// their public projections for publication only after a successful commit.
+    async fn due_notices(
+        &self,
+        _tx: &sea_orm::DatabaseTransaction,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<PanelEvent>, ApiError> {
+        Ok(Vec::new())
+    }
+
+    /// Report the final HTTP outcome without request bodies or raw paths.
+    /// Transaction-bound changes can be correlated with the same ID.
+    async fn operation(
+        &self,
+        _operation: &crate::security::audit::operation::Operation,
+        _status: u16,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
+    /// Expose a typed model only to trusted in-process journal adapters.
+    async fn stage_route(
+        &self,
+        _tx: &sea_orm::DatabaseTransaction,
+        _before: Option<&crate::entity::route::Model>,
+        _model: &crate::entity::route::Model,
+        _action: &str,
+    ) -> Result<(), ApiError> {
+        Ok(())
+    }
+
     async fn publish(&self, event: PanelEvent) -> Result<(), ApiError>;
     fn subscribe(&self) -> broadcast::Receiver<PanelEvent>;
 }

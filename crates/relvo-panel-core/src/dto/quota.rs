@@ -138,6 +138,8 @@ pub struct QuotaGrantResponse {
     pub policy_id: Uuid,
     pub total_bytes: i64,
     pub used_bytes: i64,
+    /// Only the issuing service can modify this grant or reuse its policy.
+    pub read_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +246,7 @@ mod tests {
             policy_id: Uuid::nil(),
             total_bytes: 5000,
             used_bytes: 100,
+            read_only: true,
             reset_at: None,
             expires_at: None,
             external_ref: None,
@@ -252,6 +255,16 @@ mod tests {
         let back: QuotaGrantResponse =
             serde_json::from_str(&serde_json::to_string(&grant).expect("ser")).expect("de");
         assert_eq!(back.used_bytes, 100);
+        assert!(back.read_only);
+        assert!(
+            serde_json::from_value::<QuotaGrantCreateRequest>(serde_json::json!({
+                "workspace_id": grant.workspace_id,
+                "policy_id": grant.policy_id,
+                "total_bytes": 10,
+                "read_only": true
+            }))
+            .is_err()
+        );
 
         let adj: QuotaGrantAdjustRequest =
             serde_json::from_str(r#"{"delta_bytes":-50}"#).expect("de");

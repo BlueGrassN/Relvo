@@ -62,9 +62,10 @@ pub struct NodeMeta {
 #[derive(Debug, Clone)]
 pub struct RouteMeta {
     /// Local node and exact billable leg of an externally bound route.
-    pub peer_leg: Option<(Uuid, &'static str)>,
+    pub peer_leg: Option<super::hops::LocalReporters>,
     pub id: Uuid,
     pub workspace_id: Uuid,
+    pub external_ref: Option<String>,
     pub ingress_group_id: Uuid,
     pub pinned_ingress_node_id: Option<Uuid>,
     /// Ingress-group member nodes (`NODE_GROUP_MEMBER` for the group).
@@ -189,8 +190,16 @@ pub(crate) async fn ensure_billable<C: ConnectionTrait>(
     db: &C,
     routes: &[Uuid],
 ) -> Result<(), ApiError> {
+    ensure_billable_at(db, routes, Utc::now()).await
+}
+
+pub(crate) async fn ensure_billable_at<C: ConnectionTrait>(
+    db: &C,
+    routes: &[Uuid],
+    at: DateTime<Utc>,
+) -> Result<(), ApiError> {
     for chunk in routes.chunks(400) {
-        let (_, bad) = load_routes(db, &chunk.iter().copied().collect::<HashSet<_>>()).await?;
+        let (terms, bad) = load_routes(db, &chunk.iter().copied().collect::<HashSet<_>>()).await?;
         if let Some((id, (_, reason))) = bad.into_iter().min_by_key(|(id, _)| *id) {
             return Err(crate::services::quota::with_params(
                 ErrorCode::Conflict,
@@ -198,8 +207,22 @@ pub(crate) async fn ensure_billable<C: ConnectionTrait>(
                 [("route_id".into(), id.to_string())],
             ));
         }
+        super::snapshots::record(db, terms, at.timestamp()).await?;
     }
     Ok(())
+}
+
+pub(super) async fn reporting_positions(
+    tx: &DatabaseTransaction,
+    row: &route::Model,
+) -> Result<super::hops::HopPositions, ApiError> {
+    if crate::services::route::peer::paired(row) {
+        return super::hops::HopPositions::for_row(row);
+    }
+    let (mut paths, _, _) = load_leg_inputs(tx, std::slice::from_ref(row)).await?;
+    paths
+        .remove(&row.id)
+        .ok_or_else(|| validation("missing route positions"))
 }
 
 pub(super) async fn load_routes_with_hops<C: ConnectionTrait, S: BuildHasher>(
@@ -282,6 +305,7 @@ pub(super) async fn load_routes_with_hops<C: ConnectionTrait, S: BuildHasher>(
 
                 id: row.id,
                 workspace_id: row.workspace_id,
+                external_ref: row.external_ref.clone(),
                 ingress_group_id: row.ingress_group_id,
                 pinned_ingress_node_id: row.pinned_ingress_node_id,
                 ingress_member_node_ids: members_by_group

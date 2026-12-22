@@ -14,7 +14,7 @@ use relvo_core::{
 use relvo_crypto::ca::{RootCa, root_store};
 use relvo_crypto::ed25519::generate_keypair;
 use relvo_transport::cdn_wss::CdnWssTransportModule;
-use relvo_transport::frame::{FrameCmd, NextHopSpec, RvFrameHeader, write_header};
+use relvo_transport::frame::{FrameCmd, RvFrameHeader, write_header};
 use relvo_transport::raw::RawTransportModule;
 use relvo_transport::registry::TransportRegistry;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -86,7 +86,7 @@ fn header() -> RvFrameHeader {
         hop_ttl: 1,
         rule_id: Uuid::from_u128(17),
         cmd: FrameCmd::DiagThroughput,
-        remaining_hops: vec![],
+        plan: None,
         target: "service.example.test:443".into(),
         grant: None,
     }
@@ -323,17 +323,9 @@ async fn registered_throughput_requires_single_consumed_hop_before_relay() {
         let cfg = config("raw");
         let listener = server.listen_registered(&cfg, FIRST).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        for (ttl, remaining) in [(2, false), (1, true), (2, true)] {
+        for ttl in [2, 3, 255] {
             let mut frame = header();
             frame.hop_ttl = ttl;
-            if remaining {
-                frame.remaining_hops.push(NextHopSpec {
-                    scheme_code: 1,
-                    next_node_id: Uuid::nil(),
-                    endpoint: SECOND.into(),
-                    via_endpoint: None,
-                });
-            }
             let (result, ()) = tokio::join!(serve_registered(&listener), send_header(addr, &frame));
             assert!(
                 matches!(result, Err(CoreError::PolicyDenied(s)) if s.contains("one adjacent hop"))

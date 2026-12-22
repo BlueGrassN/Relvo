@@ -3,8 +3,7 @@
 //! is passed to the dialer or used to register a listening socket.
 use relvo_crypto::ed25519::{VerifyingKey, verify};
 use relvo_proto::{
-    SIGNED_PEER_CAPABILITY,
-    diag::{HANDSHAKE_SECS, MAX_DURATION_SECS, PAYLOAD_BYTES, allows_edge, signing_input},
+    diag::{HANDSHAKE_SECS, allows_edge, signing_input, valid_transfer},
     v1::{
         ControlEnvelope, DiagOperation, DiagThroughputCommand, DiagThroughputPermit,
         DiagThroughputReady, ErrorDetail, control_envelope::Payload,
@@ -36,7 +35,27 @@ fn id(value: &str) -> Result<Uuid, &'static str> {
         .ok_or(INVALID)
 }
 
-fn verify_command(
+fn valid_limits(p: &DiagThroughputPermit) -> bool {
+    if p.operation() == DiagOperation::Listener {
+        return p.protocol == "tcp"
+            && p.duration_secs == 2
+            && p.streams == 1
+            && p.payload_bytes == 0
+            && p.bandwidth_bps == 0
+            && !p.listener_ip.is_empty()
+            && p.next_node_id.is_empty();
+    }
+    p.listener_ip.is_empty()
+        && valid_transfer(
+            &p.protocol,
+            p.streams,
+            p.duration_secs,
+            p.payload_bytes,
+            p.bandwidth_bps,
+        )
+}
+
+pub(super) fn verify_command(
     key: &VerifyingKey,
     snapshot: &Snapshot,
     envelope: &ControlEnvelope,
@@ -67,8 +86,12 @@ fn verify_command(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| INVALID)?;
     let seconds = i64::try_from(now.as_secs()).map_err(|_| INVALID)?;
-    if p.payload_bytes != PAYLOAD_BYTES
-        || !(1..=MAX_DURATION_SECS).contains(&p.duration_secs)
+    if !p.next_node_id.is_empty()
+        && (p.operation() != DiagOperation::Prepare
+            || id(&p.next_node_id).is_err()
+            || p.next_node_id == p.source_node_id
+            || p.next_node_id == p.target_node_id)
+        || !valid_limits(p)
         || p.cluster_epoch.is_empty()
         || p.cluster_epoch != snapshot.cluster_epoch
         || p.config_version != snapshot.config_version
@@ -89,6 +112,49 @@ fn verify_command(
 }
 
 impl AgentRuntime {
+    pub(super) fn project_next(
+        &self,
+        spec: &relvo_proto::v1::RuleSpec,
+        index: usize,
+        selected: &str,
+    ) -> Option<relvo_proto::v1::RuleSpec> {
+        let members = relvo_proto::diag::adjacent(
+            self.config().diagnostic_members.as_deref(),
+            self.config().node_id,
+            spec,
+            index,
+        )
+        .ok()?;
+        let mut member = members.into_iter().find(|hop| hop.node_id == selected)?;
+        member.hop_index = u32::try_from(index).ok()?;
+        let mut resolved = spec.clone();
+        resolved.hops[index] = member;
+        Some(resolved)
+    }
+
+    fn projected_probe(
+        &self,
+        spec: &relvo_proto::v1::RuleSpec,
+        permit: &DiagThroughputPermit,
+    ) -> Option<relvo_proto::v1::RuleSpec> {
+        if spec
+            .pro_extensions
+            .contains_key(relvo_proto::SIGNED_PEER_CAPABILITY)
+            || spec
+                .pro_extensions
+                .contains_key(relvo_proto::SIGNED_GRANT_CAPABILITY)
+        {
+            return None;
+        }
+        if permit.operation() == DiagOperation::Start {
+            return self.project_next(spec, permit.hop_index as usize, &permit.target_node_id);
+        }
+        if !permit.next_node_id.is_empty() {
+            return self.project_next(spec, 1, &permit.next_node_id);
+        }
+        Some(spec.clone())
+    }
+
     fn authorize_probe(
         &self,
         envelope: &ControlEnvelope,
@@ -101,11 +167,9 @@ impl AgentRuntime {
         let local = self.config().node_id.to_string();
         let rule_id = id(&p.rule_id)?;
         let spec = snapshot.rules.get(&rule_id).ok_or(INVALID)?;
-        if self
-            .config()
-            .known_extensions
-            .contains(SIGNED_PEER_CAPABILITY)
-            || spec.tunnel_direction == i32::from(relvo_proto::v1::TunnelDirection::Reverse)
+        let projected = self.projected_probe(spec, p).ok_or(INVALID)?;
+        let spec = &projected;
+        if spec.tunnel_direction == i32::from(relvo_proto::v1::TunnelDirection::Reverse)
             || !allows_edge(spec, p, &local)
         {
             return Err(INVALID);
@@ -116,17 +180,20 @@ impl AgentRuntime {
             .as_ref()
             .ok_or(INVALID)?
             .disposition(rule_id);
+        let listener = self
+            .config()
+            .tunnel_listens
+            .iter()
+            .find(|cfg| {
+                cfg.scheme == p.scheme
+                    && self.diagnostic_endpoint(cfg).as_ref() == Some(&p.endpoint)
+            })
+            .map(|cfg| cfg.listen_addr);
         let peer = match (p.operation(), disposition) {
             (DiagOperation::Start, Disposition::Ingress | Disposition::Receiver) => {
                 id(&p.target_node_id)?
             }
-            (DiagOperation::Prepare, Disposition::Receiver)
-                if listening
-                    && self.config().tunnel_listens.iter().any(|cfg| {
-                        cfg.scheme == p.scheme
-                            && self.diagnostic_endpoint(cfg).as_ref() == Some(&p.endpoint)
-                    }) =>
-            {
+            (DiagOperation::Prepare, Disposition::Receiver) if listening && listener.is_some() => {
                 id(&p.source_node_id)?
             }
             _ => return Err(INVALID),
@@ -140,12 +207,37 @@ impl AgentRuntime {
             .get(p.hop_index as usize)
             .cloned()
             .ok_or(INVALID)?;
+        let next = if p.next_node_id.is_empty() {
+            None
+        } else {
+            let next = route.hops.get(1).ok_or(INVALID)?;
+            let outbound = DiagThroughputPermit {
+                operation: DiagOperation::Start.into(),
+                source_node_id: local.clone(),
+                ingress_node_id: local.clone(),
+                target_node_id: p.next_node_id.clone(),
+                hop_index: 1,
+                scheme: next.scheme.clone(),
+                endpoint: next.endpoint.clone(),
+                next_node_id: String::new(),
+                ..p.clone()
+            };
+            if !allows_edge(spec, &outbound, &local) {
+                return Err(INVALID);
+            }
+            Some(relvo_core::RouteDecision {
+                hops: vec![next.clone()],
+                ..route.clone()
+            })
+        };
         route.hops = vec![hop];
         let job = Measurement {
             permit: p.clone(),
             route,
+            next,
             peer,
             deadline,
+            listener,
             metrics: self.metrics_for(rule_id),
         };
         self.probes.reserve(job, self.diag_state())
@@ -163,6 +255,10 @@ impl AgentRuntime {
             return;
         };
         let ctx = ReplyContext::from_envelope(envelope);
+        if p.operation() == DiagOperation::Listener {
+            self.handle_listener(sink, envelope, command, p);
+            return;
+        }
         let result = self.authorize_probe(envelope, command, p, listening);
         if let Err(reason) = &result {
             tracing::warn!(%reason,"rejected throughput authorization");
@@ -191,8 +287,8 @@ impl AgentRuntime {
                 sink.clone(),
                 ctx,
             ),
-            Err(code) => transfer::finish(sink, &ctx, p, Err(code)),
-            Ok(None) => transfer::finish(sink, &ctx, p, Err(INVALID)),
+            Err(code) => transfer::finish(sink, &ctx, p, 1, Err(code)),
+            Ok(None) => transfer::finish(sink, &ctx, p, 1, Err(INVALID)),
         }
     }
 }

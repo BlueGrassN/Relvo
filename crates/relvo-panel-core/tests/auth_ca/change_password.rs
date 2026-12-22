@@ -147,11 +147,11 @@ async fn requires_cookie_origin_csrf_current_password_and_valid_new_password() {
     for value in ["密".repeat(11), "密".repeat(342), OLD.to_owned()] {
         let response = send(&f, request(&b, &passwords(OLD, &value))).await;
         let error = failed(response, StatusCode::BAD_REQUEST).await;
-        assert_eq!(error["params"]["reason_code"], "new_password_invalid");
+        assert_eq!(error["details"]["reason_code"], "new_password_invalid");
     }
     let response = send(&f, request(&b, &passwords("malformed-secret", NEW))).await;
     let error = failed(response, StatusCode::BAD_REQUEST).await;
-    assert_eq!(error["params"]["reason_code"], "current_password_invalid");
+    assert_eq!(error["details"]["reason_code"], "current_password_invalid");
     let boundary = "密".repeat(12);
     assert_eq!(
         send(&f, request(&b, &passwords(OLD, &boundary)))

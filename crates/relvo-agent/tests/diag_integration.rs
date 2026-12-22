@@ -80,6 +80,7 @@ fn echo_request() -> DiagTaskRequest {
         probe_count: 2,
         timeout_ms: 1000,
         include_hops: true,
+        next_node_id: String::new(),
     }
 }
 
@@ -597,7 +598,16 @@ async fn jobs_echo_records_matrix_and_emits_correlated_progress() {
     };
     let route = route();
     let request = echo_request();
-    let run = jobs.run_echo(&ctx, &request, &route, FROM, FROM);
+    let mut observed = None;
+    let run = jobs.run_echo(&ctx, &request, &route, FROM, FROM, |segments| {
+        assert_eq!(client_state.matrix_row_count(), 1);
+        assert_eq!(
+            collected.lock().unwrap().len(),
+            1,
+            "only Started is visible"
+        );
+        observed = Some(segments.to_vec());
+    });
     let accept = async {
         registered
             .accept_registered()
@@ -609,6 +619,7 @@ async fn jobs_echo_records_matrix_and_emits_correlated_progress() {
     };
     let (result, ()) = tokio::join!(run, accept);
     let segments = result.unwrap();
+    assert_eq!(observed.as_deref(), Some(segments.as_slice()));
     assert_eq!(segments.len(), 1);
     assert!(segments[0].reachable);
     assert!(
@@ -744,7 +755,11 @@ async fn jobs_echo_mismatched_peer_dialer_is_denied() {
     };
     let route = route();
     let request = echo_request();
-    let result = jobs.run_echo(&ctx, &request, &route, FROM, FROM).await;
+    let result = jobs
+        .run_echo(&ctx, &request, &route, FROM, FROM, |_| {
+            panic!("unexpected peer observed")
+        })
+        .await;
     assert!(
         result.is_err(),
         "mismatched authenticated peer must be denied"
@@ -793,7 +808,9 @@ async fn jobs_echo_failed_event_carries_completed_segments() {
         pro_extensions: std::collections::HashMap::new(),
     });
     let request = echo_request();
-    let run = jobs.run_echo(&ctx, &request, &route, FROM, FROM);
+    let run = jobs.run_echo(&ctx, &request, &route, FROM, FROM, |_| {
+        panic!("partial echo observed")
+    });
     let accept = async {
         registered
             .accept_registered()
@@ -812,10 +829,15 @@ async fn jobs_echo_failed_event_carries_completed_segments() {
     assert_eq!(failed.stage_state, DiagStage::Failed as i32);
     assert_eq!(
         failed.segments.len(),
-        1,
-        "completed leg must ride the FAILED event"
+        2,
+        "completed and failed legs both retained"
     );
     assert!(failed.segments[0].reachable);
+    let loss = &failed.segments[1];
+    assert_eq!(loss.from_node_id, TO);
+    assert_eq!(loss.to_label, route.hops[1].node_id.to_string());
+    assert!(!loss.reachable);
+    assert!((loss.packet_loss_pct - 100.0).abs() < f64::EPSILON);
     assert!(failed.error.is_some());
 }
 

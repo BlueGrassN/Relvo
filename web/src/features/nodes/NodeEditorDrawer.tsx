@@ -1,8 +1,10 @@
-import { type RouteTransport, useRouteTransports } from '../../app/plugins';
+import type { RouteTransport } from '../../app/plugins';
+import { useListenerTransports } from './transportFields';
 import { editablePorts } from './transport';
 import { CalendarClock, Gauge, Server } from 'lucide-react';
 import { SetupSteps } from './NetworkTools';
 import { NetworkSection, useFormIssue } from './NetworkSection';
+import { useEditorSubmit } from './useEditorSubmit';
 import { NodeConnection, nodeModes } from './NodeConnection';
 import { managedEndpoint } from './managed';
 import { Panel, usePanel } from '../../components/shared/Panel';
@@ -131,7 +133,7 @@ export function NodeEditorDrawer({
   const { t: tCommon } = useTranslation('common');
   const queryClient = useQueryClient();
   const { formRef, reveal } = useFormIssue();
-  const transports = useRouteTransports();
+  const transports = useListenerTransports();
   const tunnelEditable = nodeModes(node, transports).length > 0;
   const defaults = nodeDefaults(node, transports);
   if (setup && node?.tunnel_endpoint === null && nodeModes(node).includes('managed')) defaults.connectionMode = 'managed';
@@ -193,39 +195,39 @@ export function NodeEditorDrawer({
     },
   });
 
-  const submit = handleSubmit((values) => mutation.mutate(values), reveal);
+  const { submit, busy } = useEditorSubmit(handleSubmit, (values) => mutation.mutateAsync(values), reveal);
 
   return (
-    <Panel panel={panel} icon={Server} busy={mutation.isPending}
+    <Panel panel={panel} icon={Server} busy={busy}
       title={node ? t('editor.editTitle') : t('editor.createTitle')} subtitle={node?.name}>
       <form ref={formRef} id="node-editor" onSubmit={(event) => void submit(event)} noValidate className="rv-panel-body space-y-5">
         {!node && <SetupSteps step={1} />}
         <FormField id="node-name" label={t('fields.name')} error={errors.name?.message}>
-          <input id="node-name" placeholder={t('hints.name')} data-initial-focus {...register('name')} disabled={mutation.isPending} className={inputClass} aria-invalid={errors.name ? true : undefined} />
+          <input id="node-name" placeholder={t('hints.name')} data-initial-focus {...register('name')} disabled={busy} className={inputClass} aria-invalid={errors.name ? true : undefined} />
         </FormField>
 
-        <NodeConnection node={node} form={form} pending={mutation.isPending}>
+        <NodeConnection node={node} form={form} pending={busy}>
           <NetworkSection icon={Gauge} title={t('editor.billing')}>
             <FormField id="node-direction" label={t('billing.directionLabel')} error={errors.nodeBillingDirection?.message}>
-              <select id="node-direction" {...register('nodeBillingDirection')} disabled={mutation.isPending} className={inputClass}>
+              <select id="node-direction" {...register('nodeBillingDirection')} disabled={busy} className={inputClass}>
                 {NODE_BILLING_DIRECTIONS.map((value) => (
                   <option key={value} value={value}>{t(`billing.direction.${value}`)}</option>
                 ))}
               </select>
             </FormField>
             <FormField id="node-limit" hint={t('billing.limitHint')} label={t('billing.limit')} error={errors.monthlyLimit?.message}>
-              <input id="node-limit" {...register('monthlyLimit')} inputMode="numeric" disabled={mutation.isPending} className={monoClass} aria-invalid={errors.monthlyLimit ? true : undefined} />
+              <input id="node-limit" {...register('monthlyLimit')} inputMode="numeric" disabled={busy} className={monoClass} aria-invalid={errors.monthlyLimit ? true : undefined} />
             </FormField>
             <div className="grid gap-4 sm:grid-cols-2">
               <FormField id="node-reset" label={t('billing.resetDay')} error={errors.billingResetDay?.message}>
-                <input id="node-reset" {...register('billingResetDay')} inputMode="numeric" disabled={mutation.isPending} className={monoClass} aria-invalid={errors.billingResetDay ? true : undefined} />
+                <input id="node-reset" {...register('billingResetDay')} inputMode="numeric" disabled={busy} className={monoClass} aria-invalid={errors.billingResetDay ? true : undefined} />
               </FormField>
               <FormField id="node-tz" label={t('billing.timezone')} error={errors.billingTimezone?.message} hint={t('hints.billingTimezone')}>
-                <input id="node-tz" {...register('billingTimezone')} disabled={mutation.isPending} className={monoClass} aria-invalid={errors.billingTimezone ? true : undefined} />
+                <input id="node-tz" {...register('billingTimezone')} disabled={busy} className={monoClass} aria-invalid={errors.billingTimezone ? true : undefined} />
               </FormField>
             </div>
             <FormField id="node-overlimit" label={t('overLimit.label')} error={errors.overLimitAction?.message}>
-              <select id="node-overlimit" {...register('overLimitAction')} disabled={mutation.isPending} className={inputClass}>
+              <select id="node-overlimit" {...register('overLimitAction')} disabled={busy} className={inputClass}>
                 {OVER_LIMIT_ACTIONS.map((value) => (
                   <option key={value} value={value}>{t(`overLimit.${value}`)}</option>
                 ))}
@@ -236,15 +238,15 @@ export function NodeEditorDrawer({
           <NetworkSection icon={CalendarClock} title={t('editor.service')}>
             <div className="grid gap-4 sm:grid-cols-[1fr_1.3fr]">
               <FormField id="node-provider" label={t('fields.provider')} error={errors.provider?.message}>
-                <input id="node-provider" {...register('provider')} disabled={mutation.isPending} className={inputClass} />
+                <input id="node-provider" {...register('provider')} disabled={busy} className={inputClass} />
               </FormField>
               <FormField id="node-expires" label={t('fields.expiresAt')} error={errors.expiresAt?.message}>
-                <input id="node-expires" type="datetime-local" {...register('expiresAt')} disabled={mutation.isPending} className={inputClass} aria-invalid={errors.expiresAt ? true : undefined} />
+                <input id="node-expires" type="datetime-local" {...register('expiresAt')} disabled={busy} className={inputClass} aria-invalid={errors.expiresAt ? true : undefined} />
               </FormField>
             </div>
 
             <FormField id="node-offline" label={t('fields.maxOfflineSecs')} error={errors.maxOfflineSecs?.message}>
-              <input id="node-offline" {...register('maxOfflineSecs')} inputMode="numeric" disabled={mutation.isPending} className={monoClass} aria-invalid={errors.maxOfflineSecs ? true : undefined} />
+              <input id="node-offline" {...register('maxOfflineSecs')} inputMode="numeric" disabled={busy} className={monoClass} aria-invalid={errors.maxOfflineSecs ? true : undefined} />
             </FormField>
           </NetworkSection>
         </NodeConnection>
@@ -256,14 +258,14 @@ export function NodeEditorDrawer({
         <button
           type="button"
           onClick={panel.close}
-          disabled={mutation.isPending}
+          disabled={busy}
           className="rv-btn"
         >
           {tCommon('actions.cancel')}
         </button>
         <button
           form="node-editor" type="submit"
-          disabled={mutation.isPending}
+          disabled={busy}
           className="rv-btn rv-primary"
         >
           {t(node ? 'actions.save' : 'actions.createNext')}

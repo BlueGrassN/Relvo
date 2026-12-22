@@ -74,7 +74,8 @@ pub fn require_scope(subject: &AuthSubject, scope: &str) -> Result<(), ApiError>
 /// - `user` + `Admin` action → deny.
 /// - `user` + `User|Billing|Audit|Backup|System` resource → deny.
 /// - `user` + `Diag` read → allow (`diag:run` scope required).
-/// - `user` + `Node|NodeGroup|Route|Quota` → allow iff
+/// - `user` + `Quota` → only read the active workspace.
+/// - `user` + `Node|NodeGroup|Route` → allow iff
 ///   `owner_id == subject.user_id` or `owner_id == subject.tenant_id`
 ///   (workspace-owned resources pass their workspace id as owner).
 /// - anything else (unknown role, missing owner) → deny.
@@ -104,10 +105,15 @@ impl PolicyAuthorizer for WebSessionAuthorizer {
             | AuthResource::Backup
             | AuthResource::System => Err(deny()),
             AuthResource::Diag => require_scope(subject, SCOPE_DIAG_RUN),
-            AuthResource::Node
-            | AuthResource::NodeGroup
-            | AuthResource::Route
-            | AuthResource::Quota => match owner_id {
+            AuthResource::Quota => {
+                if action == AuthAction::Read && owner_id.is_some() && owner_id == subject.tenant_id
+                {
+                    Ok(())
+                } else {
+                    Err(deny())
+                }
+            }
+            AuthResource::Node | AuthResource::NodeGroup | AuthResource::Route => match owner_id {
                 Some(owner)
                     if owner == subject.user_id
                         || subject.tenant_id.is_some_and(|t| t == owner) =>

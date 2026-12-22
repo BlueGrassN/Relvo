@@ -295,3 +295,31 @@
   .ov-stats[data-admin="true"] .ov-stat .ov-icon { position: static; height: 1.9rem; width: 1.9rem; }
   .ov-stats[data-admin="true"] .ov-value { margin: 0; }
 }
+
+/* Both UTC plots follow the same range. The node quota chart has its own
+   billing clock and occupies the next row beside the rule summary. */
+.ov-chart[data-comparison="true"] { grid-column: 1 / -1; }
+.ov-traffic-grid { display: grid; min-width: 0; flex: 1; }
+.ov-traffic-side { min-width: 0; display: flex; flex-direction: column; }
+.ov-traffic-side + .ov-traffic-side { margin-top: 1rem; border-top: 1px solid var(--border); padding-top: 1rem; }
+.ov-traffic-side > header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; justify-content: space-between;
+  padding: .25rem var(--ov-pad); min-height: 2.75rem;
+}
+.ov-traffic-side h3 { font-size: .95rem; font-weight: 650; }
+.ov-traffic-side select.rv-field {
+  max-width: min(100%, 15rem); width: auto; min-height: 2rem; font-size: .82rem; padding-block: .22rem;
+}
+.ov-scope { padding: 0 var(--ov-pad) .7rem; font-size: .78rem; color: var(--muted); overflow-wrap: anywhere; }
+.ov-scope bdi { font-family: var(--font-mono, monospace); font-size: .94em; }
+.ov-node-chart > .ov-scope { padding-top: .5rem; }
+.ov-scope:last-child { padding-bottom: .25rem; padding-top: .6rem; }
+.ov-tracks strong { font-variant-numeric: tabular-nums; font-weight: 650; }
+.ov-traffic-grid .ov-tracks { gap: .4rem 1rem; }
+.ov-traffic-grid .ov-tracks > * { white-space: normal; }
+.ov-traffic-grid .ov-plot { flex-grow: 0; }
+@container overview (width >= 57rem) {
+  .ov-chart[data-comparison="true"] .ov-traffic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ov-traffic-side + .ov-traffic-side { margin-top: 0; padding-top: 0; border-top: none; border-left: 1px solid var(--border); }
+  .ov-traffic-side > header + .ov-scope { min-height: 3.2rem; }
+}

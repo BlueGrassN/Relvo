@@ -1,6 +1,7 @@
 //! `m0021_route_node_status` — blueprint §5 `ROUTE_NODE_STATUS`
 //! (composite PK `(route_id, node_id)`).
 
+use relvo_schema::integer_null;
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::schema::{big_integer, string, timestamp_with_time_zone, uuid};
 
@@ -31,7 +32,13 @@ impl MigrationTrait for M0021RouteNodeStatus {
                     )
                     .col(string("state"))
                     .col(string("last_error"))
+                    .col(
+                        big_integer("reported_version")
+                            .default(Expr::val(0i64))
+                            .take(),
+                    )
                     .col(big_integer("applied_version"))
+                    .col(integer_null("actual_listen_port"))
                     .col(timestamp_with_time_zone("updated_at"))
                     .foreign_key(
                         ForeignKey::create()

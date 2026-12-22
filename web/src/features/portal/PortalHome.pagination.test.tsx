@@ -19,7 +19,7 @@ const subscribe = (listener: PanelEventListener) => {
   return () => { listeners.delete(listener); };
 };
 vi.mock('react', async (load) => ({ ...await load<typeof import('react')>(), useLayoutEffect: vi.fn() }));
-vi.mock('@/lib/boot', () => ({ getBootConfig: () => ({ secretBasePath: '' }) }));
+vi.mock('@/lib/boot', () => ({ getBootConfig: () => ({ secretBasePath: '', apiBasePath: '/api/v1' }) }));
 vi.mock('@/features/auth/useSession', async () => ({
   ...await vi.importActual<typeof import('../auth/useSession')>('../auth/useSession'),
   useSession: () => currentSession(),
@@ -189,7 +189,7 @@ describe('My Rules server pages', () => {
       { ...allowed, id: 'disabled', lifecycle_state: 'suspended' },
       { ...allowed, id: 'disallowed', ingress_group_id: '22222222-2222-4222-8222-222222222222' },
     ]));
-    const grant = { id: 'a', workspace_id: workspace, policy_id: 'live', total_bytes: 100, used_bytes: 0 };
+    const grant = { id: 'a', workspace_id: workspace, read_only: false, policy_id: 'live', total_bytes: 100, used_bytes: 0 };
     client.setQueryData(grantsKey, { page: 1, per_page: 20, total: 3, items: [
       { ...grant, id: 'b', policy_id: 'unlimited' }, { ...grant, expires_at: '2099-01-01T00:00:00Z' },
       { ...grant, id: 'c', policy_id: 'expired', expires_at: '2001-01-01T00:00:00Z' },
@@ -403,5 +403,32 @@ describe('My Rules server pages', () => {
       [{ queryKey: grantsKey, exact: true, type: 'active' }],
     ]);
     expect(get).not.toHaveBeenCalled();
+  });
+});
+
+describe('workspace exports', () => {
+  it('does not copy or download a late response after the member changes', async () => {
+    client.setQueryData(key(1), first(201));
+    const write = clipboard();
+    const url = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:discard');
+    const csv = deferred<Response>();
+    const api = vi.fn(() => csv.pending);
+    vi.stubGlobal('fetch', api);
+    const read = deferred<unknown>();
+    get.mockReturnValueOnce(read.pending);
+    render(click(pg.copyWorkspace));
+    expect(get).toHaveBeenCalledWith('/api/v1/routes/export-port-table',
+      expect.objectContaining({ params: { query: { fmt: 'json', workspace_id: workspace } } }));
+    session({ ...member, user_id: 'different' });
+    read.resolve({ data: { data: { rows: [{ host: groupHost, port_start: 10000, port_end: 10000 }], total: 1 } }, response: new Response() });
+    await settle();
+    expect(write).not.toHaveBeenCalled();
+    session(member);
+    render(click(pg.exportWorkspace));
+    expect(api).toHaveBeenCalledTimes(1);
+    session({ ...member, tenant_id: 'another' });
+    csv.resolve(new Response('host,port_start\nexample.invalid,20001\n', { headers: { 'Content-Type': 'text/csv' } }));
+    await settle();
+    expect(url).not.toHaveBeenCalled();
   });
 });

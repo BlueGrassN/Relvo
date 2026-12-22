@@ -71,7 +71,7 @@ impl RuleMetricsRegistry {
         let mut map = write_map(self);
         map.rules
             .entry(rule_id)
-            .or_insert_with(|| Arc::new(RuleMetrics::default()))
+            .or_insert_with(|| Arc::new(RuleMetrics::sampled()))
             .clone()
     }
 

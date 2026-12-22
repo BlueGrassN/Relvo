@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { inputClass } from '../RouteEditors';
 import { FormField } from '../RuleField';
-import { udpHopsSupported, type RouteFormState } from '../routeForm';
+import { localHops, type RouteFormState } from '../routeForm';
 import type { RouteResponse } from '../routesApi';
 
 interface Props {
@@ -14,7 +14,7 @@ interface Props {
 export function ProtocolField({ form, initial, allowUdp, onPatch }: Props) {
   const { t } = useTranslation('routes');
   const tunnel = form.hops.length > 0;
-  const supported = !tunnel || udpHopsSupported(form, initial);
+  const supported = !tunnel || localHops(form, initial);
   const hint = tunnel && allowUdp !== false ? t(supported ? 'protocol.tunnel' : 'protocol.tcpOnly') : undefined;
   return (
     <FormField id="wiz-protocol" label={t('fields.protocol')} hint={hint}>

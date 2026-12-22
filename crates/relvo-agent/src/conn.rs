@@ -151,6 +151,7 @@ pub fn build_resume_check(state: &ResumeState) -> ResumeCheck {
         snapshot_hash: state.snapshot_hash.clone(),
         crl_version: state.crl_version,
         protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+        refresh_crl: false,
     }
 }
 

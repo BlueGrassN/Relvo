@@ -15,12 +15,7 @@
 //!   bare body, see above) and `CapabilitiesResponse { capabilities }`
 //!   with no edition checks and no paid-lock fields.
 //! - **Enums** use `snake_case` matching database values (see
-//!   `enums.rs`), except the PROXY-protocol enums (`ProxyProtoMode`,
-//!   `OutboundProxyProto`) which follow transport/proto semantics
-//!   (`auto_accept|v1_only|v2_only`, `tcp_stream|udp_dgram|auto`) because
-//!   the ER strings (`v1|v2|auto`) are ambiguous under the deliberately
-//!   disjoint outbound wire values; frozen `ErrorCode` keeps
-//!   `SCREAMING_SNAKE_CASE`.
+//!   `enums.rs`). The separate `ErrorCode` uses `SCREAMING_SNAKE_CASE`.
 //! - **Timestamps**: RFC3339 UTC `DateTime<Utc>`; proto `*_unix: i64`
 //!   mirrors convert in the service layer. `billing_timezone` stays an
 //!   IANA-name `String` on node DTOs.
@@ -44,6 +39,7 @@ pub mod enums;
 pub mod envelope;
 pub mod node;
 pub mod ops;
+pub mod port_inventory;
 pub mod quota;
 pub mod route;
 pub mod route_parts;
@@ -84,6 +80,7 @@ pub use ops::{
     MAX_ANNOUNCEMENT_TITLE_LEN, MAX_BATCH_OP_ROUTES, NodeStatusCounts, PortTableRow,
     PublicNodeStatus, PublicStatusResponse, RouteStatusCounts, SortOrderItem, SyncStatusCounts,
 };
+pub use port_inventory::{NodeGroupPortsQuery, NodeGroupPortsResponse, PortInterval};
 pub use quota::{
     QuotaGrantAdjustRequest, QuotaGrantCreateRequest, QuotaGrantExtendRequest,
     QuotaGrantResetRequest, QuotaGrantResponse, QuotaPolicyCreateRequest, QuotaPolicyResponse,
@@ -91,8 +88,8 @@ pub use quota::{
 };
 pub use route::{
     BatchRouteItemResult, BatchRoutesRequest, BatchRoutesResponse, RouteCreateRequest,
-    RouteExtendRequest, RouteNodeStatusResponse, RouteResponse, RouteUpdateRequest,
-    TrafficAdjustRequest,
+    RouteExtendRequest, RouteNodeStatusResponse, RoutePreviewResponse, RouteResponse,
+    RouteUpdateRequest, TrafficAdjustRequest,
 };
 pub use route_parts::{GuardDto, HopDto, RateLimitDto, TargetDto};
 pub use secret::SecretString;

@@ -1,7 +1,8 @@
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::ops::RangeInclusive;
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 use nix::sys::socket::{setsockopt, sockopt::IpBindAddressNoPort};
@@ -45,6 +46,24 @@ impl Default for SocketOptions {
     }
 }
 
+/// Process-local clock shared by listener, publication and status write
+/// diagnostics. It is never used for deadlines or compared across hosts.
+#[must_use]
+pub fn listener_elapsed_us() -> u128 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_micros()
+}
+
+fn record_bind(protocol: &'static str, port: u16) {
+    tracing::debug!(
+        target: "relvo_core::listener_timing",
+        protocol,
+        port,
+        monotonic_us = listener_elapsed_us(),
+        "listener bind returned"
+    );
+}
+
 /// Bind a nonblocking TCP listener that can be registered with Tokio.
 pub fn bind_tcp_listener(mut addr: SocketAddr, options: &SocketOptions) -> io::Result<TcpListener> {
     addr.set_ip(options.bind_ip.unwrap_or(addr.ip()));
@@ -54,6 +73,7 @@ pub fn bind_tcp_listener(mut addr: SocketAddr, options: &SocketOptions) -> io::R
     socket.set_reuse_address(true)?;
     enable_reuse_port(&socket, options.reuse_port)?;
     socket.bind(&addr.into())?;
+    record_bind("tcp", addr.port());
     socket.listen(1024)?;
     Ok(socket.into())
 }
@@ -110,6 +130,7 @@ pub fn bind_udp(mut addr: SocketAddr, options: &SocketOptions) -> io::Result<Udp
     let socket = new_socket(addr, Type::DGRAM, Protocol::UDP, options)?;
     enable_reuse_port(&socket, options.reuse_port)?;
     socket.bind(&addr.into())?;
+    record_bind("udp", addr.port());
     Ok(socket.into())
 }
 

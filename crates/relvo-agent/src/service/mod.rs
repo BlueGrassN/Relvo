@@ -111,7 +111,18 @@ impl CommandRunner for ProdCommandRunner {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .map_err(|_| ServiceError::CommandSpawn)?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && matches!(
+                        program.as_str(),
+                        "useradd" | "groupadd" | "adduser" | "addgroup"
+                    )
+                {
+                    ServiceError::Io(error.kind())
+                } else {
+                    ServiceError::CommandSpawn
+                }
+            })?;
         let cap = usize::try_from(MAX_COMMAND_OUTPUT).unwrap_or(usize::MAX);
         let keep = out.stdout.len().min(cap);
         let capped = out.stdout[..keep].to_vec();

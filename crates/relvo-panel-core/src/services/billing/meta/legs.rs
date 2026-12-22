@@ -1,10 +1,13 @@
 //! Batched group resolution and per-hop factors for the local ledger.
-use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
-use std::collections::{HashMap, HashSet};
+use sea_orm::{ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 use uuid::Uuid;
 
 use super::super::{
-    hops::{HopPositions, LegGroupMeta, leg_group_factor},
+    hops::{GroupBinding, HopPositions, LegGroupMeta, fixed_leg_group},
     types::validation,
 };
 use super::in_ids;
@@ -28,6 +31,7 @@ pub(super) async fn load_leg_inputs<C: ConnectionTrait>(
 > {
     let mut hop_ids_by_route = HashMap::new();
     let mut hop_node_ids: HashSet<Uuid> = HashSet::new();
+    let mut bound = HashMap::new();
     for row in rows {
         // A paired route already names the sole locally billed group.
         // Never project another domain's multiplier into this ledger.
@@ -35,24 +39,48 @@ pub(super) async fn load_leg_inputs<C: ConnectionTrait>(
             continue;
         }
         let hop_ids = HopPositions::for_row(row)?;
-        hop_node_ids.extend(hop_ids.ids.iter().filter(|id| **id != Uuid::nil()));
+        for group in hop_ids.groups.values() {
+            bound
+                .entry(group.id)
+                .or_insert_with(|| group.members.clone());
+        }
+        hop_node_ids.extend(hop_ids.ids.iter().enumerate().filter_map(|(idx, id)| {
+            (!id.is_nil() && !hop_ids.groups.contains_key(&idx)).then_some(*id)
+        }));
         hop_ids_by_route.insert(row.id, hop_ids);
     }
     let mut leg_memberships_by_node: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
     let mut leg_groups: HashMap<Uuid, LegGroupMeta> = HashMap::new();
-    if !hop_node_ids.is_empty() {
+    if !hop_node_ids.is_empty() || !bound.is_empty() {
         let memberships = node_group_member::Entity::find()
-            .filter(node_group_member::Column::NodeId.is_in(in_ids(hop_node_ids.iter().copied())))
+            .filter(
+                Condition::any()
+                    .add(
+                        node_group_member::Column::NodeId
+                            .is_in(in_ids(hop_node_ids.iter().copied())),
+                    )
+                    .add(node_group_member::Column::GroupId.is_in(in_ids(bound.keys().copied()))),
+            )
             .all(db)
             .await
             .map_err(ApiError::from)?;
-        let mut leg_group_ids: HashSet<Uuid> = HashSet::new();
+        let mut leg_group_ids: HashSet<Uuid> = bound.keys().copied().collect();
         for member in memberships {
+            if let Some(set) = bound.get_mut(&member.group_id) {
+                Arc::make_mut(set).insert(member.node_id);
+            }
             leg_group_ids.insert(member.group_id);
             leg_memberships_by_node
                 .entry(member.node_id)
                 .or_default()
                 .push(member.group_id);
+        }
+        for hops in hop_ids_by_route.values_mut() {
+            for group in hops.groups.values_mut() {
+                if let Some(nodes) = bound.get(&group.id) {
+                    group.members = nodes.clone();
+                }
+            }
         }
         if !leg_group_ids.is_empty() {
             let leg_rows = node_group::Entity::find()
@@ -66,6 +94,29 @@ pub(super) async fn load_leg_inputs<C: ConnectionTrait>(
                     LegGroupMeta {
                         role: leg.role,
                         multiplier_bps: leg.multiplier_bps,
+                    },
+                );
+            }
+        }
+    }
+    // Fixed endpoints still participate in the same group reports. Resolve
+    // their existing price source but keep the reporter set a singleton.
+    for hops in hop_ids_by_route
+        .values_mut()
+        .filter(|h| h.shared_egress_group.is_none())
+    {
+        for (idx, node) in hops.ids.iter().copied().enumerate() {
+            if node.is_nil() || hops.groups.contains_key(&idx) {
+                continue;
+            }
+            if let Some(id) =
+                fixed_leg_group(&leg_memberships_by_node, &leg_groups, node, hops.exit(idx))
+            {
+                hops.groups.insert(
+                    idx,
+                    GroupBinding {
+                        id,
+                        members: Arc::new(std::collections::BTreeSet::from([node])),
                     },
                 );
             }
@@ -91,25 +142,24 @@ pub(super) fn leg_factors_bps(
     let Some(positions) = positions else {
         return Ok(factors_bps);
     };
-    if positions.weighted {
-        // Only one of the two exits handles each flow. Resolve exactly
-        // one shared group, even under additive multiplier mode. Reject
-        // membership edits which would split the billing authority.
-        let group = |node: &Uuid| {
-            let mut groups = leg_memberships_by_node.get(node)?.iter().filter_map(|id| {
-                let g = leg_groups.get(id)?;
-                matches!(g.role.as_str(), "egress" | "hybrid").then_some((*id, g.multiplier_bps))
+    if let Some(group_id) = positions.shared_egress_group {
+        // Every reporter must still belong to the authorized billing group.
+        // A change of group may not silently reprice an in-flight batch.
+        let valid = !positions.ids.is_empty()
+            && positions.ids.iter().all(|node| {
+                let mut eligible = leg_memberships_by_node
+                    .get(node)
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| {
+                        leg_groups
+                            .get(id)
+                            .is_some_and(|g| matches!(g.role.as_str(), "egress" | "hybrid"))
+                    });
+                eligible.next() == Some(&group_id) && eligible.next().is_none()
             });
-            let first = groups.next()?;
-            groups.next().is_none().then_some(first)
-        };
-        let [a, b] = &positions.ids[..] else {
-            return Err(validation("invalid weighted exits".to_owned()));
-        };
-        if let Some((id, rate)) = group(a)
-            && group(b) == Some((id, rate))
-        {
-            factors_bps.push(i64::from(rate));
+        if valid && let Some(group) = leg_groups.get(&group_id) {
+            factors_bps.push(i64::from(group.multiplier_bps));
             return Ok(factors_bps);
         }
         return Err(validation(format!(
@@ -117,27 +167,33 @@ pub(super) fn leg_factors_bps(
         )));
     }
     for (idx, hop_node_id) in positions.ids.iter().enumerate() {
+        if let Some(binding) = positions.groups.get(&idx) {
+            let factor = leg_groups
+                .get(&binding.id)
+                .filter(|group| {
+                    matches!(group.role.as_str(), "egress" | "hybrid")
+                        || (!positions.exit(idx) && group.role == "relay")
+                })
+                .ok_or_else(|| {
+                    validation(format!(
+                        "route {route_id} references an ineligible leg group"
+                    ))
+                })?;
+            factors_bps.push(i64::from(factor.multiplier_bps));
+            continue;
+        }
         if *hop_node_id == Uuid::nil() {
             continue;
         }
-        let factor = leg_group_factor(
-            leg_memberships_by_node,
-            leg_groups,
-            *hop_node_id,
-            positions.exit(idx),
-        )
-        .ok_or_else(|| {
-            validation(format!(
-                "route {route_id} hop node {hop_node_id}: no eligible leg group"
-            ))
-        })?;
-        factors_bps.push(factor);
+        return Err(validation(format!(
+            "route {route_id} hop node {hop_node_id}: no eligible leg group"
+        )));
     }
     Ok(factors_bps)
 }
 
 #[test]
-fn weighted_pair_bills_one_shared_group_and_rejects_ambiguous_groups() {
+fn common_group_is_counted_once_and_rejects_ambiguous_memberships() {
     let [route, a, b, exit, other, relay] = std::array::from_fn(|_| Uuid::new_v4());
     let groups = HashMap::from([
         (
@@ -164,7 +220,8 @@ fn weighted_pair_bills_one_shared_group_and_rejects_ambiguous_groups() {
     ]);
     let pair = HopPositions {
         ids: vec![a, b],
-        weighted: true,
+        groups: std::collections::BTreeMap::new(),
+        shared_egress_group: Some(exit),
     };
     let factors = |ids| {
         let membership = HashMap::from([(a, vec![relay, exit]), (b, ids)]);

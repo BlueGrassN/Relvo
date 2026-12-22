@@ -53,6 +53,8 @@ pub enum SnapshotApplyError {
     },
     #[error("duplicate rule id {0} in full snapshot")]
     DuplicateRuleId(Uuid),
+    #[error("inconsistent row version in node-wide delta")]
+    InconsistentRowVersion,
     #[error("missing delta operation")]
     MissingOperation,
     #[error("stale per-rule version for rule {rule_id}: {incoming} <= {current}")]
@@ -113,6 +115,7 @@ impl Snapshot {
             snapshot_hash: self.snapshot_hash.to_vec(),
             protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
             crl_version,
+            refresh_crl: false,
         }
     }
 
@@ -229,6 +232,36 @@ pub fn apply_full(
     })
 }
 
+fn validate_delta_base(
+    current: &Snapshot,
+    batch: &SignedDeltaBatch,
+) -> Result<(), SnapshotApplyError> {
+    if batch.base_version != current.config_version {
+        return Err(SnapshotApplyError::VersionGap {
+            base: batch.base_version,
+            current: current.config_version,
+        });
+    }
+    if batch.advance_row_versions
+        && (current
+            .rules
+            .values()
+            .any(|r| r.version != batch.base_version)
+            || current
+                .egress
+                .values()
+                .any(|p| p.version != batch.base_version)
+            || batch.ops.iter().any(|o| match &o.op {
+                Some(Op::Rule(r)) => r.version != batch.target_version,
+                Some(Op::EgressPolicy(p)) => p.version != batch.target_version,
+                _ => false,
+            }))
+    {
+        return Err(SnapshotApplyError::InconsistentRowVersion);
+    }
+    Ok(())
+}
+
 /// Build the generation for a verified delta batch applied to `current`.
 pub fn apply_delta(
     current: &Snapshot,
@@ -241,7 +274,7 @@ pub fn apply_delta(
             incoming: batch.cluster_epoch.clone(),
         });
     }
-    if batch.target_version != batch.base_version.saturating_add(1) {
+    if batch.base_version.checked_add(1) != Some(batch.target_version) {
         return Err(SnapshotApplyError::NonIncrementalTarget {
             base: batch.base_version,
             target: batch.target_version,
@@ -262,12 +295,7 @@ pub fn apply_delta(
             touched: BTreeSet::new(),
         });
     }
-    if batch.base_version != current.config_version {
-        return Err(SnapshotApplyError::VersionGap {
-            base: batch.base_version,
-            current: current.config_version,
-        });
-    }
+    validate_delta_base(current, batch)?;
     let mut rules = current.rules.clone();
     let mut egress = current.egress.clone();
     let mut touched: BTreeSet<Uuid> = BTreeSet::new();
@@ -312,6 +340,17 @@ pub fn apply_delta(
                 touched.insert(id);
             }
             None => return Err(SnapshotApplyError::MissingOperation),
+        }
+    }
+    // A delta and its same-version full checkpoint must agree byte for
+    // byte, including version-only stamps on unrelated listeners. Do not
+    // include those rows in the actual set of changed rules.
+    if batch.advance_row_versions {
+        for r in rules.values_mut() {
+            r.version = batch.target_version;
+        }
+        for p in egress.values_mut() {
+            p.version = batch.target_version;
         }
     }
     Ok(AppliedSnapshot {

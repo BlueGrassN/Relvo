@@ -9,10 +9,14 @@
 //! explicit ports may sit in the ephemeral range, auto-allocation
 //! never does; an empty node `port_pool_spec` means unrestricted.
 
+pub mod holds;
+mod inventory;
+pub(crate) use inventory::group_ports;
+pub(super) mod lookup;
 pub(super) mod reservation;
 mod scope;
 pub(crate) use scope::check_membership;
-pub use scope::{IngressScope, ingress_scope};
+pub use scope::{IngressScope, group_nodes, ingress_scope};
 
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
@@ -37,6 +41,7 @@ pub struct ExistingRoute {
     pub id: Uuid,
     pub workspace_id: Uuid,
     pub dedicated_node: Option<Uuid>,
+    pub hold_id: Option<Uuid>,
     pub scope: IngressScope,
     pub start: u32,
     pub end: u32,
@@ -46,6 +51,65 @@ pub struct ExistingRoute {
 }
 
 impl ExistingRoute {
+    /// Project a validated listener without loading target lists or paths.
+    /// Pass a name only when the listener supports exact TLS name matching.
+    /// Invalid names reserve the entire socket.
+    #[must_use]
+    pub fn from_socket(
+        id: Uuid,
+        workspace_id: Uuid,
+        scope: IngressScope,
+        (start, end): (u32, u32),
+        protocol: Protocol,
+        listen_ip: &Option<String>,
+        domain: Option<&str>,
+    ) -> Self {
+        let shared_sni = domain.and_then(|name| {
+            if protocol != Protocol::Tcp {
+                return None;
+            }
+            relvo_core::peek::SniPolicy::compile(Some(name), &[], &[]).ok()??;
+            Some(name.to_owned())
+        });
+        Self {
+            id,
+            workspace_id,
+            dedicated_node: None,
+            hold_id: None,
+            scope,
+            start,
+            end,
+            protocol,
+            listen_ip: effective_ip(listen_ip),
+            shared_sni,
+        }
+    }
+
+    /// Compare occupied listeners using the same overlap rules as live
+    /// mutations. Callers can inspect a proposed placement before activation.
+    #[must_use]
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        self.start != 0
+            && other.start != 0
+            && self.start <= other.end
+            && other.start <= self.end
+            && self.scope.overlaps(&other.scope)
+            && proto_overlap(self.protocol, other.protocol)
+            && ip_overlap(&self.listen_ip, &other.listen_ip)
+            && !other.shares(
+                &self.listen_ip,
+                self.shared_sni
+                    .as_deref()
+                    .map(|name| (self.workspace_id, name)),
+            )
+    }
+
+    /// True only for validated exact names eligible for socket sharing.
+    #[must_use]
+    pub fn is_domain_match(&self) -> bool {
+        self.shared_sni.is_some()
+    }
+
     // Identical binds only. A wildcard and a specific address would require
     // separate kernel sockets. An allow list never opts a port rule into sharing.
     fn shares(&self, ip: &str, sni: Option<(Uuid, &str)>) -> bool {
@@ -61,7 +125,7 @@ impl ExistingRoute {
     }
 }
 
-fn persisted_sni(m: &route::Model) -> Option<String> {
+fn persisted_sni(m: &route::Model) -> Option<&str> {
     if m.matcher_type != "tls_sni"
         || m.protocol != "tcp"
         || m.direction != "forward"
@@ -71,9 +135,7 @@ fn persisted_sni(m: &route::Model) -> Option<String> {
     {
         return None;
     }
-    // A malformed legacy matcher must still reserve the entire listener.
-    relvo_core::peek::SniPolicy::compile(Some(&m.matcher_value), &[], &[]).ok()??;
-    Some(m.matcher_value.clone())
+    Some(&m.matcher_value)
 }
 
 #[must_use]
@@ -103,7 +165,33 @@ pub fn proto_overlap(a: Protocol, b: Protocol) -> bool {
 }
 
 pub async fn load_existing<C: ConnectionTrait>(conn: &C) -> Result<Vec<ExistingRoute>, ApiError> {
+    let mut existing = load_routes(conn).await?;
+    existing.extend(
+        holds::load(conn)
+            .await?
+            .into_iter()
+            .map(ExistingRoute::from),
+    );
+    Ok(existing)
+}
+
+/// Read the sockets maintained by the route service, including pending
+/// rollbacks. Reservation providers use this to avoid matching their own rows.
+pub async fn route_listeners<C: ConnectionTrait>(conn: &C) -> Result<Vec<ExistingRoute>, ApiError> {
+    let mut listeners = load_routes(conn).await?;
+    listeners.extend(reservation::retained(&listeners));
+    Ok(listeners)
+}
+
+async fn load_routes<C: ConnectionTrait>(conn: &C) -> Result<Vec<ExistingRoute>, ApiError> {
     let rows = route::Entity::find().all(conn).await.map_err(map_db)?;
+    listeners(conn, &rows).await
+}
+
+async fn listeners<C: ConnectionTrait>(
+    conn: &C,
+    rows: &[route::Model],
+) -> Result<Vec<ExistingRoute>, ApiError> {
     let groups = if rows.iter().any(|r| r.pinned_ingress_node_id.is_none()) {
         scope::group_nodes(conn).await?
     } else {
@@ -125,17 +213,22 @@ pub async fn load_existing<C: ConnectionTrait>(conn: &C) -> Result<Vec<ExistingR
 }
 
 pub(super) fn listener(m: &route::Model, scope: IngressScope) -> Result<ExistingRoute, ApiError> {
-    let (start, end) = route_ports(m);
     Ok(ExistingRoute {
         dedicated_node: super::peer::dedicated_node(m)?,
-        scope,
-        id: m.id,
-        workspace_id: m.workspace_id,
-        start,
-        end,
-        protocol: crate::services::quota::model::parse_enum(&m.protocol, "protocol", m.id)?,
-        listen_ip: effective_ip(&m.listen_ip_override),
-        shared_sni: persisted_sni(m),
+        hold_id: m
+            .guard_policy_json
+            .external_reservation
+            .as_ref()
+            .and_then(|r| r.hold_id),
+        ..ExistingRoute::from_socket(
+            m.id,
+            m.workspace_id,
+            scope,
+            route_ports(m),
+            crate::services::quota::model::parse_enum(&m.protocol, "protocol", m.id)?,
+            &m.listen_ip_override,
+            persisted_sni(m),
+        )
     })
 }
 
@@ -201,7 +294,7 @@ fn check_listener(
     sni: Option<(Uuid, &str)>,
 ) -> Result<(), ApiError> {
     for other in existing {
-        if Some(other.id) == exclude_id || other.start == 0 {
+        if (!other.id.is_nil() && Some(other.id) == exclude_id) || other.start == 0 {
             continue;
         }
         if start <= other.end
@@ -211,6 +304,9 @@ fn check_listener(
             && scope.overlaps(&other.scope)
             && !other.shares(listen_ip, sni)
         {
+            if other.id.is_nil() {
+                return Err(ApiError::new(ErrorCode::Conflict, "listen port conflict"));
+            }
             return Err(with_params(
                 ErrorCode::Conflict,
                 "listen port conflict",
@@ -243,7 +339,7 @@ pub fn workspace_usage(
     let mut count = 0;
     let mut ports = 0;
     for other in existing {
-        if other.workspace_id != workspace_id || Some(other.id) == exclude_id {
+        if other.id.is_nil() || other.workspace_id != workspace_id || Some(other.id) == exclude_id {
             continue;
         }
         count += 1;
@@ -252,7 +348,9 @@ pub fn workspace_usage(
     (count, ports)
 }
 
-pub(super) async fn candidate_nodes<C: ConnectionTrait>(
+/// Lock the group and its candidate nodes in placement order before
+/// reading conflicting listeners. Pass the same transaction through commit.
+pub async fn candidate_nodes<C: ConnectionTrait>(
     conn: &C,
     ingress_group_id: Uuid,
     pinned: Option<Uuid>,
@@ -352,6 +450,22 @@ pub(crate) enum PortRestriction {
 }
 
 impl PortRestriction {
+    fn error(&self) -> ApiError {
+        let reason = match self {
+            Self::OutsidePool => "outside_pool",
+            Self::Reserved => "port_reserved",
+        };
+        with_params(
+            ErrorCode::ValidationFailed,
+            self.message(),
+            [
+                ("listen_port_start".into(), "listen_port_start".into()),
+                ("field".into(), "listen_port_start".into()),
+                ("reason_code".into(), reason.into()),
+            ],
+        )
+    }
+
     pub(crate) fn message(&self) -> &'static str {
         match self {
             Self::OutsidePool => "port outside ingress port pool",
@@ -390,6 +504,20 @@ impl IngressPorts {
     }
 }
 
+/// Apply the same group pool and reserved ranges as route creation.
+pub fn check_pool(nodes: &[node::Model], start: u16, end: u16) -> Result<(), ApiError> {
+    if nodes.is_empty() || start == 0 || end < start {
+        return Err(validation(
+            "listen_port_start",
+            "invalid listener placement",
+        ));
+    }
+    if let Some(reason) = IngressPorts::from_nodes(nodes)?.restriction(start.into(), end.into()) {
+        return Err(reason.error());
+    }
+    Ok(())
+}
+
 /// Resolve listen ports for an input: explicit (matcher/DTO agreement)
 /// or auto-allocated lowest free block from the pool intersection.
 pub async fn resolve_ports<C: ConnectionTrait>(
@@ -411,6 +539,33 @@ pub(super) fn resolve_for_nodes(
     nodes: &[node::Model],
     scope: &IngressScope,
 ) -> Result<(u32, u32), ApiError> {
+    let range = resolve_interval(input, existing, exclude_id, nodes, scope)?;
+    check_expansion(range)?;
+    Ok(range)
+}
+
+pub(super) fn check_expansion((start, end): (u32, u32)) -> Result<(), ApiError> {
+    if expanded_ports(start, end) > MAX_EXPANDED_PORTS {
+        return Err(validation(
+            "listen_port_start",
+            "expanded ports exceed 256 per rule",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn resolve_interval(
+    input: &RouteInput,
+    existing: &[ExistingRoute],
+    exclude_id: Option<Uuid>,
+    nodes: &[node::Model],
+    scope: &IngressScope,
+) -> Result<(u32, u32), ApiError> {
+    let chosen = requested_interval(input)?;
+    allocate_interval(input, existing, exclude_id, nodes, scope, chosen)
+}
+
+fn requested_interval(input: &RouteInput) -> Result<Option<(u32, u32)>, ApiError> {
     let dto_pair = match (input.listen_port_start, input.listen_port_end) {
         (0, 0) => None,
         (s, e) if s == 0 || e == 0 => {
@@ -446,19 +601,24 @@ pub(super) fn resolve_for_nodes(
         (None, b) => b,
     };
 
+    Ok(chosen)
+}
+
+fn allocate_interval(
+    input: &RouteInput,
+    existing: &[ExistingRoute],
+    exclude_id: Option<Uuid>,
+    nodes: &[node::Model],
+    scope: &IngressScope,
+    chosen: Option<(u32, u32)>,
+) -> Result<(u32, u32), ApiError> {
     let available = IngressPorts::from_nodes(nodes)?;
     if let Some((start, end)) = chosen {
         if start == 0 || end > 65_535 || start > end {
             return Err(validation("listen_port_start", "port out of range"));
         }
-        if expanded_ports(start, end) > MAX_EXPANDED_PORTS {
-            return Err(validation(
-                "listen_port_start",
-                "expanded ports exceed 256 per rule",
-            ));
-        }
         if let Some(reason) = available.restriction(start, end) {
-            return Err(validation("listen_port_start", reason.message()));
+            return Err(reason.error());
         }
         return Ok((start, end));
     }
@@ -466,24 +626,8 @@ pub(super) fn resolve_for_nodes(
     // Auto-allocate a single port: intersection minus reserved minus
     // ephemeral minus overlapping listeners on these ingress nodes.
     let listen_ip = effective_ip(&input.listen_ip_override);
-    let occupied: Intervals = normalize(
-        existing
-            .iter()
-            .chain(&reservation::retained(existing))
-            .filter(|o| {
-                Some(o.id) != exclude_id
-                    && o.start > 0
-                    && ip_overlap(&listen_ip, &o.listen_ip)
-                    && proto_overlap(input.protocol, o.protocol)
-                    && scope.overlaps(&o.scope)
-            })
-            .map(|o| (o.start, o.end))
-            .collect(),
-    );
-    let mut free = subtract(&available.pool, &available.reserved);
-    free = subtract(&free, &vec![(1, 1023)]);
-    free = subtract(&free, &vec![EPHEMERAL_RANGE]);
-    free = subtract(&free, &occupied);
+    let occupied = occupied_ports(existing, exclude_id, scope, &listen_ip, input.protocol);
+    let free = automatic_ports(&available.free(&occupied));
     match free.first() {
         Some(&(s, _)) => Ok((s, s)),
         None => Err(with_params(
@@ -492,4 +636,37 @@ pub(super) fn resolve_for_nodes(
             [("requested_ports".into(), "1".into())],
         )),
     }
+}
+
+fn occupied_ports(
+    existing: &[ExistingRoute],
+    exclude_id: Option<Uuid>,
+    scope: &IngressScope,
+    listen_ip: &str,
+    protocol: Protocol,
+) -> Intervals {
+    normalize(
+        existing
+            .iter()
+            .chain(&reservation::retained(existing))
+            .filter(|o| {
+                Some(o.id) != exclude_id
+                    && o.start > 0
+                    && ip_overlap(listen_ip, &o.listen_ip)
+                    && proto_overlap(protocol, o.protocol)
+                    && scope.overlaps(&o.scope)
+            })
+            .map(|o| (o.start, o.end))
+            .collect(),
+    )
+}
+
+impl IngressPorts {
+    fn free(&self, occupied: &[(u32, u32)]) -> Intervals {
+        subtract(&subtract(&self.pool, &self.reserved), occupied)
+    }
+}
+
+fn automatic_ports(explicit: &[(u32, u32)]) -> Intervals {
+    subtract(explicit, &[(1, 1023), EPHEMERAL_RANGE])
 }

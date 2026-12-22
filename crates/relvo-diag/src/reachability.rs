@@ -11,7 +11,8 @@ use relvo_proto::v1::{
     DiagSegmentResult, DnsPolicy, ReachabilityProbeRequest, ReachabilityProbeResult,
 };
 use relvo_transport::frame::{FrameCmd, MAX_TARGET_LEN, RvFrameHeader};
-use tokio::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 
 use crate::tcping::within;
@@ -68,7 +69,7 @@ pub enum AuthenticatedLeg<'a> {
 /// One active diagnostic per node, followed by a cooldown. Share this gate
 /// across every [`DiagnosticScope::bind_with_gate`] call on the node.
 pub struct DiagnosticGate {
-    cooldown_until: Mutex<Option<std::time::Instant>>,
+    cooldown_until: Arc<Mutex<Option<std::time::Instant>>>,
     cooldown: Duration,
 }
 
@@ -81,15 +82,16 @@ impl DiagnosticGate {
     #[must_use]
     pub fn with_cooldown(cooldown: Duration) -> Self {
         Self {
-            cooldown_until: Mutex::new(None),
+            cooldown_until: Arc::new(Mutex::new(None)),
             cooldown,
         }
     }
 
-    pub(crate) fn try_acquire(&self) -> Result<DiagnosticPermit<'_>, CoreError> {
+    pub fn try_acquire(&self) -> Result<DiagnosticPermit, CoreError> {
         let cooldown_until = self
             .cooldown_until
-            .try_lock()
+            .clone()
+            .try_lock_owned()
             .map_err(|_| CoreError::PolicyDenied("diagnostic already active".into()))?;
         if cooldown_until.is_some_and(|until| std::time::Instant::now() < until) {
             return Err(CoreError::PolicyDenied("diagnostic cooldown active".into()));
@@ -108,12 +110,12 @@ impl Default for DiagnosticGate {
 }
 
 /// Holds the node gate until the diagnostic finishes or is cancelled.
-pub struct DiagnosticPermit<'a> {
-    cooldown_until: MutexGuard<'a, Option<std::time::Instant>>,
+pub struct DiagnosticPermit {
+    cooldown_until: OwnedMutexGuard<Option<std::time::Instant>>,
     cooldown: Duration,
 }
 
-impl Drop for DiagnosticPermit<'_> {
+impl Drop for DiagnosticPermit {
     fn drop(&mut self) {
         // Publish the cooldown before releasing the same lock used for admission.
         *self.cooldown_until = Some(std::time::Instant::now() + self.cooldown);
@@ -127,7 +129,7 @@ pub struct DiagnosticScope<'a> {
     frame: RvFrameHeader,
     leg: AuthenticatedLeg<'a>,
     final_egress: bool,
-    gate: &'a DiagnosticGate,
+    pub(crate) gate: &'a DiagnosticGate,
 }
 
 impl<'a> DiagnosticScope<'a> {
@@ -189,7 +191,7 @@ impl<'a> DiagnosticScope<'a> {
                 hop_ttl: 1,
                 rule_id: route.rule_id,
                 cmd: FrameCmd::DiagEcho,
-                remaining_hops: vec![],
+                plan: None,
                 target: authority,
                 grant: None,
             },
@@ -200,7 +202,7 @@ impl<'a> DiagnosticScope<'a> {
         })
     }
 
-    pub fn acquire(&self) -> Result<DiagnosticPermit<'_>, CoreError> {
+    pub fn acquire(&self) -> Result<DiagnosticPermit, CoreError> {
         self.gate.try_acquire()
     }
 

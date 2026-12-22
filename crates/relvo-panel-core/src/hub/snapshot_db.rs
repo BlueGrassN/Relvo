@@ -15,9 +15,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait,
-    FromQueryResult, IsolationLevel, QueryFilter, QuerySelect, QueryTrait, SqliteTransactionMode,
-    TransactionOptions, TransactionTrait,
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, DbBackend, EntityTrait, IsolationLevel,
+    QueryFilter, QuerySelect, SqliteTransactionMode, TransactionOptions, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -32,20 +31,27 @@ use crate::services::route::view::input_from_model;
 use crate::state::AssignedStreams;
 
 mod grants;
+mod guards;
+mod local;
+mod rows;
 mod rule;
 mod source;
-mod weighted;
 
 #[derive(Clone, Copy)]
-enum Audience {
+enum Audience<'a> {
     DirectPreview,
-    Session { udp_mux: bool },
+    Session {
+        udp_mux: bool,
+        live: Option<&'a super::Hub>,
+    },
 }
 
 /// DB-backed [`super::seams::SnapshotSource`].
 pub struct DbSnapshotSource {
     db: DatabaseConnection,
     cluster_epoch: String,
+    inspection: OnceLock<Arc<dyn super::inspection::InspectionSource>>,
+    flow: OnceLock<Arc<dyn super::flow::FlowCoordinator>>,
     grants: OnceLock<Arc<dyn GrantSource>>,
     streams: OnceLock<AssignedStreams>,
 }
@@ -56,6 +62,8 @@ impl DbSnapshotSource {
         Self {
             db,
             cluster_epoch: cluster_epoch.into(),
+            inspection: OnceLock::new(),
+            flow: OnceLock::new(),
             grants: OnceLock::new(),
             streams: OnceLock::new(),
         }
@@ -70,7 +78,7 @@ impl DbSnapshotSource {
     /// In PostgreSQL READ COMMITTED would let one snapshot mix members
     /// from one committed route version with hops from another. Lock the
     /// addressed generation until its negotiated view is durably recorded.
-    async fn build(&self, node_id: Uuid, audience: Audience) -> Result<Projection, ApiError> {
+    async fn build(&self, node_id: Uuid, audience: Audience<'_>) -> Result<Projection, ApiError> {
         let publish = matches!(audience, Audience::Session { .. });
         let pg = self.db.get_database_backend() == DbBackend::Postgres;
         let txn = self
@@ -136,7 +144,7 @@ impl DbSnapshotSource {
         topology: &Topology,
         node_id: Uuid,
         node_row: Option<&node::Model>,
-        audience: Audience,
+        audience: Audience<'_>,
     ) -> Result<(NodeSnapshot, bool), ApiError> {
         let config_version = node_row
             .as_ref()
@@ -193,24 +201,18 @@ impl DbSnapshotSource {
             .filter(|(_, members)| members.contains(&node_id))
             .map(|(group, _)| *group)
             .collect();
-        // Decode independently: one invalid persisted guard must not abort
-        // snapshots of every node. SQL/transport errors still fail the read.
-        let query = route::Entity::find()
-            .filter(
-                route::Column::LifecycleState
-                    .ne(crate::dto::enums::RouteLifecycleState::SuspendedPro),
-            )
-            .build(db.get_database_backend());
-        let mut routes = Vec::new();
-        for row in db.query_all_raw(query).await.map_err(map_db)? {
-            let id: Uuid = row.try_get("", "id").map_err(map_db)?;
-            match route::Model::from_query_result(&row, "") {
-                Ok(route) => routes.push(route),
-                Err(error) => {
-                    tracing::warn!(route_id = %id, %error, "withholding undecodable stored route");
-                }
-            }
-        }
+        let mut routes = rows::load(db).await?;
+        // Released reservations survive for late accounting only. They must
+        // not reappear as resumable suspensions in a signed snapshot.
+        routes.retain(|route| !crate::services::route::peer::withdrawn(route));
+        let reserved = routes
+            .iter()
+            .filter_map(|model| {
+                crate::services::route::peer::dedicated_node(model)
+                    .ok()
+                    .flatten()
+            })
+            .collect::<HashSet<_>>();
         let workspaces = routes
             .iter()
             .filter(|r| {
@@ -222,86 +224,165 @@ impl DbSnapshotSource {
             })
             .map(|r| r.workspace_id)
             .collect();
-        let cutoffs = cutoff::load(db, workspaces, chrono::Utc::now())
-            .await
-            .map_err(map_db)?;
+        let at = chrono::Utc::now();
+        let cutoffs = cutoff::load(db, workspaces, at).await.map_err(map_db)?;
         let mut users: BTreeMap<Uuid, String> = BTreeMap::new();
-        let mut access = GroupAccess::default();
+        let mut ordinary = GroupAccess::default();
+        let mut continued = GroupAccess::continued_routes();
         let mut unsupported = Vec::new();
         let mut projected = Vec::new();
         let mut candidates = Vec::new();
-        for model in &routes {
+        let live = match audience {
+            Audience::Session { live, .. } => live,
+            Audience::DirectPreview => None,
+        };
+        let mut waiting = Vec::new();
+        let mut selected = routes.iter().filter_map(|model| {
             let ingress_side = match model.pinned_ingress_node_id {
                 Some(pinned) => pinned == node_id,
                 None => node_groups.contains(&model.ingress_group_id),
             };
             // A direct rule on a different ingress never contributes a leg.
             if !ingress_side && model.hops_json.as_array().is_some_and(Vec::is_empty) {
-                continue;
+                return None;
             }
-            let mut input = match input_from_model(model) {
+            let input = match input_from_model(model) {
                 Ok(input) => input,
                 Err(error) => {
                     // A malformed persisted tunnel must not become a direct route.
                     tracing::warn!(route_id = %model.id, %error, "withholding malformed stored route");
-                    continue;
+                    return None;
                 }
             };
             let hops = &input.hops;
             if !hops.is_empty() && matches!(audience, Audience::DirectPreview) {
-                continue;
+                return None;
             }
-            if !ingress_side && !hops.iter().any(|hop| hop.node_id == node_id) {
-                continue;
+            if !ingress_side
+                && !hops
+                    .iter()
+                    .any(|hop| hop.includes(node_id, |g| node_groups.contains(&g)))
+            {
+                return None;
             }
             if no_new_active && !delivered.contains(&model.id) {
-                continue;
+                return None;
             }
-            if let Some(suspended) =
-                rule::quota_suspension(model, input.protocol, cutoffs.get(&model.workspace_id))
+            Some((model, input))
+        });
+        // Bound the decoded inputs and query only exhausted, eligible owners.
+        let mut pending = std::collections::VecDeque::new();
+        let mut overrides = HashSet::new();
+        loop {
+            if pending.is_empty() {
+                pending.extend(selected.by_ref().take(512));
+                rule::preload_users(db, &mut users, pending.iter().map(|(r, _)| r.workspace_id))
+                    .await?;
+                if let Some(provider) = self.flow.get() {
+                    let exhausted = cutoff::exhausted(pending.iter().map(|(r, _)| *r), &cutoffs);
+                    overrides = if exhausted.is_empty() {
+                        HashSet::new()
+                    } else {
+                        provider.quota_overrides(db, &exhausted, at).await?
+                    };
+                }
+            }
+            let Some((model, mut input)) = pending.pop_front() else {
+                break;
+            };
+            let hops = &input.hops;
+            let workspace = cutoffs.get(&model.workspace_id);
+            // Keep authorization for this exact existing route only. Otherwise
+            // the group check would withdraw a tunnel despite its active guard.
+            let access = if let Some(suspended) = rule::suspension(model, input.protocol, workspace)
             {
-                projected.push((suspended, None));
-                continue;
-            }
+                if model.lifecycle_state != crate::dto::enums::RouteLifecycleState::Active
+                    || !overrides.contains(&(model.workspace_id, model.id))
+                {
+                    projected.push((suspended, None));
+                    continue;
+                }
+                if workspace.is_some_and(|ws| !ws.has_capacity) {
+                    &mut continued
+                } else {
+                    &mut ordinary
+                }
+            } else {
+                &mut ordinary
+            };
             if !hops.is_empty()
                 && model.protocol == "udp"
-                && matches!(audience, Audience::Session { udp_mux: false })
+                && matches!(audience, Audience::Session { udp_mux: false, .. })
             {
                 unsupported.push(model.id);
                 continue;
             }
-            let alternative = if crate::services::route::weighted::requested(&input) {
-                match weighted::project(
-                    db,
-                    topology,
-                    model,
-                    &mut input,
-                    node_id,
-                    self.streams.get().is_some_and(|s| s.weighted_tls),
-                )
-                .await
-                {
+            let streams = self.streams.get().copied().unwrap_or_default();
+            if input.targets.len() > 1
+                && streams
+                    .targets
+                    .is_none_or(|validate| validate(&input).is_err())
+            {
+                tracing::warn!(route_id=%model.id,%node_id,"withholding unregistered target pool");
+                continue;
+            }
+            let mut stages = Vec::new();
+            let extension = if let Some(policy) = streams.policy_for(&input) {
+                let eligible_exit = |hop: &crate::dto::HopDto| {
+                    topology
+                        .assignment(model, std::slice::from_ref(hop), hop.node_id, false, None)
+                        .is_ok_and(|a| a.role == i32::from(relvo_proto::v1::TunnelRole::Egress))
+                };
+                match policy.authorize(db, &mut input).await.and_then(|plan| {
+                    if plan.shared_egress_group != input.shared_egress_group {
+                        return Err(crate::services::quota::validation(
+                            "hops",
+                            "billing group changed",
+                        ));
+                    }
+                    if !plan.stages.is_empty() {
+                        stages = plan.stages;
+                        return Ok(None);
+                    }
+                    policy.project(&mut input, plan, node_id, &eligible_exit)
+                }) {
                     Ok(payload) => payload,
                     Err(error) if error.code == crate::error::ErrorCode::InternalError => {
                         return Err(error);
                     }
                     Err(error) => {
-                        tracing::warn!(route_id = %model.id, %node_id, %error, "withholding invalid weighted route");
+                        tracing::warn!(route_id = %model.id, %node_id, %error, "withholding invalid extension route");
                         continue;
                     }
                 }
+            } else if input.hops.iter().any(|h| h.selection.is_some()) {
+                tracing::warn!(route_id = %model.id, "withholding unregistered placement");
+                continue;
             } else {
                 None
             };
             let hops = &input.hops;
+            let source = self.grants.get();
+            let external = match hops.as_slice() {
+                [hop, ..] if hop.origin == crate::dto::enums::NodeOrigin::Peer => {
+                    source.and_then(|s| s.external_binding(model.metadata.as_ref()?))
+                }
+                _ => None,
+            };
             let assignment = if hops.is_empty() {
                 None
             } else {
-                match topology.assignment(model, hops, node_id, self.grants.get().is_some()) {
+                let placement = if stages.is_empty() {
+                    topology.assignment(model, hops, node_id, source.is_some(), external.as_ref())
+                } else {
+                    topology.staged_assignment(model, hops, node_id, &stages, &reserved)
+                };
+                match placement {
                     Ok(role) => {
-                        let egress_groups = hops
-                            .last()
-                            .map_or_else(Vec::new, |h| topology.egress_groups(h.node_id));
+                        let egress_groups = hops.last().map_or_else(Vec::new, |h| {
+                            h.group_id()
+                                .map_or_else(|| topology.egress_groups(h.node_id), |id| vec![id])
+                        });
                         let allowed = if hops
                             .first()
                             .is_some_and(|h| h.origin == crate::dto::enums::NodeOrigin::Peer)
@@ -336,13 +417,27 @@ impl DbSnapshotSource {
                     }
                 }
             };
-            let user_id = rule::workspace_user(db, &mut users, model.workspace_id).await?;
-            let has_grant = hops.iter().any(|h| h.grant_id.is_some());
+            let user_id = users.get(&model.workspace_id).cloned().unwrap_or_default();
+            let mut has_grant = hops.iter().any(|h| h.grant_id.is_some());
             let mut pair = rule::project(model, input, assignment, user_id, &node_status, node_id);
-            if let Some(payload) = alternative {
-                pair.0.hops[0]
-                    .pro_extensions
-                    .insert(relvo_proto::weighted::WEIGHTED_TLS.to_owned(), payload);
+            if let Some(binding) = external {
+                if !local::external(&mut pair.0, &binding) {
+                    continue;
+                }
+                has_grant = pair.0.hops.first().is_some_and(|h| h.grant_id.is_some());
+            }
+            if let Some(extension) = extension {
+                let extensions = match extension.index {
+                    None => &mut pair.0.pro_extensions,
+                    Some(i) => {
+                        let Some(hop) = pair.0.hops.get_mut(i) else {
+                            tracing::warn!(route_id=%model.id,%node_id,"invalid extension attachment point");
+                            continue;
+                        };
+                        &mut hop.pro_extensions
+                    }
+                };
+                extensions.insert(extension.name.to_owned(), extension.payload);
             }
             // Pinned members and group permissions can change after a save.
             // Omit only the revoked rule from the newly signed complete view.
@@ -371,6 +466,27 @@ impl DbSnapshotSource {
                 }
                 candidates.push(pair);
             } else {
+                if relvo_proto::requires_route_stage(&pair.0)
+                    && !pair
+                        .0
+                        .pro_extensions
+                        .contains_key(relvo_proto::stage::CAPABILITY)
+                {
+                    let Ok(ingress) = topology.ingress_nodes(model) else {
+                        continue;
+                    };
+                    match local::project(&mut pair.0, self.epoch(), live, &ingress, &stages) {
+                        Ok(None) => {}
+                        Ok(Some(id)) => {
+                            waiting.push(id);
+                            continue;
+                        }
+                        Err(reason) => {
+                            tracing::warn!(route_id = %model.id, %node_id, reason, "withholding unsupported local route");
+                            continue;
+                        }
+                    }
+                }
                 projected.push(pair);
             }
         }
@@ -386,15 +502,63 @@ impl DbSnapshotSource {
         let mut rules = Vec::with_capacity(projected.len());
         let mut egress_policies = Vec::new();
         let recipient = node_id.to_string();
-        for (rule, policy) in projected {
+        projected.retain(|(rule, _)| {
             if rule.tunnel_assignment.is_some()
-                && let Err(reason) = relvo_proto::validate_tunnel_assignment(&rule, &recipient)
+                && let Err(reason) = relvo_proto::validate_tunnel_assignment(rule, &recipient)
             {
                 tracing::warn!(route_id = %rule.rule_id, %node_id, reason, "withholding invalid tunnel assignment");
-                continue;
+                return false;
+            }
+            true
+        });
+        self.attach_guards(db, node_id, topology, &routes, &mut projected, at)
+            .await?;
+        let user_rates: BTreeMap<_, _> = crate::entity::node_user_rate::Entity::find()
+            .filter(crate::entity::node_user_rate::Column::NodeId.eq(node_id))
+            .all(db)
+            .await
+            .map_err(map_db)?
+            .into_iter()
+            .map(|r| (r.user_id.to_string(), r))
+            .collect();
+        for (mut rule, mut policy) in projected {
+            if rule
+                .tunnel_assignment
+                .as_ref()
+                .is_none_or(|a| a.role == i32::from(relvo_proto::v1::TunnelRole::Ingress))
+                && let Some(rate) = user_rates.get(&rule.user_id)
+            {
+                let target = rule.rate_limit.get_or_insert_with(Default::default);
+                target.user_upload_bytes_per_sec = u64::try_from(rate.upload_bps)
+                    .map_err(|_| ApiError::internal("invalid user limit"))?
+                    / 8;
+                target.user_download_bytes_per_sec = u64::try_from(rate.download_bps)
+                    .map_err(|_| ApiError::internal("invalid user limit"))?
+                    / 8;
+            }
+            if rule.hops.is_empty()
+                && let Some(direct) = &mut policy
+            {
+                direct.guard.clone_from(&rule.guard);
+                direct.rate_limit.clone_from(&rule.rate_limit);
             }
             rules.push(rule);
             egress_policies.extend(policy);
+        }
+        local::record_waiting(db, node_id, &waiting).await?;
+        if matches!(audience, Audience::Session { .. })
+            && let Some(provider) = self.flow.get()
+        {
+            use relvo_proto::v1::{CutoffMode, RouteLifecycleState, RuleSpec};
+            for (id, protocol) in provider.withdrawals(db, node_id).await? {
+                rules.push(RuleSpec {
+                    rule_id: id.to_string(),
+                    protocol: protocol.into(),
+                    lifecycle_state: RouteLifecycleState::SuspendedExpired.into(),
+                    cutoff_mode: CutoffMode::ForceTerminate.into(),
+                    ..Default::default()
+                });
+            }
         }
         rules.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
         egress_policies.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));

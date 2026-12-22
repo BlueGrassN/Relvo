@@ -16,7 +16,7 @@ pub struct Model {
     pub used_bytes: i64,
     pub reset_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
-    #[sea_orm(unique)]
+    pub read_only: bool,
     pub external_ref: Option<String>,
     pub metadata: Option<Value>,
 }

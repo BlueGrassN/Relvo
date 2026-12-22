@@ -91,6 +91,7 @@ async fn dedicated_runtime_will_not_install_a_direct_listener() {
     let mut node = dedicated(&key, &dir.0);
     let mut direct = rule(EXIT, TunnelRole::Ingress, 0);
     direct.tunnel_assignment = None;
+    direct.pro_extensions.clear();
     direct.hops.clear();
     let f = full(&key, direct, false);
     let report = node.apply_full_snapshot(&f, now()).await.unwrap();

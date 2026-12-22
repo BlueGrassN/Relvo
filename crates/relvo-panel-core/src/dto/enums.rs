@@ -7,11 +7,8 @@
 //!
 //! For node status, lifecycle, cutoff, DNS, port mapping and sync state,
 //! REST uses the database vocabulary. The service layer translates
-//! between REST and protobuf. Two exceptions, `ProxyProtoMode` and
-//! `OutboundProxyProto`, follow transport semantics
-//! (`auto_accept|v1_only|v2_only`, `tcp_stream|udp_dgram|auto`).
-//! The database strings are ambiguous because inbound and outbound
-//! wire values are deliberately disjoint (protocol.md).
+//! between REST and protobuf. The inbound and outbound PROXY protocol
+//! versions use separate, non-overlapping active numeric tags.
 //! `#[derive(Default)]` variants mark the REST-side default only;
 //! they do not correspond to the proto `*_UNSPECIFIED` zero values.
 
@@ -50,7 +47,7 @@ pub enum NodeOrigin {
 }
 
 /// Per-node NIC billing direction, blueprint §5 `NODE.node_billing_direction`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeBillingDirection {
     NicTxOnly,
@@ -79,7 +76,7 @@ pub enum NodeGroupRole {
 }
 
 /// Group-level billing direction; distinct from the per-node NIC direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeGroupBillingDirection {
     BothSum,
@@ -118,7 +115,7 @@ pub enum RouteLifecycleState {
     Suspended,
     ExpiredSuspended,
     QuotaExceeded,
-    SuspendedPro,
+    SuspendedExtension,
 }
 
 /// Route listener matcher kind, blueprint §5 `ROUTE.matcher_type`.
@@ -192,27 +189,27 @@ pub enum ResetCycle {
     Rolling30d,
 }
 
-/// Inbound PROXY protocol acceptance (`off | auto_accept | v1_only | v2_only`).
+/// Inbound PROXY protocol. Enabled modes require `trusted_proxies`.
+/// `v1` requires TCP. `auto` accepts either version over TCP and only v2 over UDP.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyProtoMode {
     #[default]
     Off,
-    AutoAccept,
-    V1Only,
-    V2Only,
+    V1,
+    V2,
+    Auto,
 }
 
-/// Outbound (egress) PROXY protocol emission. Wire values are deliberately
-/// disjoint from `ProxyProtoMode` 2..=4; see `docs/protocol.md`.
+/// Outbound PROXY protocol. `v1` requires TCP. `v2` uses STREAM at the
+/// beginning of a TCP connection or DGRAM on the first datagram of a UDP session.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutboundProxyProto {
     #[default]
     Off,
-    TcpStream,
-    UdpDgram,
-    Auto,
+    V1,
+    V2,
 }
 
 /// Per-node sync state of a route, blueprint §5 `ROUTE_NODE_STATUS.state`
@@ -220,6 +217,8 @@ pub enum OutboundProxyProto {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncState {
+    Received,
+    Bound,
     Synced,
     #[default]
     Pending,
@@ -308,8 +307,8 @@ mod tests {
                 "quota_exceeded",
             ),
             (
-                serde_json::to_string(&RouteLifecycleState::SuspendedPro).expect("ser"),
-                "suspended_pro",
+                serde_json::to_string(&RouteLifecycleState::SuspendedExtension).expect("ser"),
+                "suspended_extension",
             ),
             (
                 serde_json::to_string(&MatcherType::TlsSni).expect("ser"),
@@ -332,12 +331,12 @@ mod tests {
                 "rolling_30d",
             ),
             (
-                serde_json::to_string(&ProxyProtoMode::V1Only).expect("ser"),
-                "v1_only",
+                serde_json::to_string(&ProxyProtoMode::V1).expect("ser"),
+                "v1",
             ),
             (
-                serde_json::to_string(&OutboundProxyProto::UdpDgram).expect("ser"),
-                "udp_dgram",
+                serde_json::to_string(&OutboundProxyProto::V2).expect("ser"),
+                "v2",
             ),
             (
                 serde_json::to_string(&SyncState::Synced).expect("ser"),
@@ -363,6 +362,22 @@ mod tests {
         for (actual, expected) in cases {
             assert_eq!(actual, format!("\"{expected}\""));
         }
+    }
+
+    #[test]
+    fn proxy_settings_reject_non_version_names() {
+        for retired in [
+            "auto_accept",
+            "v1_only",
+            "v2_only",
+            "tcp_stream",
+            "udp_dgram",
+        ] {
+            let value = serde_json::json!(retired);
+            assert!(serde_json::from_value::<ProxyProtoMode>(value.clone()).is_err());
+            assert!(serde_json::from_value::<OutboundProxyProto>(value).is_err());
+        }
+        assert!(serde_json::from_value::<OutboundProxyProto>(serde_json::json!("auto")).is_err());
     }
 
     #[test]

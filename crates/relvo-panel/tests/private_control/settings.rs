@@ -248,3 +248,105 @@ async fn occupied_port_on_reboot_keeps_web_access_and_allows_retry() {
     reboot.stop.send_replace(true);
     timeout(BOUND, reboot.job).await.unwrap().unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn ordered_aliases_survive_signed_push_and_real_supervisor_fallback() {
+    let panel = Panel::start().await;
+    let name = "ordered-addresses";
+    let id = panel.enroll(name).await;
+    let mut supervisor = panel.supervisor(id.clone(), name);
+    supervisor.agent_config.agent_endpoints.clear();
+    let config = supervisor.agent_config.clone();
+    let task = tokio::spawn(relvo_agent::supervisor::run(supervisor));
+    panel.status(id.node_id, true, "online").await;
+    let port = u16::try_from(panel.configured().await["port"].as_u64().unwrap()).unwrap();
+    let forwarded = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let external = forwarded.local_addr().unwrap().port();
+
+    // Explicit private bind on 127.0.0.1. The first advertised IP is
+    // unreachable, the second forwards TLS unmodified, including client auth.
+    let data = json!({"host":"127.0.0.2","port":port,"alternates":[
+        {"host":"LocalHost.","port":external}, {"host":"::1","port":external}
+    ]});
+    for invalid in [
+        json!([{"host":"127.0.0.2","port":port}]),
+        json!([{"host":"a.Example.","port":external},{"host":"A.example","port":external}]),
+        json!([{"host":"*.example","port":port}]),
+        json!([{"host":"x.node.relvo.internal","port":port}]),
+        json!([{"host":"127.0.0.1","port":0}]),
+        json!(
+            (0..64)
+                .map(|i| json!({"host":format!("node{i}.example"),"port":port}))
+                .collect::<Vec<_>>()
+        ),
+    ] {
+        let mut rejected = data.clone();
+        rejected["alternates"] = invalid;
+        let response = panel.settings("PUT").json(&rejected).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    assert_eq!(panel.configured().await["alternates"], json!([]));
+    panel
+        .settings("POST")
+        .json(&data)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(panel.configured().await["alternates"], json!([]));
+    panel
+        .settings("PUT")
+        .json(&data)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let expected = vec![
+        format!("wss://127.0.0.2:{port}{SECRET}/agent-ws"),
+        format!("wss://localhost:{external}{SECRET}/agent-ws"),
+        format!("wss://[::1]:{external}{SECRET}/agent-ws"),
+    ];
+    timeout(BOUND, async {
+        loop {
+            let current = load_identity(&config, &panel.dir.path).unwrap();
+            if current.agent_endpoints == expected {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("signed update did not reach durable storage");
+    assert_eq!(
+        panel.enroll("ordered-fresh").await.agent_endpoints,
+        expected
+    );
+    panel.stop.send_replace(true);
+    timeout(BOUND, panel.job).await.unwrap().unwrap().unwrap();
+    let reboot = Panel::fixture_on(panel.dir, true, port).await;
+    let alias = tokio::spawn(async move {
+        let (mut upstream, _) = forwarded.accept().await.unwrap();
+        let mut actual = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::io::copy_bidirectional(&mut upstream, &mut actual)
+            .await
+            .unwrap()
+    });
+    assert_eq!(reboot.assembled.state.control_endpoints(), expected);
+    assert_eq!(
+        reboot.configured().await["alternates"],
+        json!([
+            {"host":"localhost","port":external}, {"host":"::1","port":external}
+        ])
+    );
+    reboot.status(id.node_id, true, "online").await;
+    task.abort();
+    let _ = task.await;
+    let (sent, received) = timeout(BOUND, alias).await.unwrap().unwrap();
+    assert!(sent > 0 && received > 0);
+    reboot.stop.send_replace(true);
+    timeout(BOUND, reboot.job).await.unwrap().unwrap().unwrap();
+}

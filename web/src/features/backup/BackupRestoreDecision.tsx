@@ -72,7 +72,9 @@ export function BackupRestoreDecision({
           <li id={scopeNote}>{t('restore.preflightScope')}</li>
           <li id={isolationNote}>{t('restore.isolationWarning')}</li>
         </ul>
-        {report ? (
+        {report?.requires_offline_import ? (
+          <p role="status" className="font-medium">{t('restore.offlineImport')}</p>
+        ) : report ? (
           <>
             <label className="flex items-start gap-1.5 text-sm">
               <input

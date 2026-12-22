@@ -5,13 +5,14 @@ use std::time::Instant;
 
 use relvo_proto::v1::DnsPolicy;
 use relvo_transport::frame::{
-    FLAG_HAS_GRANT, FrameCmd, FrameError, RvFrameHeader, read_header, write_header,
+    FLAG_HAS_GRANT, FLAG_PROXY_PROTO, FrameCmd, FrameError, RvFrameHeader, proxy::Origin,
+    read_header, write_header,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use super::grant_budget::Lease;
+use super::FlowPermit;
 use super::{
     EgressPolicy, TunnelServerModule, TunnelStream, denied, diagnostic, forward, handshake, mux,
     open_stream,
@@ -37,30 +38,58 @@ impl TunnelServerModule {
                 let mut io = stream.io();
                 let header = handshake(read_header(&mut io)).await?;
                 let frame = header.map_err(frame_error)?;
-                if self.inner.transports.is_assigned_stream(&source.scheme)
-                    && (frame.cmd != FrameCmd::TcpConnect
-                        || !frame.remaining_hops.is_empty()
-                        || frame.flags != 0)
-                {
-                    return Err(denied("assigned stream requires a single TCP hop"));
+                if matches!(
+                    frame.cmd,
+                    FrameCmd::TcpConnect | FrameCmd::UdpStream | FrameCmd::UdpMux
+                ) {
+                    let local = self.inner.policy.route_stage(frame.rule_id);
+                    if local.map(|s| s.plan) != frame.plan
+                        || local.is_some_and(|s| {
+                            s.remaining.checked_add(1) != Some(frame.hop_ttl)
+                                || peer_node_id.is_none()
+                                || !self.inner.transports.supports_native_route(&source.scheme)
+                        })
+                    {
+                        return Err(denied("unrecognised route plan or invalid edge position"));
+                    }
                 }
                 if frame.flags == relvo_transport::frame::FLAG_REVERSE_DIR {
+                    // park enforces the exact registration command, header,
+                    // authenticated peer, transport capability and placement.
                     return Ok((frame, None));
                 }
-                // Only no-flags and grant-only frames proceed. A presented
-                // grant is verified BEFORE relay/egress/diag dispatch and
-                // fail-closed when no verifier is configured; every other
-                // flag bit combination is denied as before.
-                if frame.cmd == FrameCmd::UdpMux && frame.flags != 0 {
-                    return Err(denied("UdpMux does not accept flags or grants"));
+                if self.inner.transports.is_assigned_stream(&source.scheme)
+                    && ((frame.cmd != FrameCmd::TcpConnect
+                        && !(frame.cmd == FrameCmd::UdpMux
+                            && self.inner.transports.is_assigned_udp(&source.scheme)))
+                        || frame.plan.is_some()
+                        || !matches!(frame.flags, 0 | FLAG_PROXY_PROTO))
+                {
+                    return Err(denied("unsupported assigned stream command or hop"));
                 }
-                let lease = if frame.flags == FLAG_HAS_GRANT {
+                // A client origin is only meaningful on a separately
+                // authenticated data path. Never combine it with a grant.
+                let lease = if frame.flags == FLAG_PROXY_PROTO {
+                    if peer_node_id.is_none_or(|id| id.is_nil())
+                        || !matches!(
+                            frame.cmd,
+                            FrameCmd::TcpConnect | FrameCmd::UdpStream | FrameCmd::UdpMux
+                        )
+                    {
+                        return Err(denied("unauthorized proxy flags"));
+                    }
+                    None
+                } else if frame.flags == FLAG_HAS_GRANT {
                     let grant = frame
                         .grant
                         .as_ref()
                         .ok_or_else(|| denied("grant flag set without grant"))?;
-                    let verified = self.verify_presented_grant(grant, frame.rule_id).await?;
-                    Some(self.check_budget(&frame, &verified)?)
+                    if frame.cmd != FrameCmd::TcpConnect
+                        || (frame.plan.is_some() && frame.hop_ttl != 2)
+                    {
+                        return Err(denied("expected an authorized TCP edge"));
+                    }
+                    Some(self.verify_presented_grant(grant, frame.rule_id).await?)
                 } else if frame.flags != 0 {
                     return Err(denied("unsupported RV frame flags"));
                 } else {
@@ -73,6 +102,15 @@ impl TunnelServerModule {
             return self
                 .park(stream, session, peer_node_id, &source, &frame, permit)
                 .await;
+        }
+        if frame.cmd == FrameCmd::UdpMux && self.inner.transports.is_assigned_udp(&source.scheme) {
+            let TunnelStream::Boxed(control) = stream else {
+                return Err(denied("missing authenticated UDP session"));
+            };
+            let owner = session
+                .as_ref()
+                .ok_or_else(|| denied("missing authenticated UDP session"))?;
+            stream = TunnelStream::Boxed(owner.clone().udp_mux(control, false)?);
         }
         self.admission
             .run(
@@ -89,7 +127,7 @@ impl TunnelServerModule {
         peer_node_id: Option<Uuid>,
         source: diagnostic::AcceptedSource,
         mut frame: RvFrameHeader,
-        lease: Option<Lease>,
+        lease: Option<Box<dyn FlowPermit>>,
     ) -> Result<(), CoreError> {
         let io = stream.io();
         frame.hop_ttl = decrement_hop_ttl(frame.hop_ttl)?;
@@ -101,6 +139,7 @@ impl TunnelServerModule {
                 peer,
                 peer_node_id,
                 &frame,
+                &self.inner.transports,
             )?)
         } else {
             None
@@ -110,7 +149,7 @@ impl TunnelServerModule {
                 .endpoint
                 .as_deref()
                 .ok_or_else(|| denied("unregistered diagnostic scope"))?;
-            if frame.hop_ttl != 0 || !frame.remaining_hops.is_empty() {
+            if frame.hop_ttl != 0 || frame.plan.is_some() {
                 return Err(denied(
                     "diagnostic throughput scope must be one adjacent hop",
                 ));
@@ -125,42 +164,33 @@ impl TunnelServerModule {
             );
             return diagnostic::bounded(policy.diagnostic_throughput(diag)).await;
         }
-        if frame.remaining_hops.len() > usize::from(frame.hop_ttl) {
-            return Err(GuardError::HopTtlExhausted.into());
-        }
-        if let Some(hop) = frame.remaining_hops.first() {
-            let approved = policy.relay_on(&source.scheme, peer, peer_node_id, &frame);
-            let (node, target) = approved.ok_or_else(|| denied("relay not approved"))?;
-            check_relay(hop, node, target)?;
-            frame.remaining_hops.remove(0);
-            // Connect, stream open and the RV frame write share one cumulative
-            // establishment deadline instead of one timeout per segment.
-            let attempt = async {
-                let session = forward::dial_hop(&self.inner.transports, target, node).await?;
-                let mut dst = open_stream(session.as_ref()).await?;
-                write_header(&mut dst, &frame).await.map_err(frame_error)?;
-                dst.flush().await?;
-                if shared.is_some() {
-                    relvo_transport::frame::udp_mux::require_ready(&mut dst).await?;
-                }
-                Ok::<_, CoreError>((dst, session))
-            };
-            let (mut dst, _session) = timeout(forward::ESTABLISH_DEADLINE, attempt)
-                .await
-                .map_err(|_| TransportError::Timeout)??;
-            let idle = self.idle_timeout();
-            let metrics = self.metrics_for_rule(frame.rule_id);
-            if shared.is_some() {
-                return mux::relay(io, &mut dst, idle, self.rate_buckets(), metrics).await;
+        if frame.plan.is_some() && frame.hop_ttl > 0 {
+            let (node, target) = policy
+                .relay_on(&source.scheme, peer, peer_node_id, &frame)
+                .ok_or_else(|| denied("relay not approved"))?;
+            if node.is_nil() || !self.inner.transports.supports_native_route(&target.scheme) {
+                return Err(denied("invalid local relay decision"));
             }
-            let meter = forward::Meter::new(frame.cmd, metrics.as_deref());
-            if let Some(buckets) = self.rate_buckets() {
-                forward::copy_bidirectional_paced(io, &mut dst, Some(&buckets), idle, meter)
-                    .await?;
+            // Admission above checked both the peer and its presentation.
+            // Never forward a credential to the next node. The permit still
+            // covers both directions, including idle sessions and expiry.
+            if lease.is_some() {
+                frame.flags = 0;
+                frame.grant = None;
+            }
+            let relay = self.relay(
+                io,
+                peer_node_id,
+                (node, target),
+                &frame,
+                lease.as_deref(),
+                shared.is_some(),
+            );
+            return if let Some(auth) = lease.as_deref() {
+                auth.run(Box::pin(relay)).await
             } else {
-                forward::copy_bidirectional_counted(io, &mut dst, idle, meter).await?;
-            }
-            return Ok(());
+                relay.await
+            };
         }
         if frame.cmd == FrameCmd::DiagEcho {
             // Echo is served only on the accepted leg, mirroring throughput:
@@ -180,11 +210,11 @@ impl TunnelServerModule {
         }
         let egress = policy.egress_on(&source.scheme, peer, peer_node_id, &frame);
         let egress = egress.ok_or(CoreError::RouteNotFound(frame.rule_id))?;
-        if let Some(lease) = &lease {
+        super::record_stage(&frame, peer_node_id, None, false);
+        if let Some(lease) = lease.as_deref() {
             return lease
                 .run(Box::pin(self.egress(
                     stream,
-                    peer,
                     egress,
                     &frame,
                     Some(lease),
@@ -192,17 +222,99 @@ impl TunnelServerModule {
                 )))
                 .await;
         }
-        self.egress(stream, peer, egress, &frame, None, shared.as_ref())
+        self.egress(stream, egress, &frame, None, shared.as_ref())
             .await
+    }
+
+    async fn relay(
+        &self,
+        io: &mut dyn relvo_transport::AsyncStream,
+        peer_node_id: Option<Uuid>,
+        (node, target): (Uuid, &crate::TunnelEndpoint),
+        frame: &RvFrameHeader,
+        lease: Option<&dyn FlowPermit>,
+        shared: bool,
+    ) -> Result<(), CoreError> {
+        // Connect, stream open and the RV frame write share one cumulative
+        // establishment deadline instead of one timeout per segment.
+        let proxy = frame.flags == FLAG_PROXY_PROTO;
+        let attempt = async {
+            let origin = if proxy && !shared {
+                Some(Origin::read(io).await?)
+            } else {
+                None
+            };
+            if let Some(auth) = lease {
+                auth.reserve().await?;
+            }
+            let session = if target
+                .pro_extensions
+                .keys()
+                .any(|key| relvo_proto::stage::is_policy(key))
+            {
+                self.inner
+                    .policy
+                    .relay_selector(frame.rule_id)
+                    .ok_or_else(|| denied("missing relay selection policy"))?
+                    .connect_relay(
+                        frame,
+                        peer_node_id.ok_or_else(|| denied("missing predecessor"))?,
+                        &self.inner.transports,
+                        forward::ESTABLISH_DEADLINE,
+                    )
+                    .await?
+            } else {
+                forward::dial_hop(&self.inner.transports, target, node).await?
+            };
+            let mut dst = open_stream(session.as_ref()).await?;
+            write_header(&mut dst, frame).await.map_err(frame_error)?;
+            if let Some(origin) = origin {
+                origin.write(&mut dst).await?;
+            }
+            dst.flush().await?;
+            if shared {
+                relvo_transport::frame::udp_mux::require_ready(&mut dst).await?;
+            }
+            Ok::<_, CoreError>((dst, session))
+        };
+        let (mut dst, session) = timeout(forward::ESTABLISH_DEADLINE, attempt)
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+        super::record_stage(
+            frame,
+            peer_node_id,
+            Some(session.as_ref()),
+            target.via_endpoint.is_some(),
+        );
+        let idle = self.idle_timeout();
+        let metrics = self.metrics_for_rule(frame.rule_id);
+        if shared {
+            return mux::relay(io, &mut dst, idle, self.rate_buckets(), metrics, proxy).await;
+        }
+        let meter = forward::Meter::new(frame.cmd, metrics.as_deref());
+        if let Some(auth) = lease {
+            forward::copy_bidirectional_paced(
+                &mut auth.meter(io),
+                &mut auth.meter(&mut dst),
+                self.rate_buckets().as_deref(),
+                idle,
+                meter,
+            )
+            .await?;
+        } else if let Some(buckets) = self.rate_buckets() {
+            forward::copy_bidirectional_paced(io, &mut dst, Some(&buckets), idle, meter).await?;
+        } else {
+            forward::copy_bidirectional_counted(io, &mut dst, idle, meter).await?;
+        }
+        Ok(())
     }
 
     async fn egress(
         &self,
-        stream: TunnelStream,
-        peer: SocketAddr,
+        mut stream: TunnelStream,
         policy: &EgressPolicy,
         frame: &RvFrameHeader,
-        lease: Option<&Lease>,
+        lease: Option<&dyn FlowPermit>,
         shared: Option<&mux::Permit>,
     ) -> Result<(), CoreError> {
         check_egress_rule(frame.rule_id, Some(&policy.rule))?;
@@ -233,12 +345,7 @@ impl TunnelServerModule {
         let pool = self.inner.splice_pool.as_deref();
         let mut last = CoreError::BlockedTarget("no usable egress address".into());
         let resolver = &self.inner.dns;
-        // Mode/metadata validation before resolution (fail-closed
-        // with its own diagnosis; per-candidate encoding below).
-        let outbound = forward::uses_proxy_v2(policy, frame.cmd)?;
-        if shared.is_some() && (outbound || policy.proxy.is_some()) {
-            return Err(denied("UdpMux does not support outbound Proxy Protocol"));
-        }
+        let origin = forward::origin(policy, frame, &mut stream).await?;
         // DNS resolution, each dial attempt and the outbound Proxy Protocol
         // prefix write share one cumulative establishment deadline.
         let deadline = Instant::now() + forward::ESTABLISH_DEADLINE;
@@ -258,6 +365,7 @@ impl TunnelServerModule {
                 shared,
                 mux::Destination {
                     candidates,
+                    proxy: frame.flags == FLAG_PROXY_PROTO,
                     allow_lan,
                     opts,
                     deadline,
@@ -269,11 +377,7 @@ impl TunnelServerModule {
             .await;
         }
         for addr in candidates {
-            // Per-connection PP metadata: source is the accepted tunnel
-            // peer, destination is this resolved candidate. A metadata
-            // or mode error fails closed before dialing (retrying the
-            // next candidate cannot fix it).
-            let prefix = forward::proxy_prefix(policy, frame.cmd, peer, addr)?;
+            let prefix = forward::proxy_prefix(origin, frame.cmd, addr)?;
             let attempt = async {
                 let addr = validate_resolved_endpoint(addr, allow_lan)?;
                 Ok::<_, CoreError>(handshake(forward::dial(addr, &opts, frame.cmd)).await??)
@@ -289,7 +393,7 @@ impl TunnelServerModule {
                         prefix,
                         pool,
                         forward::ForwardOpts {
-                            lease,
+                            permit: lease,
                             idle_timeout: self.idle_timeout(),
                             deadline: Some(deadline),
                             rate_buckets: self.rate_buckets(),
@@ -319,31 +423,4 @@ fn dns_error(error: DnsError) -> CoreError {
         | DnsError::ZeroDestinationPort => CoreError::BlockedTarget(error.to_string()),
         _ => io::Error::other(error).into(),
     }
-}
-
-fn check_relay(
-    hop: &relvo_transport::frame::NextHopSpec,
-    node: Uuid,
-    target: &crate::TunnelEndpoint,
-) -> Result<(), CoreError> {
-    let scheme = match hop.scheme_code {
-        1 => "raw",
-        2 => "tls",
-        3 => "wss",
-        4 => "cdn_wss",
-        _ => return Err(denied("unsupported RV hop scheme")),
-    };
-    if node != hop.next_node_id
-        || target.scheme != scheme
-        || target.endpoint != hop.endpoint
-        || target.via_endpoint != hop.via_endpoint
-    {
-        return Err(denied("next hop does not match the approved route"));
-    }
-    if (matches!(scheme, "tls" | "wss") && node == Uuid::nil())
-        || (matches!(scheme, "raw" | "cdn_wss") && node != Uuid::nil())
-    {
-        return Err(denied("next hop node binding violates nil convention"));
-    }
-    Ok(())
 }

@@ -15,6 +15,14 @@ async fn connected_clients(ingress: std::net::SocketAddr) -> Vec<UdpSocket> {
     clients
 }
 
+async fn request_round(clients: &[UdpSocket], round: u8) {
+    for (id, c) in clients[..CLIENTS].iter().enumerate() {
+        c.send(&[0, u8::try_from(id).unwrap(), round, 255])
+            .await
+            .unwrap();
+    }
+}
+
 async fn exercise(segments: u8) {
     let answer = fixture();
     let dns = Dns::bind().await;
@@ -29,11 +37,7 @@ async fn exercise(segments: u8) {
             let mut buf = [0; 512];
             for round in 0..3u8 {
                 // All 8 requests outstanding before the first response.
-                for (id, c) in clients[..CLIENTS].iter().enumerate() {
-                    c.send(&[0, u8::try_from(id).unwrap(), round, 255])
-                        .await
-                        .unwrap();
-                }
+                request_round(&clients, round).await;
                 let mut peers = HashSet::new();
                 for _ in 0..CLIENTS {
                     let (len, peer) = origin.recv_from(&mut buf).await.unwrap();
@@ -85,13 +89,8 @@ async fn exercise(segments: u8) {
             assert_eq!(&buf[..len], b"fresh");
             drain_hops(&chain.meters, 3, 5);
             if segments == 3 {
-                super::route::replace_target(
-                    &mut chain.manager,
-                    chain.ingress,
-                    &chain.meters[0],
-                    segments,
-                )
-                .await;
+                super::route::replace_target(&mut chain.manager, chain.ingress, &chain.meters[0])
+                    .await;
                 timeout(Duration::from_millis(500), async {
                     while chain.meters[0].active_udp_sessions.load() != 0 {
                         tokio::task::yield_now().await;
@@ -105,6 +104,19 @@ async fn exercise(segments: u8) {
                         .await
                         .is_err()
                 );
+            } else {
+                // Removing a KeepExisting listener preserves its established
+                // association without admitting new client addresses.
+                chain.manager.apply(&[]).await.unwrap();
+                clients[1].send(b"blocked").await.unwrap();
+                clients[0].send(b"drain").await.unwrap();
+                let (len, peer) = origin.recv_from(&mut buf).await.unwrap();
+                assert_eq!(peer, new_peer);
+                assert_eq!(&buf[..len], b"drain");
+                origin.send_to(b"yes", peer).await.unwrap();
+                let len = clients[0].recv(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], b"yes");
+                drain_hops(&chain.meters, 5, 3);
             }
             chain.manager.shutdown().await;
         };

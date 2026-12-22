@@ -5,12 +5,12 @@ export const BATCH_OP_KINDS = ['replace_target', 'switch_ingress', 'switch_egres
 export type BatchOpKind = typeof BATCH_OP_KINDS[number];
 export interface BatchOpParams {
   targets?: TargetDto[]; ingress_group_id?: string; pinned_ingress_node_id?: string;
-  egress_node_id?: string; egress_endpoint?: string;
+  egress_group_id?: string; egress_node_id?: string; egress_endpoint?: string;
   bandwidth_up_bps?: number | null; bandwidth_down_bps?: number | null;
   tags?: string[]; sort_orders?: { route_id: string; sort_order: number }[];
 }
-export interface BatchOpsRequest { mode: BatchMode; op: BatchOpKind; route_ids: string[]; params: BatchOpParams }
-export interface BatchOpItemResult { index: number; route_id: string; ok: boolean; error?: ApiErrorBody | null }
+export interface BatchOpsRequest { mode: BatchMode; op: BatchOpKind; route_ids: string[]; params: BatchOpParams; expected_revisions?: Record<string, string> }
+export interface BatchOpItemResult { index: number; route_id: string; ok: boolean; skipped?: boolean; error?: ApiErrorBody | null }
 export interface BatchOpsResponse { mode: BatchMode; op: BatchOpKind; results: BatchOpItemResult[] }
 
 type SubmittedBatch = Readonly<Pick<BatchOpsRequest, 'mode' | 'op'>> & { readonly route_ids: readonly string[] };
@@ -22,7 +22,7 @@ const UNKNOWN = { kind: 'unknown' } as const;
 const ERROR_CODES = {
   UNAUTHORIZED: true, FORBIDDEN: true, NOT_FOUND: true, BAD_REQUEST: true, CONFLICT: true,
   RATE_LIMITED: true, LOOP_DETECTED: true, QUOTA_EXCEEDED: true, SSRF_BLOCKED: true,
-  VALIDATION_FAILED: true, PRO_FEATURE_REQUIRED: true, INTERNAL_ERROR: true,
+  VALIDATION_FAILED: true, INTERNAL_ERROR: true,
 } satisfies Record<ApiErrorBody['code'], true>;
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -37,12 +37,12 @@ function isBatchOpKind(value: unknown): value is BatchOpKind {
 function isItemError(value: unknown): value is ApiErrorBody {
   const body = record(value);
   if (!body) return false;
-  const { code, message, params, request_id } = body;
-  const entries = record(params);
+  const { code, message, details, request_id } = body;
+  const entries = record(details);
   return typeof code === 'string' && Object.hasOwn(ERROR_CODES, code)
     && typeof message === 'string' && entries !== null
     && Object.values(entries).every((entry) => typeof entry === 'string')
-    && (request_id == null || typeof request_id === 'string');
+    && typeof request_id === 'string' && request_id.length > 0;
 }
 
 /** Acknowledgement is not evidence for another request or an incomplete result. */

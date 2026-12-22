@@ -94,6 +94,7 @@ describe('manual backup API (mocked fetch, no archive or network)', () => {
       app_version: 'fixture-version',
     },
     ca_verified: true,
+    requires_offline_import: false,
   };
 
   beforeEach(() => {
@@ -131,6 +132,7 @@ describe('manual backup API (mocked fetch, no archive or network)', () => {
     ['restart string', { restart_required: 'true', validation: report }],
     ['missing validation', { restart_required: true }],
     ['failed CA verification', { restart_required: true, validation: { ...report, ca_verified: false } }],
+    ['offline-only database', { restart_required: true, validation: { ...report, requires_offline_import: true } }],
     ['missing manifest', { restart_required: true, validation: { ca_verified: true } }],
     ['invalid timestamp', {
       restart_required: true,

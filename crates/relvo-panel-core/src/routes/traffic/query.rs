@@ -20,7 +20,9 @@ use axum::extract::{Extension, Path, Query, State};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use crate::dto::billing::{NodeTrafficRollupResponse, TrafficRollupQuery, TrafficRollupResponse};
+use crate::dto::billing::{
+    InterfaceTrafficResponse, NodeTrafficRollupResponse, TrafficRollupQuery, TrafficRollupResponse,
+};
 use crate::dto::enums::BucketType;
 use crate::dto::envelope::{ApiResponse, PageQuery, PageResponse};
 use crate::error::ApiError;
@@ -111,6 +113,40 @@ pub async fn get_route_rollups(
     ))))
 }
 
+async fn operator_service(
+    state: &AppState,
+    auth: Option<&Extension<AuthSubject>>,
+    node_id: Uuid,
+) -> Result<RollupService, ApiError> {
+    let subject = authenticate(auth)?;
+    if subject.role != "super_admin" {
+        return Err(ApiError::forbidden(
+            "node traffic rollups are operator-only",
+        ));
+    }
+    authorize_read(state, subject, None).await?;
+    let service = RollupService::new(state.db.clone());
+    if !service.node_exists(node_id).await? {
+        return Err(ApiError::not_found("node not found"));
+    }
+    Ok(service)
+}
+
+/// `GET /traffic/nodes/{node_id}/interfaces`. Includes other processes in
+/// the host namespace and therefore requires the same operator role.
+pub async fn get_interface_rollups(
+    State(state): State<AppState>,
+    authenticated: Option<Extension<AuthSubject>>,
+    Path(node_id): Path<Uuid>,
+    Query(list): Query<RollupListQuery>,
+) -> Result<Json<ApiResponse<PageResponse<InterfaceTrafficResponse>>>, ApiError> {
+    let service = operator_service(&state, authenticated.as_ref(), node_id).await?;
+    let rows = service
+        .interface_rollups(node_id, &list.rollup_query(), &list.page_query())
+        .await?;
+    Ok(Json(ApiResponse::new(rows)))
+}
+
 /// `GET /traffic/nodes/{node_id}/rollups`
 pub async fn get_node_rollups(
     State(state): State<AppState>,
@@ -118,18 +154,7 @@ pub async fn get_node_rollups(
     Path(node_id): Path<Uuid>,
     Query(list): Query<RollupListQuery>,
 ) -> Result<Json<ApiResponse<PageResponse<NodeTrafficRollupResponse>>>, ApiError> {
-    let subject = authenticate(authenticated.as_ref())?;
-    // Node rollups are operator-only (nodes have no owner).
-    if subject.role != "super_admin" {
-        return Err(ApiError::forbidden(
-            "node traffic rollups are operator-only",
-        ));
-    }
-    authorize_read(&state, subject, None).await?;
-    let service = RollupService::new(state.db.clone());
-    if !service.node_exists(node_id).await? {
-        return Err(ApiError::not_found("node not found"));
-    }
+    let service = operator_service(&state, authenticated.as_ref(), node_id).await?;
     let page = list.page_query();
     let rows = service.node_rollups(node_id, &list.rollup_query()).await?;
     let total = rows.len();

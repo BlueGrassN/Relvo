@@ -5,16 +5,15 @@
 //! UDP tunnel ingress (`serve_udp_tunnel` stays in `dispatcher.rs`); both
 //! share the single-grant RV frame handshake in `dial_tunnel_cmd`.
 
-use super::{DIAL_TIMEOUT, MAX_TUNNEL_HOPS, TcpModule, WeightedExits};
+use super::{DIAL_TIMEOUT, TcpModule};
 use crate::CoreError;
-use crate::{
-    BoxedStream, ResolvedHop, RouteDecision, TargetEndpoint, TunnelEndpoint, TunnelSession,
-};
-use relvo_proto::weighted::WEIGHTED_TLS;
+use crate::{BoxedStream, RouteDecision, TargetEndpoint, TunnelEndpoint, TunnelSession};
 use relvo_transport::frame::{
-    DEFAULT_HOP_TTL, FLAG_HAS_GRANT, FrameCmd, NextHopSpec, RvFrameHeader, write_header,
+    DEFAULT_HOP_TTL, FLAG_HAS_GRANT, FrameCmd, RvFrameHeader, write_header,
 };
-use std::net::Ipv6Addr;
+use relvo_transport::frame::{FLAG_PROXY_PROTO, proxy::Origin};
+use relvo_transport::proxy_proto::ProxyProtoMode;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::{io, sync::Arc};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
@@ -28,9 +27,20 @@ impl TcpModule {
         &self,
         route: &RouteDecision,
         target: &TargetEndpoint,
+        client: SocketAddr,
     ) -> Result<(BoxedStream, Arc<dyn TunnelSession>), CoreError> {
-        self.dial_tunnel_cmd(route, target, FrameCmd::TcpConnect)
-            .await
+        let mode = self.config.outbound_proxy_mode;
+        let origin = (mode != ProxyProtoMode::Off)
+            .then(|| Origin::new(client, mode))
+            .transpose()?;
+        self.dial_tunnel_cmd(
+            route,
+            target,
+            FrameCmd::TcpConnect,
+            origin,
+            origin.is_some(),
+        )
+        .await
     }
 
     /// Opens one `UdpStream` tunnel leg for a UDP association admitted by
@@ -40,8 +50,12 @@ impl TcpModule {
         &self,
         route: &RouteDecision,
         target: &TargetEndpoint,
+        source: Option<SocketAddr>,
     ) -> Result<(BoxedStream, Arc<dyn TunnelSession>), CoreError> {
-        self.dial_tunnel_cmd(route, target, FrameCmd::UdpStream)
+        let origin = source
+            .map(|client| Origin::new(client, ProxyProtoMode::V2Only))
+            .transpose()?;
+        self.dial_tunnel_cmd(route, target, FrameCmd::UdpStream, origin, origin.is_some())
             .await
     }
 
@@ -49,8 +63,10 @@ impl TcpModule {
         &self,
         route: &RouteDecision,
         target: &TargetEndpoint,
+        send_v2: bool,
     ) -> Result<(BoxedStream, Arc<dyn TunnelSession>), CoreError> {
-        self.dial_tunnel_cmd(route, target, FrameCmd::UdpMux).await
+        self.dial_tunnel_cmd(route, target, FrameCmd::UdpMux, None, send_v2)
+            .await
     }
 
     async fn dial_tunnel_cmd(
@@ -58,15 +74,14 @@ impl TcpModule {
         route: &RouteDecision,
         target: &TargetEndpoint,
         cmd: FrameCmd,
+        origin: Option<Origin>,
+        proxy: bool,
     ) -> Result<(BoxedStream, Arc<dyn TunnelSession>), CoreError> {
-        // Outbound Proxy Protocol on a tunnel leg is applied at the
-        // egress node from its local egress policy (per-connection
-        // source/destination metadata is built there); ingress never
-        // writes a PP header on the tunnel leg and never sets
-        // FLAG_PROXY_PROTO, which the tunnel server would deny.
         let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
-        let (first, remaining) = route.hops.split_first().ok_or_else(invalid)?;
-        if route.hops.len() > MAX_TUNNEL_HOPS || target.host.is_empty() || target.port == 0 {
+        let [first] = route.hops.as_slice() else {
+            return Err(invalid().into());
+        };
+        if target.host.is_empty() || target.port == 0 {
             return Err(invalid().into());
         }
         let endpoint = TunnelEndpoint {
@@ -78,137 +93,199 @@ impl TcpModule {
             auth_credential: first.tunnel_credential.clone(),
             pro_extensions: first.pro_extensions.clone(),
         };
-        // The RV frame carries a single grant slot: the first hop's
-        // grant, presented to the receiving node (which verifies it
-        // fail-closed). Grants provisioned on later hops are not
-        // presented on this leg — relay forwards the frame grant
-        // unchanged — so warn loudly instead of dropping silently.
-        if remaining.iter().any(|hop| hop.grant.is_some()) {
-            tracing::warn!(
-                rule_id = %route.rule_id,
-                "grant provisioned on a non-first hop is not presented (single frame grant slot)"
-            );
+        let mut frame = ingress_header(route.rule_id, first, target, cmd)?;
+        if proxy {
+            if first.node_id.is_nil() || frame.grant.is_some() {
+                return Err(invalid().into());
+            }
+            frame.flags = FLAG_PROXY_PROTO;
         }
-        let grant: Option<relvo_transport::frame::GrantAuth> = first
-            .grant
-            .as_ref()
-            .map(relvo_transport::frame::GrantAuth::from);
-        let frame = RvFrameHeader {
-            flags: if grant.is_some() { FLAG_HAS_GRANT } else { 0 },
-            hop_ttl: DEFAULT_HOP_TTL,
-            rule_id: route.rule_id,
-            cmd,
-            remaining_hops: remaining.iter().map(next_hop).collect::<Result<_, _>>()?,
-            target: if target.host.parse::<Ipv6Addr>().is_ok() {
-                format!("[{}]:{}", target.host, target.port)
-            } else {
-                format!("{}:{}", target.host, target.port)
-            },
-            grant,
-        };
         // The whole tunnel handshake (connect_hop, stream open, frame write)
         // shares the same cumulative DIAL_TIMEOUT ceiling as direct dials.
-        if first.scheme == crate::tunnel_server::RETURN_TLS {
-            if !remaining.is_empty()
-                || frame.grant.is_some()
+        if let Some(scheme) = crate::tunnel_server::return_transport(&first.scheme) {
+            if frame.grant.is_some()
                 || first.node_id.is_nil()
                 || !matches!(cmd, FrameCmd::TcpConnect | FrameCmd::UdpMux)
             {
                 return Err(invalid().into());
             }
-            return self.dial_return(first.node_id, &frame).await;
+            return self
+                .dial_return(first.node_id, scheme, &frame, origin)
+                .await;
         }
-        let attempt =
-            async {
-                // Enforced expected-node rule: tls/wss always authenticate via
-                // connect_hop. Other schemes connect plainly, but when the hop
-                // carries a non-nil expected node the session must report it as
-                // its authenticated peer_node_id, else fail closed with Auth.
-                // A nil expected node is the only no-binding case.
-                let session =
-                    if first.pro_extensions.contains_key(WEIGHTED_TLS) {
-                        if !remaining.is_empty() || cmd != FrameCmd::TcpConnect {
-                            return Err(invalid().into());
-                        }
-                        let pair = WeightedExits::from_hop(first).map_err(|_| invalid())?;
-                        let index = route.pro_extensions.get(WEIGHTED_TLS).ok_or_else(invalid)?;
-                        pair.connect(self, index).await?
-                    } else if matches!(endpoint.scheme.as_str(), "tls" | "wss") {
-                        self.transports
-                            .connect_hop(&endpoint, first.node_id)
-                            .await?
-                    } else {
-                        let session = self.transports.connect(&endpoint).await?;
-                        if first.node_id != Uuid::nil()
-                            && session.peer_node_id() != Some(first.node_id)
-                        {
-                            if let Err(error) = session.close().await {
-                                tracing::warn!(%error, "closing mismatched-peer hop session");
-                            }
-                            Err::<(), CoreError>(crate::TransportError::Auth(format!(
-                        "peer node mismatch for scheme {}: expected {}, authenticated {:?}",
-                        endpoint.scheme, first.node_id, session.peer_node_id()
-                    )).into())?;
-                        }
-                        session
-                    };
-                let mut stream = session.open_stream().await?;
-                write_header(&mut stream, &frame)
-                    .await
-                    .map_err(io::Error::other)?;
-                stream.flush().await?;
-                if cmd == FrameCmd::UdpMux {
-                    relvo_transport::frame::udp_mux::require_ready(&mut stream).await?;
+        let attempt = async {
+            // Enforced expected-node rule: tls/wss always authenticate via
+            // connect_hop. Other schemes connect plainly, but when the hop
+            // carries a non-nil expected node the session must report it as
+            // its authenticated peer_node_id, else fail closed with Auth.
+            // A nil expected node is the only no-binding case.
+            let session = if first.pro_extensions.keys().any(|key| {
+                relvo_proto::is_ingress_policy(key) || relvo_proto::stage::is_policy(key)
+            }) {
+                if cmd != FrameCmd::TcpConnect
+                    && !(cmd == FrameCmd::UdpMux
+                        && frame.plan.is_some()
+                        && self.selector.datagram_plan() == frame.plan)
+                {
+                    return Err(invalid().into());
                 }
-                Ok::<_, CoreError>((stream, session))
+                self.selector
+                    .connect_ingress(route, &self.transports, DIAL_TIMEOUT)
+                    .await?
+            } else if self.transports.supports_native_route(&endpoint.scheme)
+                || self.transports.is_assigned_stream(&endpoint.scheme)
+            {
+                if cmd == FrameCmd::UdpMux
+                    && self.transports.is_assigned_stream(&endpoint.scheme)
+                    && !self.transports.is_assigned_udp(&endpoint.scheme)
+                {
+                    return Err(invalid().into());
+                }
+                self.transports
+                    .connect_hop(&endpoint, first.node_id)
+                    .await?
+            } else {
+                let session = self.transports.connect(&endpoint).await?;
+                if first.node_id != Uuid::nil() && session.peer_node_id() != Some(first.node_id) {
+                    if let Err(error) = session.close().await {
+                        tracing::warn!(%error, "closing mismatched-peer hop session");
+                    }
+                    Err::<(), CoreError>(
+                        crate::TransportError::Auth(format!(
+                            "peer node mismatch for scheme {}: expected {}, authenticated {:?}",
+                            endpoint.scheme,
+                            first.node_id,
+                            session.peer_node_id()
+                        ))
+                        .into(),
+                    )?;
+                }
+                session
             };
+            let mut stream = session.open_stream().await?;
+            write_request(&mut stream, &frame, origin).await?;
+            let opened = self
+                .finish_dial(cmd, &endpoint.scheme, stream, session)
+                .await?;
+            crate::tunnel_server::record_stage(
+                &frame,
+                None,
+                Some(opened.1.as_ref()),
+                endpoint.via_endpoint.is_some(),
+            );
+            Ok(opened)
+        };
         match timeout(DIAL_TIMEOUT, attempt).await {
             Ok(result) => result,
             Err(_) => Err(CoreError::Io(io::ErrorKind::TimedOut.into())),
         }
     }
+
+    // Both orientations acknowledge the mux before the transport can
+    // exchange records outside the reliable stream.
+    async fn finish_dial(
+        &self,
+        cmd: FrameCmd,
+        scheme: &str,
+        mut stream: BoxedStream,
+        session: Arc<dyn TunnelSession>,
+    ) -> Result<(BoxedStream, Arc<dyn TunnelSession>), CoreError> {
+        if cmd == FrameCmd::UdpMux {
+            relvo_transport::frame::udp_mux::require_ready(&mut stream).await?;
+            if self.transports.is_assigned_udp(scheme) {
+                stream = session.clone().udp_mux(stream, true)?;
+            }
+        }
+        Ok((stream, session))
+    }
+
     async fn dial_return(
         &self,
         peer: Uuid,
+        scheme: &str,
         frame: &RvFrameHeader,
+        origin: Option<Origin>,
     ) -> Result<(BoxedStream, Arc<dyn TunnelSession>), CoreError> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
         timeout(DIAL_TIMEOUT, async {
-            let (mut stream, session) = self.transports.reverse.take(peer, frame.rule_id).await;
-            if session.peer_node_id() != Some(peer) {
+            let key = relvo_transport::reverse::ReturnPeer::new(peer, scheme);
+            let (mut stream, session) = self.transports.reverse.take(key, frame.rule_id).await;
+            if session.peer_node_id() != Some(peer) || !session.return_valid().await {
                 return Err(invalid().into());
             }
-            write_header(&mut stream, frame)
-                .await
-                .map_err(io::Error::other)?;
-            stream.flush().await?;
+            write_request(&mut stream, frame, origin).await?;
             let mut ready = [0; 3];
             tokio::io::AsyncReadExt::read_exact(&mut stream, &mut ready).await?;
-            if &ready != b"RV1" {
+            if &ready != b"RV2" {
                 return Err(invalid().into());
             }
-            if frame.cmd == FrameCmd::UdpMux {
-                relvo_transport::frame::udp_mux::require_ready(&mut stream).await?;
-            }
-            Ok((stream, session))
+            self.finish_dial(frame.cmd, scheme, stream, session).await
         })
         .await
         .map_err(|_| CoreError::Io(io::ErrorKind::TimedOut.into()))?
     }
 }
 
-fn next_hop(hop: &ResolvedHop) -> Result<NextHopSpec, CoreError> {
-    let scheme_code = match hop.scheme.as_str() {
-        "raw" => 1,
-        "tls" => 2,
-        "wss" => 3,
-        "cdn_wss" => 4,
-        scheme => return Err(crate::TransportError::UnsupportedScheme(scheme.to_owned()).into()),
-    };
-    Ok(NextHopSpec {
-        next_node_id: hop.node_id,
-        scheme_code,
-        endpoint: hop.endpoint.clone(),
-        via_endpoint: hop.via_endpoint.clone(),
+async fn write_request(
+    stream: &mut BoxedStream,
+    frame: &RvFrameHeader,
+    origin: Option<Origin>,
+) -> io::Result<()> {
+    write_header(stream, frame)
+        .await
+        .map_err(io::Error::other)?;
+    if let Some(origin) = origin {
+        origin.write(stream).await?;
+    }
+    stream.flush().await
+}
+
+fn ingress_header(
+    rule_id: Uuid,
+    first: &crate::ResolvedHop,
+    target: &TargetEndpoint,
+    cmd: FrameCmd,
+) -> io::Result<RvFrameHeader> {
+    let grant: Option<relvo_transport::frame::GrantAuth> = first
+        .grant
+        .as_ref()
+        .map(relvo_transport::frame::GrantAuth::from);
+    let stage = ingress_stage(first, cmd)?;
+    Ok(RvFrameHeader {
+        flags: if grant.is_some() { FLAG_HAS_GRANT } else { 0 },
+        hop_ttl: stage.map_or(DEFAULT_HOP_TTL, |s| s.remaining),
+        rule_id,
+        cmd,
+        plan: stage.map(|s| s.plan),
+        target: if target.host.parse::<Ipv6Addr>().is_ok() {
+            format!("[{}]:{}", target.host, target.port)
+        } else {
+            format!("{}:{}", target.host, target.port)
+        },
+        grant,
     })
+}
+
+fn ingress_stage(
+    first: &crate::ResolvedHop,
+    cmd: FrameCmd,
+) -> io::Result<Option<relvo_proto::stage::Stage>> {
+    let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+    let stage = first
+        .pro_extensions
+        .get(relvo_proto::stage::CAPABILITY)
+        .map(|v| relvo_proto::stage::Stage::parse(v).map_err(|_| invalid()))
+        .transpose()?;
+    if stage.is_some_and(|s| {
+        s.remaining == 0
+            || first.node_id.is_nil()
+            || !first.valid_stage_metadata()
+            || first.tunnel_credential.is_some()
+            || !matches!(cmd, FrameCmd::TcpConnect | FrameCmd::UdpMux)
+            || relvo_proto::diag::native_scheme(&first.scheme).is_none()
+            || (first.grant.is_some() && (cmd != FrameCmd::TcpConnect || s.remaining != 2))
+    }) {
+        return Err(invalid());
+    }
+    Ok(stage)
 }

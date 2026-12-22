@@ -1,6 +1,6 @@
 //! Append-only security audit log (`security_event`).
 //!
-//! Community-minimal taxonomy (not the Pro full audit/Diff report):
+//! Security events include
 //! login outcomes, lockout triggers/unlocks, session revocation /
 //! force-kick, invite lifecycle, registration outcomes, and
 //! settings/alert-config changes. Callers build `detail` from typed
@@ -10,6 +10,8 @@
 //! or webhook/SMTP secret cannot be persisted here by accident —
 //! whether smuggled under a benign key (`"note": "password=…"`)
 //! or a credential key (`"code": "<invite plaintext>"`).
+
+pub mod operation;
 
 use std::fmt;
 use std::sync::Arc;
@@ -40,6 +42,8 @@ pub const ACTION_REGISTRATION_SUCCEEDED: &str = "registration.succeeded";
 pub const ACTION_REGISTRATION_FAILED: &str = "registration.failed";
 pub const ACTION_REGISTRATION_MODE_CHANGED: &str = "registration.mode_changed";
 pub const ACTION_SETTINGS_UPDATED: &str = "security.settings_updated";
+pub const ACTION_ALERT_TEST_REQUESTED: &str = "alert.test_requested";
+pub const ACTION_ALERT_TEST_FINISHED: &str = "alert.test_finished";
 pub const ACTION_ALERT_CONFIG_UPDATED: &str = "alert.config_updated";
 
 pub const OUTCOME_SUCCESS: &str = "success";

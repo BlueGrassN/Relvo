@@ -85,8 +85,7 @@ impl ControlDialer for WssControlDialer {
             // Re-read the identity cell per dial: a silently
             // renewed certificate/CA takes effect on the next
             // connection attempt with no dialer re-assembly.
-            let ca_bundle_pem = self.identity.ca_bundle_pem();
-            let certificate = self.identity.certificate();
+            let (certificate, ca_bundle_pem) = self.identity.credentials();
             let config =
                 pinned_client_config(&self.policy, ca_bundle_pem.as_str(), &certificate, pins)?;
             let server_name = ServerName::try_from(endpoint.server_name.clone())

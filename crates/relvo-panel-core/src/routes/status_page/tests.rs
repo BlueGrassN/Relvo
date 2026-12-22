@@ -100,6 +100,7 @@ mod suite {
             multiplier_bps: Set(10_000),
             overhead_factor_bps: Set(10_000),
             allow_private_targets: Set(false),
+            source_policy: Set(None),
         }
         .insert(&db)
         .await
@@ -234,7 +235,9 @@ mod suite {
             node_id: Set(node_id),
             state: Set(state.to_owned()),
             last_error: Set("sync-error-secret".to_owned()),
+            reported_version: Set(7),
             applied_version: Set(7),
+            actual_listen_port: Set(None),
             updated_at: Set(updated_at),
         }
         .insert(db)
@@ -270,7 +273,7 @@ mod suite {
         let n2 = seed_node(&w.db, "beta-node", "online").await;
         let (sender, _receiver) = tokio::sync::mpsc::channel(1);
         w.state.hub_registry.insert(n1, sender);
-        let _n3 = seed_node(&w.db, "gamma-node", "weird-status").await;
+        let n3 = seed_node(&w.db, "gamma-node", "weird-status").await;
         let r1 = seed_route(&w.db, w.ws, w.group, "active", "18200").await;
         let r2 = seed_route(&w.db, w.ws, w.group, "suspended", "18201").await;
         let at = Utc
@@ -280,6 +283,8 @@ mod suite {
         seed_status(&w.db, r1, n1, "synced", at).await;
         seed_status(&w.db, r2, n1, "pending", at).await;
         seed_status(&w.db, r1, n2, "failed", at).await;
+        seed_status(&w.db, r2, n2, "received", at).await;
+        seed_status(&w.db, r1, n3, "bound", at).await;
 
         let app = router().with_state(w.state.clone());
         let (status, headers, body) = get_status(app).await;
@@ -301,6 +306,9 @@ mod suite {
         assert_eq!(v["data"]["route_counts"]["suspended"], 1);
         assert_eq!(v["data"]["sync_counts"]["synced"], 1);
         assert_eq!(v["data"]["sync_counts"]["pending"], 1);
+        assert_eq!(v["data"]["sync_counts"]["received"], 1);
+        assert_eq!(v["data"]["sync_counts"]["bound"], 1);
+        assert_eq!(v["data"]["sync_counts"]["total"], 5);
         assert_eq!(v["data"]["sync_counts"]["failed"], 1);
         let nodes = v["data"]["nodes"].as_array().expect("nodes");
         assert_eq!(nodes.len(), 3);
@@ -333,6 +341,57 @@ mod suite {
             "config_version",
         ] {
             assert!(!body.contains(forbidden), "leaked {forbidden}: {body}");
+        }
+        w.close().await;
+    }
+
+    #[tokio::test]
+    async fn status_page_masks_all_positive_stages_after_a_panel_restart() {
+        use crate::entity::node_snapshot_view;
+        use crate::hub::db::DbRouteStatusSink;
+
+        let w = setup().await;
+        let id = seed_node(&w.db, "restarting", "online").await;
+        node::ActiveModel {
+            id: Set(id),
+            config_version: Set(7),
+            ..Default::default()
+        }
+        .update(&w.db)
+        .await
+        .unwrap();
+        node_snapshot_view::ActiveModel {
+            node_id: Set(id),
+            version: Set(7),
+            fingerprint: Set(vec![1; 32]),
+            confirmed_hash: Set(Some(vec![2; 32])),
+            status_pending: Set(false),
+        }
+        .insert(&w.db)
+        .await
+        .unwrap();
+        for (i, state) in ["received", "bound", "synced", "failed", "withdrawn"]
+            .iter()
+            .enumerate()
+        {
+            let port = (18_200 + i).to_string();
+            let rule = seed_route(&w.db, w.ws, w.group, "active", &port).await;
+            seed_status(&w.db, rule, id, state, Utc::now()).await;
+        }
+        for live in [true, false] {
+            if !live {
+                DbRouteStatusSink::reset_on_startup(&w.db).await.unwrap();
+            }
+            let (code, _, body) = get_status(router().with_state(w.state.clone())).await;
+            assert_eq!(code, HttpStatus::OK);
+            let response: Value = serde_json::from_str(&body).unwrap();
+            let counts = &response["data"]["sync_counts"];
+            assert_eq!(counts["total"], 4);
+            assert_eq!(counts["failed"], 1);
+            assert_eq!(counts["pending"], if live { 0 } else { 3 });
+            for state in ["received", "bound", "synced"] {
+                assert_eq!(counts[state], i32::from(live));
+            }
         }
         w.close().await;
     }

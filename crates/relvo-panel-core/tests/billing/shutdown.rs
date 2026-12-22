@@ -12,7 +12,7 @@ const BUDGET: Duration = Duration::from_secs(3);
 const SHORT: Duration = Duration::from_millis(30);
 
 async fn blocked(f: &Fixture) -> (BillingService, DatabaseTransaction) {
-    let mut options = ConnectOptions::new(format!("sqlite://{}", f.path.display()));
+    let mut options = ConnectOptions::new(f.sqlite.as_ref().unwrap().url());
     options.max_connections(1);
     let db = Database::connect(options).await.unwrap();
     let held = db.begin().await.unwrap();
@@ -160,4 +160,40 @@ async fn concurrent_shutdown_callers_observe_a_failed_request_flush() {
     assert!(request.await.unwrap().is_err());
     assert!(first.await.unwrap().is_err());
     assert_eq!(route_used(&f.db, f.route).await, 0);
+}
+
+#[tokio::test]
+async fn disconnected_page_drains_between_live_reports_and_can_be_replayed() {
+    let f = fixture().await;
+    let (svc, held) = blocked(&f).await;
+    let first = svc.enqueue(f.node, report(&f, 1)).await.unwrap();
+    let writer = tokio::spawn({
+        let svc = svc.clone();
+        async move { svc.flush_pending().await }
+    });
+    wait_until_dequeued(&svc).await;
+    let page = relvo_proto::v1::TrafficBatchPage {
+        reports: vec![replay::report(&f, 2), replay::report(&f, 3)],
+    };
+    // The only connection is held above, so the page can enter the queue
+    // but cannot commit or obtain a receipt before this waiter is dropped.
+    assert!(
+        timeout(SHORT, svc.ingest_page(f.node, &page))
+            .await
+            .is_err()
+    );
+    assert_eq!(svc.pending_count(), 1);
+    let last = svc.enqueue(f.node, report(&f, 4)).await.unwrap();
+    svc.begin_shutdown();
+    let retry = svc.ingest_page(f.node, &page).await.unwrap_err();
+    assert_eq!(retry.code, ErrorCode::RateLimited);
+    held.rollback().await.unwrap();
+    assert_eq!(svc.shutdown_and_drain(BUDGET).await.unwrap(), 2);
+    assert_eq!(writer.await.unwrap().unwrap(), 1);
+    assert_eq!(first.await.unwrap().unwrap().seq_id, 1);
+    assert_eq!(last.await.unwrap().unwrap().seq_id, 4);
+    assert_eq!(route_used(&f.db, f.route).await, 206);
+    let ack = f.svc.ingest_page(f.node, &page).await.unwrap();
+    assert_eq!((ack.seq_id, ack.accepted_items), (2, 2));
+    assert_eq!(route_used(&f.db, f.route).await, 206);
 }

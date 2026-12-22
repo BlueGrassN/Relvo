@@ -26,6 +26,45 @@ message TrafficBatchReport {
   reserved 100 to 199;
 }
 
+// Logical page after decoding TrafficPageFrame. Offline replay preserves each report's sequence, observation times,
+// directions and independent accounting boundary. Reports are non-empty,
+// strictly ordered by sequence and limited to 4096 items across the page.
+// One TrafficBatchAck covers the first seq_id and the total accepted_items
+// only after all reports have committed (including any exact replays).
+message TrafficBatchPage {
+  repeated TrafficBatchReport reports = 1;
+  reserved 100 to 199;
+}
+
+// The only wire representation for an archived page. Exactly one zlib
+// stream encodes canonical TrafficPageColumns. Compressed and decoded
+// columns each fit 2 MiB. The resulting logical page must fit 1 MiB.
+// Both counts are in 1..4096 and must agree with the decoded columns.
+message TrafficPageFrame {
+  bytes zlib_columns = 1;
+  uint32 decoded_bytes = 2;
+  uint32 report_count = 3;
+  uint32 item_count = 4;
+  reserved 100 to 199;
+}
+
+message TrafficPageColumns {
+  string node = 1;
+  // Unique (rule, user, leg, UTC hour) keys in order of first use.
+  // Here period_hour_unix stores the hour index, not a timestamp.
+  // All five counters are independently checked totals for this key.
+  repeated TrafficDeltaItem streams = 2;
+  // Positive sequence increment from the previous report (initially 0),
+  // then the positive item count, for each report.
+  repeated uint64 boundaries = 3;
+  // For each item: zero-based stream index, second within the UTC hour,
+  // raw_in, raw_out, wire_rx, wire_tx, diag_bytes.
+  repeated uint64 observations = 4;
+  // Signed increments of reported_at_unix, starting at 0.
+  repeated sint64 time_deltas = 5;
+  reserved 100 to 199;
+}
+
 message TrafficBatchAck {
   uint64 seq_id = 1;
   uint32 accepted_items = 2;
@@ -34,7 +73,23 @@ message TrafficBatchAck {
   repeated string accelerated_rule_ids = 3;
   // At least one of the eligible rules has low route or shared quota.
   bool quota_near_limit = 4;
+  // Minimum committed remaining balance across eligible rules and their
+  // shared grants. A sampling hint only, never a local transfer entitlement.
+  optional uint64 remaining_bytes = 5;
+  // True only when this receiving service rounds cumulatively across reports.
+  // This optimization is valid for this authenticated connection only.
+  bool cumulative_accounting = 6;
   reserved 100 to 199;
+}
+
+// Rates are independent of the billable/WAL drain. Only signed rules can
+// contribute. An idle rule emits a final zero sample after activity stops.
+message RuleRate {
+  string rule_id = 1;
+  uint64 raw_in_bps = 2;
+  uint64 raw_out_bps = 3;
+  uint64 active_tcp = 4;
+  uint64 active_udp = 5;
 }
 
 message NodeMetrics {
@@ -54,5 +109,14 @@ message NodeMetrics {
   uint64 uptime_secs = 14;
   uint64 fd_used = 15;
   uint64 fd_limit = 16;
+  uint64 config_version = 17;
+  repeated RuleRate rule_rates = 18;
+  // False when the OS counter source was unavailable. A measured zero
+  // is distinct from a missing reading and may span a complete idle interval.
+  bool interface_counters_valid = 19;
+  // Local to this process. Rebase on a device set change or any individual
+  // counter reset, even if another interface masks it in the aggregate.
+  // Zero is unobserved. No device identifier is sent.
+  uint64 interface_counter_epoch = 20;
   reserved 100 to 199;
 }

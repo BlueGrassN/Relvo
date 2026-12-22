@@ -1,10 +1,18 @@
 import { useWatch, type UseFormReturn } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
-import type { RouteTransport } from '../../app/plugins';
+import { useMemo } from 'react';
+import { useRouteTransports, type RouteTransport } from '../../app/plugins';
 import { FormField } from '../../components/shared/FormField';
 import { CopyListener } from './ListenerGuide';
 import type { NodeFormValues } from './schemas';
 import { listenerConfig } from './transport';
+
+const wss: RouteTransport = { scheme: 'wss', label: 'WSS', carrier: 'TCP', supportsUdp: true };
+
+export function useListenerTransports() {
+  const extensions = useRouteTransports();
+  return useMemo(() => [wss, ...extensions], [extensions]);
+}
 
 export function TransportFields({ form, transports, pending }: {
   form: UseFormReturn<NodeFormValues>;

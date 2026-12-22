@@ -11,9 +11,10 @@
 
 pub mod control;
 pub mod crl;
+mod handover;
 pub mod load;
 mod pairing;
-mod rotation;
+pub mod rotation;
 pub mod storage;
 
 use std::collections::{BTreeSet, HashMap};
@@ -173,6 +174,13 @@ impl CaService {
         mutate: F,
     ) -> Result<PersistedState, ApiError> {
         let _commit_guard = self.commit_lock.lock().await;
+        self.commit_locked(mutate).await
+    }
+
+    async fn commit_locked<F: FnOnce(&mut PersistedState)>(
+        &self,
+        mutate: F,
+    ) -> Result<PersistedState, ApiError> {
         let (before, after) = {
             let mut guard = self.state.lock().map_err(|_| crypto_err())?;
             let before = guard.clone();
@@ -198,6 +206,19 @@ impl CaService {
         ips: &[IpAddr],
         pubkey_hex: &str,
     ) -> Result<IssuedNodeCert, ApiError> {
+        let _guard = self.commit_lock.lock().await;
+        self.issue_locked(node_id, dns, ips, pubkey_hex).await
+    }
+
+    /// Callers hold the commit lock through signing and recording the serial.
+    /// Rotation cannot publish another trust bundle between those operations.
+    async fn issue_locked(
+        &self,
+        node_id: Uuid,
+        dns: &[String],
+        ips: &[IpAddr],
+        pubkey_hex: &str,
+    ) -> Result<IssuedNodeCert, ApiError> {
         let verifying = relvo_crypto::ed25519::public_key_from_hex(pubkey_hex)
             .map_err(|_| ApiError::bad_request("Invalid enrolled public key"))?;
         let now = Utc::now();
@@ -215,7 +236,7 @@ impl CaService {
         let expires_at_unix = (now + Duration::days(NODE_CERT_LIFETIME_DAYS)).timestamp();
         let ledger_value = format!("{node_id}|{expires_at_unix}");
         let serial_clone = serial_hex.clone();
-        self.commit(move |s| {
+        self.commit_locked(move |s| {
             s.issued.insert(serial_clone, ledger_value);
         })
         .await?;
@@ -248,41 +269,52 @@ impl CaService {
         if der_serial != serial_norm {
             return Err(ApiError::unauthorized("certificate serial mismatch"));
         }
-        let now_unix = Utc::now().timestamp();
-        let due = {
-            let guard = self.state.lock().map_err(|_| crypto_err())?;
-            if guard.revoked.contains(&serial_norm) {
+        let key = relvo_crypto::ed25519::public_key_from_hex(pubkey_hex)
+            .map_err(|_| ApiError::unauthorized("invalid enrolled key"))?;
+        relvo_crypto::ca::verify_control_node(cert_der, *node_id.as_bytes(), &key)
+            .map_err(|_| ApiError::unauthorized("certificate key mismatch"))?;
+        self.renew_issued(node_id, &serial_norm, dns, ips, pubkey_hex)
+            .await
+    }
+
+    /// Both the authenticated control session and local verification path
+    /// consult the live ledger under the same commit lock as revocation.
+    pub(crate) async fn renew_issued(
+        &self,
+        node_id: Uuid,
+        serial: &str,
+        dns: &[String],
+        ips: &[IpAddr],
+        pubkey_hex: &str,
+    ) -> Result<Option<IssuedNodeCert>, ApiError> {
+        let _guard = self.commit_lock.lock().await;
+        let expires = {
+            let state = self.state.lock().map_err(|_| crypto_err())?;
+            if state.revoked.contains(serial) {
                 return Err(ApiError::unauthorized("certificate revoked"));
             }
-            match guard.issued.get(&serial_norm) {
-                Some(entry) => {
-                    let mut parts = entry.split('|');
-                    let owner = parts.next().unwrap_or_default();
-                    if owner != node_id.to_string() {
-                        return Err(ApiError::unauthorized(
-                            "certificate serial not issued to this node",
-                        ));
-                    }
-                    // Ledger expiry drives the seam: `needs_renewal`
-                    // in relvo-crypto takes a rustls `CertificateDer`
-                    // this crate cannot name (no rustls dep edge), so
-                    // expiry recorded at issuance is authoritative.
-                    let expires: i64 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    expires.saturating_sub(now_unix) < RENEWAL_REMAINING_THRESHOLD.num_seconds()
-                }
-                None => {
-                    return Err(ApiError::unauthorized(
-                        "certificate serial not issued to this node",
-                    ));
-                }
-            }
+            let (_, expiry) = state
+                .issued
+                .get(serial)
+                .and_then(|row| row.split_once('|'))
+                .filter(|(owner, _)| *owner == node_id.to_string())
+                .ok_or_else(|| {
+                    ApiError::unauthorized("certificate serial not issued to this node")
+                })?;
+            expiry.parse::<i64>().map_err(|_| crypto_err())?
         };
-        if !due {
+        let remaining = expires.saturating_sub(Utc::now().timestamp());
+        if remaining <= 0 {
+            return Err(ApiError::unauthorized(
+                "certificate expired; re-enroll this node",
+            ));
+        }
+        if remaining >= RENEWAL_REMAINING_THRESHOLD.num_seconds() {
             return Ok(None);
         }
-        Ok(Some(
-            self.issue_node_cert(node_id, dns, ips, pubkey_hex).await?,
-        ))
+        self.issue_locked(node_id, dns, ips, pubkey_hex)
+            .await
+            .map(Some)
     }
 
     /// Revoke a serial and publish a freshly signed CRL (persisted

@@ -137,6 +137,7 @@ pub(crate) mod suite {
             multiplier_bps: Set(10_000),
             overhead_factor_bps: Set(10_000),
             allow_private_targets: Set(false),
+            source_policy: Set(None),
         }
         .insert(db)
         .await
@@ -270,6 +271,7 @@ pub(crate) mod suite {
             workspace_id: Set(ws),
             policy_id: Set(policy_id),
             total_bytes: Set(1_000_000),
+            read_only: Set(false),
             used_bytes: Set(0),
             reset_at: Set(None),
             expires_at: Set(None),
@@ -379,6 +381,87 @@ pub(crate) mod suite {
 
     async fn get_route(w: &World, id: Uuid) -> RouteResponse {
         w.routes().get(id).await.expect("get route")
+    }
+
+    const PREVIEW: &str = "/api/v1/routes/batch-ops/preview";
+    const APPLY: &str = "/api/v1/routes/batch-ops";
+
+    #[tokio::test]
+    async fn batch_ops_preview_checks_all_changes_and_uses_the_reviewed_revision() {
+        let w = setup().await;
+        let hops = json!([{"hop_index":0,"node_id":w.node_eg,"scheme":"tls","endpoint":"eg1.example:9002"}]);
+        let a = make_route(&w, w.ws, w.group_in, 18115, hops).await;
+        let b = make_route(&w, w.ws, w.group_in, 18116, json!([])).await;
+        let before = node_version(&w.db, w.node_in).await;
+        for (op, params, old, new) in [
+            (
+                "switch_ingress",
+                json!({"ingress_group_id":w.group_in2}),
+                json!([w.group_in]),
+                json!([w.group_in2]),
+            ),
+            (
+                "switch_egress",
+                json!({"egress_node_id":w.node_eg2}),
+                json!([w.node_eg, "eg1.example:9002"]),
+                json!([w.node_eg2, "eg2.example:9102"]),
+            ),
+            (
+                "replace_target",
+                json!({"targets":[{"host":"new.example","port":443}]}),
+                json!(["origin.example:443"]),
+                json!(["new.example:443"]),
+            ),
+        ] {
+            let body =
+                json!({"mode":"atomic","op":op,"route_ids":[a.id,b.id,a.id],"params":params});
+            let (status, v) = post_json(w.app(admin_subject()), PREVIEW, body).await;
+            assert_eq!(status, HttpStatus::OK, "{v}");
+            let results = &v["data"]["results"];
+            assert_eq!(results.as_array().unwrap().len(), 2);
+            assert_eq!(results[0]["change"]["before"], old, "{v}");
+            assert_eq!(results[0]["change"]["after"], new, "{v}");
+            assert_eq!(results[0]["change"]["config_revision"], a.config_revision);
+            assert_eq!(results[1]["ok"], op != "switch_egress");
+            assert_eq!(node_version(&w.db, w.node_in).await, before);
+            assert_eq!(get_route(&w, a.id).await.config_revision, a.config_revision);
+        }
+        let body = json!({"mode":"atomic","op":"replace_target","route_ids":[a.id],
+          "params":{"targets":[{"host":"new.example","port":443}]},
+          "expected_revisions":{a.id.to_string():a.config_revision}});
+        let (status, _) = post_json(w.app(admin_subject()), APPLY, body.clone()).await;
+        assert_eq!(status, HttpStatus::OK);
+        let (status, v) = post_json(w.app(admin_subject()), APPLY, body).await;
+        assert_eq!(status, HttpStatus::CONFLICT, "{v}");
+        assert_eq!(v["details"]["reason_code"], "stale_route");
+        w.close().await;
+    }
+
+    #[tokio::test]
+    async fn batch_ops_preview_checks_in_batch_conflicts_without_exposing_other_workspaces() {
+        let w = setup().await;
+        let group = Uuid::new_v4();
+        let node = Uuid::new_v4();
+        seed_group(&w.db, group, "third", "ingress", None).await;
+        seed_node(&w.db, node, "third", "third.example:9015", json!([])).await;
+        seed_member(&w.db, group, node).await;
+        let a = make_route(&w, w.ws, w.group_in, 18117, json!([])).await;
+        let b = make_route(&w, w.ws, w.group_in2, 18117, json!([])).await;
+        let outside = make_route(&w, w.ws2, w.group_in2, 18118, json!([])).await;
+        let before = node_version(&w.db, node).await;
+        let body = json!({"mode":"best_effort","op":"switch_ingress","route_ids":[a.id,b.id,outside.id],
+            "params":{"ingress_group_id":group}});
+        let (status, v) = post_json(w.app(user_subject(w.ws)), PREVIEW, body).await;
+        assert_eq!(status, HttpStatus::OK, "{v}");
+        let rows = &v["data"]["results"];
+        assert_eq!(rows[0]["ok"], true, "{v}");
+        assert_eq!(rows[1]["error"]["code"], "CONFLICT", "{v}");
+        assert_eq!(rows[2]["error"]["code"], "FORBIDDEN", "{v}");
+        assert!(rows[2].get("change").is_none());
+        assert_eq!(node_version(&w.db, node).await, before);
+        assert_eq!(get_route(&w, a.id).await.ingress_group_id, Some(w.group_in));
+        make_route(&w, w.ws, group, 18117, json!([])).await;
+        w.close().await;
     }
 
     #[tokio::test]
@@ -534,7 +617,7 @@ pub(crate) mod suite {
 
         let mut w = setup().await;
         w.state.assigned_streams =
-            crate::state::AssignedStreams::new(&["quic", "striped_mux"]).unwrap();
+            crate::state::AssignedStreams::new(&["fixture_stream", "second_stream"]).unwrap();
         for (id, addr) in [
             (w.node_in, "entry.example"),
             (w.node_eg, "old.example"),
@@ -545,8 +628,9 @@ pub(crate) mod suite {
                 id: Set(id),
                 ed25519_pubkey: Set(public_key_to_hex(&key.verifying_key())),
                 tunnel_endpoint: Set(json!({"addr":addr, "port":8443, "tunnel_listens":[
-                    {"scheme":"quic", "addr":addr, "port":9443},
-                    {"scheme":"striped_mux", "addr":addr, "port":9555}
+                    {"scheme":"fixture_stream", "addr":addr, "port":9443},
+                    {"scheme":"second_stream", "addr":addr, "port":9555},
+                    {"scheme":"wss", "addr":addr, "port":7443}
                 ]})),
                 ..Default::default()
             }
@@ -557,9 +641,9 @@ pub(crate) mod suite {
         let mut ids = Vec::new();
         for (port, scheme, listener) in [
             (18140, "tls", 8443),
-            (18141, "quic", 9443),
-            (18142, "striped_mux", 9555),
-            (18144, "wss", 8443),
+            (18141, "fixture_stream", 9443),
+            (18142, "second_stream", 9555),
+            (18144, "wss", 7443),
         ] {
             let hops = json!([{"hop_index":0, "node_id":w.node_eg, "scheme":scheme,
                 "endpoint":format!("old.example:{listener}")}]);
@@ -580,7 +664,7 @@ pub(crate) mod suite {
         };
         let (status, body) = switch(&ids).await;
         assert_eq!(status, HttpStatus::OK, "{body}");
-        for (id, port) in ids.into_iter().zip([8443, 9443, 9555, 8443]) {
+        for (id, port) in ids.into_iter().zip([8443, 9443, 9555, 7443]) {
             let route = get_route(&w, id).await;
             let hop = &route.hops[0];
             assert_eq!(hop.node_id, w.node_eg2);
@@ -590,7 +674,7 @@ pub(crate) mod suite {
         }
 
         let pin = "ab".repeat(32);
-        let hops = json!([{"hop_index":0, "node_id":w.node_eg, "scheme":"quic",
+        let hops = json!([{"hop_index":0, "node_id":w.node_eg, "scheme":"fixture_stream",
             "endpoint":"old.example:9443", "pinned_spki_sha256":pin}]);
         let pinned = make_route(&w, w.ws, w.group_in, 18143, hops).await;
         let (status, body) = switch(&[pinned.id]).await;
@@ -598,6 +682,146 @@ pub(crate) mod suite {
         let unchanged = get_route(&w, pinned.id).await;
         assert_eq!(unchanged.hops[0].node_id, w.node_eg);
         assert_eq!(unchanged.hops[0].pinned_spki_sha256, pin);
+        w.close().await;
+    }
+
+    #[tokio::test]
+    async fn batch_ops_switch_egress_websocket_requires_matching_listener_or_manual_address() {
+        use relvo_crypto::ed25519::{generate_keypair, public_key_to_hex};
+
+        let w = setup().await;
+        let fresh_node = |listeners: Value| node::ActiveModel {
+            id: Set(w.node_eg2),
+            ed25519_pubkey: Set(public_key_to_hex(
+                &generate_keypair().unwrap().verifying_key(),
+            )),
+            tunnel_endpoint: Set(
+                json!({"addr":"new.example", "port":8443, "tunnel_listens":listeners}),
+            ),
+            ..Default::default()
+        };
+        fresh_node(json!([])).update(&w.db).await.unwrap();
+        let mut routes = Vec::new();
+        for (port, scheme) in [(18146, "wss"), (18147, "cdn_wss")] {
+            let hops = json!([{"hop_index":0,"node_id":w.node_eg,"scheme":scheme,
+                "endpoint":"old.example:8443/bridge?v=1"}]);
+            let saved = make_route(&w, w.ws, w.group_in, port, hops).await;
+            routes.push(saved.id);
+        }
+        let mut request = json!({"mode":"atomic", "op":"switch_egress", "route_ids":routes,
+            "params":{"egress_node_id":w.node_eg2}});
+        let (status, body) = post_json(
+            w.app(admin_subject()),
+            "/api/v1/routes/batch-ops/preview",
+            request.clone(),
+        )
+        .await;
+        assert_eq!(status, HttpStatus::OK, "{body}");
+        let results = body["data"]["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|item| item["ok"] == false
+            && item["error"]["details"]["reason_code"] == "egress_listener_required"));
+        let (status, _) = post_json(
+            w.app(admin_subject()),
+            "/api/v1/routes/batch-ops",
+            request.clone(),
+        )
+        .await;
+        assert_eq!(status, HttpStatus::BAD_REQUEST);
+        for &id in &routes {
+            assert_eq!(get_route(&w, id).await.hops[0].node_id, w.node_eg);
+        }
+        fresh_node(json!([{"scheme":"wss","addr":"new.example","port":7443}]))
+            .update(&w.db)
+            .await
+            .unwrap();
+        request["route_ids"] = json!([routes[0]]);
+        let (status, body) = post_json(
+            w.app(admin_subject()),
+            "/api/v1/routes/batch-ops",
+            request.clone(),
+        )
+        .await;
+        assert_eq!(status, HttpStatus::OK, "{body}");
+        let ws = get_route(&w, routes[0]).await;
+        assert_eq!(ws.hops[0].endpoint, "new.example:7443/bridge?v=1");
+        request["route_ids"] = json!([routes[1]]);
+        let (status, _) = post_json(
+            w.app(admin_subject()),
+            "/api/v1/routes/batch-ops",
+            request.clone(),
+        )
+        .await;
+        assert_eq!(status, HttpStatus::BAD_REQUEST);
+        request["params"]["egress_endpoint"] = json!("edge.example:443/ws");
+        let (status, body) =
+            post_json(w.app(admin_subject()), "/api/v1/routes/batch-ops", request).await;
+        assert_eq!(status, HttpStatus::OK, "{body}");
+        let cdn = get_route(&w, routes[1]).await;
+        assert_eq!(cdn.hops[0].endpoint, "edge.example:443/ws");
+        assert_eq!(cdn.hops[0].node_id, w.node_eg2);
+        w.close().await;
+    }
+
+    #[tokio::test]
+    async fn batch_ops_switch_egress_group_rechecks_membership_before_commit() {
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        let w = setup().await;
+        let destination = node_group_member::Entity::find()
+            .filter(node_group_member::Column::NodeId.eq(w.node_eg2))
+            .one(&w.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .group_id;
+        let hops = json!([{"hop_index":0,"node_id":w.node_eg,"scheme":"tls","endpoint":"eg1.example:9002"}]);
+        let saved = make_route(&w, w.ws, w.group_in, 18148, hops).await;
+        let mut req = json!({"mode":"atomic","op":"switch_egress","route_ids":[saved.id],
+            "params":{"egress_group_id":destination}});
+        let send = |preview, body| {
+            post_json(
+                w.app(admin_subject()),
+                if preview {
+                    "/api/v1/routes/batch-ops/preview"
+                } else {
+                    "/api/v1/routes/batch-ops"
+                },
+                body,
+            )
+        };
+        let (status, body) = send(true, req.clone()).await;
+        assert_eq!(status, HttpStatus::OK, "{body}");
+        assert_eq!(
+            body["data"]["results"][0]["error"]["details"]["reason_code"],
+            "egress_group_unsupported"
+        );
+        req["params"]["egress_node_id"] = json!(w.node_eg2);
+        let (status, body) = send(true, req.clone()).await;
+        assert_eq!(status, HttpStatus::OK, "{body}");
+        let item = &body["data"]["results"][0];
+        assert_eq!(item["ok"], true);
+        req["expected_revisions"][saved.id.to_string()] = item["change"]["config_revision"].clone();
+        // Membership in a different eligible group is insufficient.
+        let other = Uuid::new_v4();
+        seed_group(&w.db, other, "other", "egress", None).await;
+        seed_member(&w.db, other, w.node_eg2).await;
+        node_group_member::Entity::delete_by_id((destination, w.node_eg2))
+            .exec(&w.db)
+            .await
+            .unwrap();
+        let (status, body) = send(false, req.clone()).await;
+        assert_eq!(status, HttpStatus::BAD_REQUEST, "{body}");
+        assert_eq!(get_route(&w, saved.id).await.hops[0].node_id, w.node_eg);
+        let (_, body) = send(true, req.clone()).await;
+        assert_eq!(
+            body["data"]["results"][0]["error"]["details"]["reason_code"],
+            "egress_membership"
+        );
+        seed_member(&w.db, destination, w.node_eg2).await;
+        let (status, body) = send(false, req).await;
+        assert_eq!(status, HttpStatus::OK, "{body}");
+        assert_eq!(get_route(&w, saved.id).await.hops[0].node_id, w.node_eg2);
         w.close().await;
     }
 

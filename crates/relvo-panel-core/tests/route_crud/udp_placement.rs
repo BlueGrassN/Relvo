@@ -147,3 +147,66 @@ async fn udp_requires_eligible_ingress_and_enrolled_local_hops_without_changing_
     service.create(&request, None).await.unwrap();
     w.close().await;
 }
+
+#[tokio::test]
+async fn udp_proxy_versions_reach_signed_roles_and_rejected_edits_do_not_advance_them() {
+    use relvo_panel_core::dto::{OutboundProxyProto, ProxyProtoMode};
+    use relvo_proto::v1::{OutboundProxyProto as Out, ProxyProtoMode as In};
+
+    let w = setup(PolicySpec::default()).await;
+    enroll_path(&w).await;
+    let mut request = make_req(w.ws, w.group_in, "18120");
+    request.protocol = Protocol::Udp;
+    request.hops = vec![
+        hop(0, w.node_relay, "relay.example:9001"),
+        hop(1, w.node_egress, "egress.example:9002"),
+    ];
+    request.inbound_proxy_protocol = ProxyProtoMode::Auto;
+    request.outbound_proxy_protocol = OutboundProxyProto::V2;
+    let routes = w.routes();
+    assert_eq!(
+        routes.create(&request, None).await.unwrap_err().code,
+        ErrorCode::ValidationFailed
+    );
+    request.trusted_proxies = vec!["192.0.2.1".into()];
+    let saved = routes.create(&request, None).await.unwrap();
+    let baseline = node_version(&w.db, w.node_in).await;
+    for patch in [
+        json!({"inbound_proxy_protocol":"v1"}),
+        json!({"outbound_proxy_protocol":"v1"}),
+        json!({"trusted_proxies":[]}),
+    ] {
+        let edit = serde_json::from_value(patch).unwrap();
+        assert_eq!(
+            routes.update(saved.id, &edit, None).await.unwrap_err().code,
+            ErrorCode::ValidationFailed
+        );
+    }
+    assert_eq!(node_version(&w.db, w.node_in).await, baseline);
+    let source = DbSnapshotSource::new(w.db.clone(), "udp-proxy");
+    for node in [w.node_in, w.node_relay, w.node_egress] {
+        let snapshot = source
+            .project(node, "udp-proxy", true)
+            .await
+            .unwrap()
+            .snapshot;
+        let rule = snapshot
+            .rules
+            .iter()
+            .find(|r| r.rule_id == saved.id.to_string())
+            .unwrap();
+        assert_eq!(rule.inbound_proxy_proto, i32::from(In::Auto));
+        assert_eq!(rule.outbound_proxy_proto, i32::from(Out::V2));
+        assert_eq!(rule.trusted_proxies, ["192.0.2.1/32"]);
+        relvo_proto::validate_tunnel_assignment(rule, &node.to_string()).unwrap();
+        let exit = snapshot
+            .egress_policies
+            .iter()
+            .find(|p| p.rule_id == rule.rule_id);
+        assert_eq!(
+            exit.map(|p| p.outbound_proxy_proto),
+            (node == w.node_egress).then_some(i32::from(Out::V2))
+        );
+    }
+    w.close().await;
+}

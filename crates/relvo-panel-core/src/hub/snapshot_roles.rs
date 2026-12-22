@@ -20,6 +20,7 @@ use crate::state::AssignedStreams;
 pub(super) struct Topology {
     groups: BTreeMap<Uuid, String>,
     private_groups: HashSet<Uuid>,
+    pub(super) sources: BTreeMap<Uuid, crate::services::node_group::sources::GroupSources>,
     pub(super) members: BTreeMap<Uuid, BTreeSet<Uuid>>,
     node_roles: BTreeMap<Uuid, BTreeSet<String>>,
     eligible: BTreeMap<Uuid, serde_json::Value>,
@@ -45,17 +46,25 @@ impl Topology {
         }
         let mut groups = BTreeMap::new();
         let mut private_groups = HashSet::new();
-        for (id, role, allow_private) in node_group::Entity::find()
+        let mut sources = BTreeMap::new();
+        for (id, role, allow_private, policy) in node_group::Entity::find()
             .select_only()
             .column(node_group::Column::Id)
             .column(node_group::Column::Role)
             .column(node_group::Column::AllowPrivateTargets)
-            .into_tuple::<(Uuid, String, bool)>()
+            .column(node_group::Column::SourcePolicy)
+            .into_tuple::<(Uuid, String, bool, Option<serde_json::Value>)>()
             .all(db)
             .await
             .map_err(map_db)?
         {
             groups.insert(id, role);
+            if let Some(value) = policy {
+                sources.insert(
+                    id,
+                    crate::services::node_group::sources::GroupSources::read(value)?,
+                );
+            }
             if allow_private {
                 private_groups.insert(id);
             }
@@ -63,6 +72,7 @@ impl Topology {
         Ok(Self {
             groups,
             private_groups,
+            sources,
             members,
             ..Self::default()
         })
@@ -151,13 +161,20 @@ impl Topology {
             .get(&hop.node_id)
             .and_then(|endpoint| self.streams.listener(endpoint, &hop.scheme));
         hops.len() == 1
-            && model.protocol == "tcp"
+            && (model.protocol == "tcp"
+                || (model.protocol == "udp" && self.streams.supports_udp(&hop.scheme)))
             && model.matcher_type == "port"
             && model
                 .target_pool_json
                 .as_array()
                 .is_some_and(|targets| targets.len() == 1)
-            && streams::valid_hop(hop, listener.as_deref())
+            && if model.direction == "reverse" {
+                // The caller separately revalidates the exact registered
+                // listener and certificate of the pinned ingress.
+                self.streams.supports_reverse(&hop.scheme)
+            } else {
+                streams::valid_hop(hop, listener.as_deref())
+            }
     }
 
     // External identities never participate in local member discovery.
@@ -166,32 +183,72 @@ impl Topology {
     fn peer_assignment(
         &self,
         model: &route::Model,
-        hop: &HopDto,
+        hops: &[HopDto],
         recipient: Uuid,
+        binding: &super::seams::ExternalBinding,
     ) -> Result<TunnelAssignment, &'static str> {
-        let entry = model
-            .metadata
-            .as_ref()
-            .and_then(|m| m["ingress"].as_str())
-            .and_then(|s| Uuid::parse_str(s).ok())
-            .ok_or("missing approved ingress")?;
+        let [hop, tail @ ..] = hops else {
+            return Err("missing external hop");
+        };
+        let entry = binding.ingress;
         let ingress = entry == recipient;
-        let expected = if ingress { "ingress" } else { "egress" };
+        let owner = if ingress { entry } else { hop.node_id };
+        let expected = if ingress {
+            "ingress"
+        } else if binding.continuation {
+            "relay"
+        } else {
+            "egress"
+        };
+        if binding.continuation && self.streams.path_limit() < 2 {
+            return Err("path exceeds hop limit");
+        }
+        let role = match (ingress, binding.continuation, tail) {
+            (true, _, []) => TunnelRole::Ingress,
+            (false, false, []) if recipient == owner => TunnelRole::Egress,
+            (false, true, [next])
+                if next.hop_index == 1
+                    && next.node_id != entry
+                    && next.node_id != owner
+                    && next.origin == NodeOrigin::Local
+                    && next.grant_id.is_none()
+                    && next.proof.is_none()
+                    && next.tunnel_credential.is_none()
+                    && streams::native_scheme(next)
+                    && self.eligible.contains_key(&next.node_id)
+                    && self.node_roles.get(&next.node_id).is_some_and(|roles| {
+                        roles.contains("egress") || roles.contains("hybrid")
+                    }) =>
+            {
+                if recipient == owner {
+                    TunnelRole::Relay
+                } else if recipient == next.node_id {
+                    TunnelRole::Egress
+                } else {
+                    return Err("unassigned external route recipient");
+                }
+            }
+            _ => return Err("invalid external route continuation"),
+        };
         if entry.is_nil()
             || entry == hop.node_id
+            || model
+                .guard_policy_json
+                .external_reservation
+                .as_ref()
+                .is_none_or(|r| r.reporter != owner || r.released)
             || model.protocol != "tcp"
             || model.matcher_type != "port"
-            || !self.eligible.contains_key(&recipient)
+            || !self.eligible.contains_key(&owner)
             || !self
                 .members
                 .get(&model.ingress_group_id)
-                .is_some_and(|s| s.contains(&recipient))
+                .is_some_and(|s| s.contains(&owner))
             || !self
                 .groups
                 .get(&model.ingress_group_id)
                 .is_some_and(|r| r == expected || r == "hybrid")
             || model.pinned_ingress_node_id != ingress.then_some(recipient)
-            || (!ingress && hop.node_id != recipient)
             || hop.grant_id.is_none()
             || !valid_presentation(hop, true)
             || model.egress_bind_ip_override.is_some()
@@ -200,22 +257,20 @@ impl Topology {
         }
         Ok(TunnelAssignment {
             recipient_node_id: recipient.to_string(),
-            role: if ingress {
-                TunnelRole::Ingress
-            } else {
-                TunnelRole::Egress
-            }
-            .into(),
+            role: role.into(),
             hop_index: (!ingress).then_some(0),
             predecessor_node_ids: if ingress {
                 Vec::new()
             } else {
-                vec![entry.to_string()]
+                vec![if recipient == owner { entry } else { owner }.to_string()]
             },
         })
     }
 
-    fn ingress_nodes(&self, model: &route::Model) -> Result<BTreeSet<Uuid>, &'static str> {
+    pub(super) fn ingress_nodes(
+        &self,
+        model: &route::Model,
+    ) -> Result<BTreeSet<Uuid>, &'static str> {
         if !matches!(
             self.groups.get(&model.ingress_group_id).map(String::as_str),
             Some("ingress" | "hybrid")
@@ -256,13 +311,14 @@ impl Topology {
         hops: &[HopDto],
         recipient: Uuid,
         grants_enabled: bool,
+        external: Option<&super::seams::ExternalBinding>,
     ) -> Result<TunnelAssignment, &'static str> {
         if model.id.is_nil()
             || model.workspace_id.is_nil()
             || !self.workspaces.contains(&model.workspace_id)
             || model.lifecycle_state != crate::dto::enums::RouteLifecycleState::Active
             || !matches!(model.direction.as_str(), "forward" | "reverse")
-            || !(1..=3).contains(&hops.len())
+            || !(1..=usize::from(self.streams.path_limit())).contains(&hops.len())
         {
             return Err("invalid or unsupported route");
         }
@@ -274,20 +330,24 @@ impl Topology {
             && (model.matcher_type != "port"
                 || !model.pinned_ingress_node_id.is_some_and(|entry| {
                     self.eligible.get(&entry).is_some_and(|value| {
-                        crate::services::route::reverse::matches(entry, value, hops)
+                        crate::services::route::reverse::matches(entry, value, hops, self.streams)
                     })
                 }))
         {
             return Err("invalid return route or changed ingress listener");
         }
-        if let [hop] = hops
+        if let Some(hop) = hops.first()
             && grants_enabled
             && hop.origin == NodeOrigin::Peer
         {
-            return self.peer_assignment(model, hop, recipient);
+            let binding = external.ok_or("missing external route binding")?;
+            return self.peer_assignment(model, hops, recipient, binding);
         }
         if model.protocol == "udp"
-            && (model.matcher_type != "port" || hops.iter().any(|hop| !streams::valid_udp_hop(hop)))
+            && (model.matcher_type != "port"
+                || hops.iter().any(|hop| {
+                    !streams::valid_udp_hop(hop) && !self.assigned_hop(model, hops, hop)
+                }))
         {
             return Err(relvo_proto::SIGNED_TUNNEL_UDP_UNAVAILABLE);
         }
@@ -356,5 +416,75 @@ fn valid_presentation(hop: &HopDto, may_grant: bool) -> bool {
         (None, None) => true,
         (Some(id), Some(_)) => may_grant && !id.is_nil() && hop.tunnel_credential.is_none(),
         _ => false,
+    }
+}
+
+impl Topology {
+    /// A registered provider cannot introduce a second role, an unregistered
+    /// member or a peer into a local receiver list. Predecessors are derived
+    /// from the previous edge only and signed separately for each recipient.
+    pub(super) fn staged_assignment(
+        &self,
+        model: &route::Model,
+        hops: &[HopDto],
+        recipient: Uuid,
+        stages: &[crate::services::route::extension::PathStage],
+        reserved: &HashSet<Uuid>,
+    ) -> Result<TunnelAssignment, &'static str> {
+        if stages.len() != hops.len() || model.direction != "forward" {
+            return Err("invalid edge count or direction");
+        }
+        let mut seen = self.ingress_nodes(model)?;
+        let mut local = None;
+        for (i, (stage, preferred)) in stages.iter().zip(hops).enumerate() {
+            if stage
+                .members
+                .first()
+                .is_none_or(|h| h.node_id != preferred.node_id)
+                || stage.members.len() > relvo_proto::MAX_TUNNEL_PREDECESSORS
+                || !relvo_proto::stage::is_policy(stage.name)
+            {
+                return Err("invalid path edge");
+            }
+            let group = preferred.group_id();
+            if let Some(id) = group {
+                let role = self.groups.get(&id).ok_or("missing hop group")?;
+                if !(matches!(role.as_str(), "egress" | "hybrid")
+                    || (i + 1 < hops.len() && role == "relay"))
+                {
+                    return Err("invalid hop group role");
+                }
+            }
+            for member in &stage.members {
+                let node = member.node_id;
+                if !seen.insert(node)
+                    || reserved.contains(&node)
+                    || !self.eligible.contains_key(&node)
+                    || !streams::valid_udp_hop(member)
+                    || member.hop_index != preferred.hop_index
+                    || member.scheme != preferred.scheme
+                    || !preferred.includes(node, |g| {
+                        self.members.get(&g).is_some_and(|s| s.contains(&node))
+                    })
+                {
+                    return Err("unavailable or duplicate path member");
+                }
+                if node == recipient {
+                    local = Some(i);
+                }
+            }
+        }
+        let primary = local.map_or(recipient, |i| hops[i].node_id);
+        let mut role = self.assignment(model, hops, primary, false, None)?;
+        role.recipient_node_id = recipient.to_string();
+        if let Some(i) = local.and_then(|n| n.checked_sub(1)) {
+            role.predecessor_node_ids = stages[i]
+                .members
+                .iter()
+                .map(|h| h.node_id.to_string())
+                .collect();
+            role.predecessor_node_ids.sort_unstable();
+        }
+        Ok(role)
     }
 }

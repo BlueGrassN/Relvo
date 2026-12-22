@@ -269,25 +269,16 @@ async fn multi_ingress_status_rows_record_conflicts_over_ws() {
     // AddrInUse conflict. Both rows must coexist per (route,node).
     let mut sessions = Vec::new();
     for (key, node, state, err) in [
-        (
-            &key_a,
-            n_a,
-            relvo_proto::v1::SyncState::Applied,
-            ErrorDetail {
-                code: "ok".into(),
-                message: String::new(),
-                params: std::collections::HashMap::new(),
-            },
-        ),
+        (&key_a, n_a, relvo_proto::v1::SyncState::Applied, None),
         (
             &key_b,
             n_b,
             relvo_proto::v1::SyncState::Failed,
-            ErrorDetail {
+            Some(ErrorDetail {
                 code: "AddrInUse".into(),
                 message: "port taken on this machine".into(),
                 params: std::collections::HashMap::new(),
-            },
+            }),
         ),
     ] {
         let mut agent = WsAgent::connect(&panel, node, key).await;
@@ -319,8 +310,12 @@ async fn multi_ingress_status_rows_record_conflicts_over_ws() {
                     rule_id: route.to_string(),
                     version: rule.version,
                     sync_state: i32::from(state),
-                    actual_listen_port: rule.listen_port_start,
-                    error: (state == relvo_proto::v1::SyncState::Failed).then_some(err),
+                    actual_listen_port: if err.is_none() {
+                        rule.listen_port_start
+                    } else {
+                        0
+                    },
+                    error: err,
                     reported_at_unix: chrono::Utc::now().timestamp(),
                 },
             )))
@@ -342,6 +337,8 @@ async fn multi_ingress_status_rows_record_conflicts_over_ws() {
             && a.state == "synced"
             && b.state == "failed"
         {
+            assert_eq!(a.actual_listen_port, Some(443));
+            assert!(b.actual_listen_port.is_none());
             assert!(
                 b.last_error.contains("AddrInUse"),
                 "conflict recorded: {}",
@@ -523,6 +520,7 @@ async fn serve_pump_pushes_route_created_after_agent_connect() {
             snapshot_hash: vec![],
             crl_version: 0,
             protocol_revision: relvo_proto::CONTROL_PROTOCOL_REVISION,
+            refresh_crl: false,
         })))
         .await;
     let baseline = agent.recv_envelope(Duration::from_secs(5)).await;

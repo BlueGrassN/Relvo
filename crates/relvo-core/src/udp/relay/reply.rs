@@ -42,8 +42,7 @@ pub(super) fn record_upload(
     complete(sent, expected)?;
     if let Some(metrics) = &route.metrics {
         let n = payload as u64;
-        metrics.raw_in.add(n);
-        metrics.add_forwarded(n);
+        metrics.record_payload(n, 0, n);
     }
     Ok(())
 }
@@ -80,15 +79,16 @@ impl Mode {
             let n = packet.len() as u64;
             if let Some(route) = &route {
                 if let Some(metrics) = &route.metrics {
-                    metrics.raw_out.add(n);
-                    metrics.add_forwarded(n);
+                    metrics.record_payload(0, n, n);
                 }
             } else if let Self::Tunnel(Some(metrics)) = self {
-                metrics.raw_out.add(n);
+                metrics.record_payload(0, n, 0);
             }
             Ok(true)
         };
-        if let Some(buckets) = route.as_ref().and_then(|r| r.rate_buckets.as_ref()) {
+        if let Some(buckets) = route.as_ref().and_then(|r| r.rate_buckets.as_ref())
+            && !buckets.download.is_unlimited()
+        {
             // Never hold a thread-local borrow while waiting for tokens.
             let packet = BUFFER.with_borrow_mut(|buffer| {
                 receive(buffer).map(|size| size.map(|len| buffer[..len].to_vec()))
@@ -115,11 +115,20 @@ pub(in crate::udp) async fn pump(
     tick: impl Fn() -> u64,
     mode: Mode,
     send: impl Fn(&[u8]) -> io::Result<usize>,
+    mut batch: impl FnMut(&Mode) -> io::Result<Option<(bool, usize)>>,
 ) -> io::Result<()> {
     let mut transient_errors = 0;
+    let mut consumed = 0;
     loop {
         let result = match upstream.readable().await {
-            Ok(()) => mode.forward(upstream, &send).await,
+            Ok(()) => match batch(&mode) {
+                Ok(None) => mode.forward(upstream, &send).await,
+                Ok(Some((delivered, count))) => {
+                    consumed += count;
+                    Ok(delivered)
+                }
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         match result {
@@ -129,6 +138,12 @@ pub(in crate::udp) async fn pump(
                 note_transient_udp_error(&mut transient_errors, &error);
             }
             Err(error) => return Err(error),
+        }
+        // As on the listener, a hot socket must yield to the other
+        // associations even when every readiness poll returns immediately.
+        if consumed >= 32 {
+            consumed = 0;
+            tokio::task::yield_now().await;
         }
     }
 }

@@ -385,6 +385,72 @@ async fn mux_delayed_ready_keeps_each_open_and_expires_only_stale_data() {
 }
 
 #[tokio::test]
+async fn mux_bursts_recheck_both_live_buckets_without_changing_the_association() {
+    timeout(WAIT, async {
+        // Exhaust credit before the unlimited interval. Reintroducing a
+        // limit on this same stream must hold all eight buffered packets.
+        let rates = Arc::new(RateBuckets::new(1, 1, 0));
+        for bucket in [&rates.upload, &rates.download] {
+            bucket.acquire(bucket.burst_bytes()).await;
+            bucket.set_rate_bps(0);
+        }
+        let tcp = TcpConfig {
+            rate_buckets: Some(rates.clone()),
+            ..TcpConfig::default()
+        };
+        let f = Fixture::with_tcp(true, 1, tcp).await;
+        let client = f.client().await;
+        client.send(b"open").await.unwrap();
+        let session = f.endpoint.accept_session().await.unwrap();
+        let mut stream = open(&session, FrameCmd::UdpMux, 1).await;
+        udp_mux::ready(&mut stream).await.unwrap();
+        let open = udp_mux::read(&mut stream).await.unwrap().unwrap();
+        assert_eq!((open.op, open.id), (Op::Open, 1));
+        let mut buf = [0; 128];
+        for round in [0, 1, 2] {
+            if round == 1 {
+                rates.upload.set_rate_bps(1);
+                rates.download.set_rate_bps(1);
+            }
+            let mut bytes = Vec::new();
+            for index in 0..8 {
+                client.send(&[round * 8 + index; 64]).await.unwrap();
+                udp_mux::append(&mut bytes, Op::Reply, 1, &[round * 8 + index; 96]).unwrap();
+            }
+            stream.write_all(&bytes).await.unwrap();
+            stream.flush().await.unwrap();
+            let wait = Duration::from_millis(100);
+            if round == 1 {
+                assert!(timeout(wait, stream.read(&mut buf)).await.is_err());
+                assert_eq!(f.metrics.raw_in.load(), 4 + 8 * 64);
+                rates.upload.set_rate_bps(0);
+            }
+            for index in 0..8 {
+                let frame = udp_mux::read(&mut stream).await.unwrap().unwrap();
+                assert_eq!((frame.op, frame.id), (Op::Data, 1));
+                assert_eq!(frame.payload, [round * 8 + index; 64]);
+            }
+            if round == 1 {
+                assert!(timeout(wait, client.recv(&mut buf)).await.is_err());
+                assert_eq!(f.metrics.raw_out.load(), 8 * 96);
+                rates.download.set_rate_bps(0);
+            }
+            for index in 0..8 {
+                let n = client.recv(&mut buf).await.unwrap();
+                assert_eq!(buf[..n], [round * 8 + index; 96]);
+            }
+        }
+        assert_eq!(f.metrics.total_conns.load(), 1);
+        assert_eq!(f.metrics.raw_in.load(), 4 + 24 * 64);
+        assert_eq!(f.metrics.raw_out.load(), 24 * 96);
+        stream.shutdown().await.unwrap();
+        f.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn mux_open_pacing_is_bounded_for_clients_admitted_before_and_after_ready() {
     timeout(WAIT, async {
         let rates = Arc::new(RateBuckets::new(1, 0, 0));

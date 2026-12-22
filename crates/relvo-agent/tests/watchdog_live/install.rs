@@ -45,7 +45,7 @@ impl PackageFetcher for LocalPackage {
     }
 }
 
-fn wait_file(path: &str) {
+pub(super) fn wait_file(path: &str) {
     let deadline = Instant::now() + Duration::from_secs(6);
     while !Path::new(path).is_file() {
         assert!(Instant::now() < deadline, "fixture handshake timed out");

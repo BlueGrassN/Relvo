@@ -37,7 +37,14 @@ impl LockedGrants {
             .filter(|s| s.row.leg_role == "ingress")
             .map(|s| routes.workspace_id(&s.row.route_id))
             .collect::<Result<_, _>>()?;
-        let grants = meta::load_grants_for_workspaces(db, &workspaces).await?;
+        Self::for_workspaces(db, &workspaces).await
+    }
+
+    pub async fn for_workspaces(
+        db: &impl ConnectionTrait,
+        workspaces: &HashSet<Uuid>,
+    ) -> Result<Self, ApiError> {
+        let grants = meta::load_grants_for_workspaces(db, workspaces).await?;
         let policy_ids: HashSet<_> = grants.iter().map(|g| g.policy_id).collect();
         let policies = meta::load_policies(db, &policy_ids).await?;
         let mut rows = HashMap::<_, Vec<_>>::new();
@@ -111,11 +118,12 @@ impl RouteHistory {
         accepted: &[Accepted],
         routes: &mut HashMap<Uuid, RouteMeta>,
         now: DateTime<Utc>,
+        events: &mut Vec<crate::traits::PanelEvent>,
     ) -> Result<Self, ApiError> {
         let mut earliest = i64::MAX;
         let mut ids = HashSet::new();
         for sample in accepted.iter().flat_map(|a| &a.deltas) {
-            if sample.row.billed_bytes > 0 && routes.contains_key(&sample.row.route_id) {
+            if sample.row.leg_role == "ingress" && routes.contains_key(&sample.row.route_id) {
                 ids.insert(sample.row.route_id);
                 earliest = earliest.min(sample.period_hour_unix);
             }
@@ -138,6 +146,7 @@ impl RouteHistory {
                     now,
                 )
                 .await?;
+                events.push(rollover::route_reset(*id, route.traffic_used, next, now));
                 route.traffic_used = 0;
                 route.traffic_reset_at = Some(next);
             }
@@ -221,6 +230,7 @@ impl GrantHistory {
         grants: &mut [GrantState],
         at: DateTime<Utc>,
         amount: i64,
+        parts: &mut Vec<(Uuid, i64)>,
     ) -> Result<bool, ApiError> {
         let ts = at.timestamp();
         if self.periods.is_empty()
@@ -228,7 +238,9 @@ impl GrantHistory {
                 .iter()
                 .any(|g| lookup(&self.periods, g.id, ts).is_some())
         {
-            return Ok(!waterfall::allocate(grants, amount).0.is_empty());
+            let first = waterfall::expired_prefix(grants, at);
+            *parts = waterfall::allocate(&mut grants[first..], amount).0;
+            return Ok(!parts.is_empty());
         }
         let mut historical = grants.to_vec();
         for grant in &mut historical {
@@ -237,13 +249,19 @@ impl GrantHistory {
                     .periods
                     .get(&key)
                     .ok_or_else(|| ApiError::internal("missing closed grant period"))?;
-                grant.reset_at = DateTime::from_timestamp(period.end_unix, 0);
+                if grant.reset_at.is_some() {
+                    grant.reset_at = DateTime::from_timestamp(period.end_unix, 0);
+                }
+                grant.expires_at = period.expires_at;
                 grant.total_bytes = period.total_bytes;
                 grant.used_bytes = period.used_bytes;
             }
         }
         waterfall::sort_waterfall(&mut historical);
-        waterfall::allocate(&mut historical, amount);
+        // Only now can we discard expired grants. The expiry of a closed
+        // balance may be earlier *or later* than the live grant's expiry.
+        let first = waterfall::expired_prefix(&historical, at);
+        *parts = waterfall::allocate(&mut historical[first..], amount).0;
         let mut changed = false;
         let balances: HashMap<_, _> = historical
             .into_iter()
@@ -287,5 +305,71 @@ impl GrantHistory {
             .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_grants_use_original_expiry_even_if_live_order_or_cutoff_changes() {
+        let at = |s| DateTime::from_timestamp(s, 0).expect("time");
+        let grant = |n, end| GrantState {
+            id: Uuid::from_u128(n),
+            policy_id: Uuid::nil(),
+            total_bytes: 100,
+            used_bytes: 0,
+            reset_at: None,
+            expires_at: Some(at(end)),
+        };
+        let mut live = [grant(1, 5), grant(2, 25), grant(3, 60)];
+        let mut history = GrantHistory::default();
+        for (id, expiry) in [(live[0].id, 20), (live[2].id, 15)] {
+            history.periods.insert(
+                (id, 30),
+                grant_usage_period::Model {
+                    grant_id: id,
+                    end_unix: 30,
+                    total_bytes: 10,
+                    used_bytes: 0,
+                    expires_at: Some(at(expiry)),
+                },
+            );
+        }
+        let mut parts = Vec::new();
+        // A shortened live term cannot hide a valid historical balance.
+        // A longer live term cannot give that balance a lower priority.
+        assert!(
+            !history
+                .allocate(&mut live, at(14), 6, &mut parts)
+                .expect("first")
+        );
+        assert_eq!(parts, [(live[2].id, 6)]);
+        assert!(
+            !history
+                .allocate(&mut live, at(15), 7, &mut parts)
+                .expect("second")
+        );
+        assert_eq!(parts, [(live[0].id, 7)]);
+        assert!(
+            history
+                .allocate(&mut live, at(20), 8, &mut parts)
+                .expect("third")
+        );
+        assert_eq!(parts, [(live[1].id, 8)]);
+        assert!(
+            !history
+                .allocate(&mut live, at(25), 9, &mut parts)
+                .expect("expired")
+        );
+        assert_eq!(parts, Vec::<(Uuid, i64)>::new());
+        assert!(
+            history
+                .allocate(&mut live, at(30), 9, &mut parts)
+                .expect("current")
+        );
+        assert_eq!(parts, [(live[2].id, 9)]);
+        assert_eq!(live.map(|row| row.used_bytes), [0, 8, 9]);
     }
 }

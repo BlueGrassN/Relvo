@@ -7,9 +7,10 @@
 //! NIC bps is derived from successive total-counter deltas here;
 //! the first sample (and any counter reset) reports 0 bps.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -21,11 +22,46 @@ use sysinfo::System;
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[derive(Default)]
+struct Counters {
+    devices: BTreeMap<Vec<u8>, (u64, u64)>,
+    rx: u64,
+    tx: u64,
+}
+
+impl Counters {
+    fn observe(&mut self, name: &[u8], rx: u64, tx: u64) -> io::Result<()> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid interface counters");
+        if name.is_empty() || self.devices.insert(name.to_vec(), (rx, tx)).is_some() {
+            return Err(invalid());
+        }
+        self.rx = self.rx.checked_add(rx).ok_or_else(invalid)?;
+        self.tx = self.tx.checked_add(tx).ok_or_else(invalid)?;
+        Ok(())
+    }
+
+    fn continues(&self, prior: &Self) -> bool {
+        self.devices.len() == prior.devices.len()
+            && self.devices.iter().all(|(name, &(rx, tx))| {
+                prior
+                    .devices
+                    .get(name)
+                    .is_some_and(|&(old_rx, old_tx)| rx >= old_rx && tx >= old_tx)
+            })
+    }
+}
+
+#[derive(Default)]
+struct NetworkHistory {
+    last: Option<(Instant, Counters)>,
+    epoch: u64,
+}
+
 pub struct SystemCollector {
     system: Mutex<Option<System>>,
     #[cfg(not(target_os = "linux"))]
     networks: Mutex<Option<Networks>>,
-    previous_nic: Mutex<Option<(Instant, u64, u64)>>,
+    previous_nic: Mutex<NetworkHistory>,
     agent_version: String,
     started: Instant,
 }
@@ -52,31 +88,29 @@ impl SystemCollector {
             system: Mutex::new(System::new().ok()),
             #[cfg(not(target_os = "linux"))]
             networks: Mutex::new(Networks::new_with_refreshed_list().ok()),
-            previous_nic: Mutex::new(None),
+            previous_nic: Mutex::default(),
             agent_version: agent_version.into(),
             started: Instant::now(),
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn nic_totals(&self) -> (u64, u64) {
-        let Ok(mut networks) = self.networks.lock() else {
-            return (0, 0);
-        };
-        let Some(networks) = networks.as_mut() else {
-            return (0, 0);
-        };
+    fn nic_totals(&self) -> io::Result<Counters> {
+        let unavailable = || io::Error::other("network counters unavailable");
+        let mut networks = self.networks.lock().map_err(|_| unavailable())?;
+        let networks = networks.as_mut().ok_or_else(unavailable)?;
         networks.refresh(true);
-        let mut rx: u64 = 0;
-        let mut tx: u64 = 0;
+        let mut counters = Counters::default();
         for (name, data) in &*networks {
-            if name == "lo" {
-                continue;
+            if name != "lo" {
+                counters.observe(
+                    name.as_bytes(),
+                    data.total_received(),
+                    data.total_transmitted(),
+                )?;
             }
-            rx = rx.saturating_add(data.total_received());
-            tx = tx.saturating_add(data.total_transmitted());
         }
-        (rx, tx)
+        Ok(counters)
     }
 
     #[allow(
@@ -85,34 +119,37 @@ impl SystemCollector {
         clippy::cast_possible_truncation,
         reason = "bps display math on monotonic counters"
     )]
-    fn nic_bps(&self, rx_total: u64, tx_total: u64) -> (u64, u64) {
-        let now = Instant::now();
-        let Ok(mut previous) = self.previous_nic.lock() else {
-            return (0, 0);
+    fn update_nic(&self, reading: io::Result<Counters>, sample: &mut NodeMetrics) {
+        let Ok(mut history) = self.previous_nic.lock() else {
+            return;
         };
-        let result = match *previous {
-            Some((at, prev_rx, prev_tx)) => {
-                let elapsed = now.duration_since(at).as_secs_f64();
-                if elapsed < 0.1 || rx_total < prev_rx || tx_total < prev_tx {
-                    (0, 0)
-                } else {
-                    let rx_delta = (rx_total - prev_rx) as f64;
-                    let tx_delta = (tx_total - prev_tx) as f64;
-                    let to_bps = |delta: f64| -> u64 {
-                        let bps = delta / elapsed;
-                        if bps.is_finite() && bps >= 0.0 {
-                            bps as u64
-                        } else {
-                            0
-                        }
-                    };
-                    (to_bps(rx_delta), to_bps(tx_delta))
-                }
+        let current = match reading {
+            Ok(current) => current,
+            Err(error) => {
+                // An invalid sample may itself be lost in transit. Fence
+                // the next valid reading even if its totals grew meanwhile.
+                history.last = None;
+                tracing::warn!(%error, "network namespace counters unavailable");
+                return;
             }
-            None => (0, 0),
         };
-        *previous = Some((now, rx_total, tx_total));
-        result
+        let now = Instant::now();
+        if let Some((at, prior)) = &history.last
+            && current.continues(prior)
+        {
+            let elapsed = now.duration_since(*at).as_secs_f64();
+            if elapsed >= 0.1 {
+                sample.nic_rx_bps = ((current.rx - prior.rx) as f64 / elapsed) as u64;
+                sample.nic_tx_bps = ((current.tx - prior.tx) as f64 / elapsed) as u64;
+            }
+        } else {
+            history.epoch = history.epoch.wrapping_add(1).max(1);
+        }
+        sample.interface_counters_valid = true;
+        sample.interface_counter_epoch = history.epoch;
+        sample.nic_rx_bytes_total = current.rx;
+        sample.nic_tx_bytes_total = current.tx;
+        history.last = Some((now, current));
     }
 
     /// Collect a sample when only a TCP count is available.
@@ -134,11 +171,9 @@ impl SystemCollector {
     ) -> NodeMetrics {
         // NIC accounting is independent of sysinfo CPU/memory availability.
         #[cfg(target_os = "linux")]
-        let totals = linux::nic_totals().map_err(|error| {
-            tracing::warn!(%error, "network namespace counters unavailable");
-        });
+        let totals = linux::nic_totals();
         #[cfg(not(target_os = "linux"))]
-        let totals = Ok::<_, ()>(self.nic_totals());
+        let totals = self.nic_totals();
         let mut sample = NodeMetrics {
             node_id: node_id.to_owned(),
             collected_at_unix: now_unix,
@@ -148,11 +183,7 @@ impl SystemCollector {
             active_udp_sessions,
             ..Default::default()
         };
-        if let Ok((rx, tx)) = totals {
-            sample.nic_rx_bytes_total = rx;
-            sample.nic_tx_bytes_total = tx;
-            (sample.nic_rx_bps, sample.nic_tx_bps) = self.nic_bps(rx, tx);
-        }
+        self.update_nic(totals, &mut sample);
         let (cpu_pct, mem_used, mem_total, load_1m) = {
             let Ok(mut system) = self.system.lock() else {
                 return sample;

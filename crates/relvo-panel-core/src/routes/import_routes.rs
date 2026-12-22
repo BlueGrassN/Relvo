@@ -81,10 +81,10 @@ fn batch_size_warning(items: &[RouteCreateRequest]) -> Option<ImportWarning> {
 /// Response mirror of the frontend preview seam
 /// (`web/src/features/import/api.ts` `ImportPreviewOutcome`):
 /// rows joined from the report with accepted DTO fields.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct ImportPreviewOutcome {
     pub format: String,
-    pub rows: Vec<PreviewRow>,
+    pub rows: Vec<ImportPreviewResponse>,
     pub report: crate::importer::ImportReport,
     pub items: Vec<crate::dto::RouteCreateRequest>,
 }
@@ -160,6 +160,17 @@ async fn preview_import(
     AuthSubjectExtractor(subject): AuthSubjectExtractor,
     Json(body): Json<ImportPreviewRequest>,
 ) -> Result<Json<ApiResponse<ImportPreviewOutcome>>, ApiError> {
+    Ok(Json(ApiResponse::new(
+        preview(&state, &subject, body).await?,
+    )))
+}
+
+/// Parse and check the same bounded import for callers with an authenticated subject.
+pub async fn preview(
+    state: &AppState,
+    subject: &crate::traits::AuthSubject,
+    body: ImportPreviewRequest,
+) -> Result<ImportPreviewOutcome, ApiError> {
     let format = ImportFormat::from_id(&body.format).ok_or_else(|| {
         let mut err = ApiError::bad_request("unknown import format");
         err.params.insert("format".to_owned(), body.format.clone());
@@ -172,18 +183,18 @@ async fn preview_import(
     let mut outcome = parse_import(format, body.content.as_bytes(), &ctx)
         .map_err(crate::importer::ImportParseError::into_api_error)?;
     let mut rows = build_rows(&outcome);
-    conflicts::check(&state, &subject, &ctx, &mut outcome, &mut rows).await?;
+    conflicts::check(state, subject, &ctx, &mut outcome, &mut rows).await?;
     // Conflict checks can remove accepted items. Keep the final preview and
     // source indices intact regardless of the caller's intended batch mode.
     if let Some(issue) = batch_size_warning(&outcome.items) {
         outcome.report.warnings.push(issue);
     }
-    Ok(Json(ApiResponse::new(ImportPreviewOutcome {
+    Ok(ImportPreviewOutcome {
         format: outcome.format.id().to_owned(),
         rows,
         report: outcome.report,
         items: outcome.items,
-    })))
+    })
 }
 
 /// Import preview router (full `/api/v1/import/...` path).

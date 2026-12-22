@@ -158,6 +158,18 @@ fn sanitized_status(raw: &str) -> &str {
     }
 }
 
+async fn sync_totals(db: &DatabaseConnection) -> Result<HashMap<String, u64>, ApiError> {
+    group_counts(
+        db,
+        &format!(
+            "SELECT {} AS k, COUNT(*) AS c FROM route_node_status \
+             WHERE state <> 'withdrawn' GROUP BY 1",
+            crate::entity::route_node_status::current_state(),
+        ),
+    )
+    .await
+}
+
 async fn group_counts(
     db: &DatabaseConnection,
     sql: &str,
@@ -190,6 +202,13 @@ fn parse_ts(raw: &str) -> Option<DateTime<Utc>> {
         .map(|n| n.and_utc())
 }
 
+/// A host can suppress public fields or decline publication. This hook
+/// receives only the sanitized public DTO. Failure must deny publication.
+#[async_trait::async_trait]
+pub trait PublicFilter: Send + Sync {
+    async fn apply(&self, body: &mut PublicStatusResponse) -> Result<(), ApiError>;
+}
+
 async fn status_page_handler(
     State(state): State<AppState>,
     Extension(limiter): Extension<Arc<StatusRateLimiter>>,
@@ -214,8 +233,8 @@ async fn status_page_handler(
         .db
         .query_all_raw(Statement::from_string(
             state.db.get_database_backend(),
-            "SELECT node_id, MAX(updated_at) AS max_updated \
-             FROM route_node_status GROUP BY node_id"
+            "SELECT node_id, CAST(MAX(updated_at) AS TEXT) AS max_updated \
+             FROM route_node_status WHERE state <> 'withdrawn' GROUP BY node_id"
                 .to_owned(),
         ))
         .await
@@ -259,32 +278,37 @@ async fn status_page_handler(
         suspended: route_map.get("suspended").copied().unwrap_or(0),
         expired_suspended: route_map.get("expired_suspended").copied().unwrap_or(0),
         quota_exceeded: route_map.get("quota_exceeded").copied().unwrap_or(0),
-        suspended_pro: route_map.get("suspended_pro").copied().unwrap_or(0),
+        suspended_extension: route_map.get("suspended_extension").copied().unwrap_or(0),
     };
-    let sync_map = group_counts(
-        &state.db,
-        "SELECT state AS k, COUNT(*) AS c FROM route_node_status GROUP BY state",
-    )
-    .await?;
+    let sync_map = sync_totals(&state.db).await?;
     let sync_counts = SyncStatusCounts {
         total: sync_map.values().sum(),
         synced: sync_map.get("synced").copied().unwrap_or(0),
+        received: sync_map.get("received").copied().unwrap_or(0),
+        bound: sync_map.get("bound").copied().unwrap_or(0),
         pending: sync_map.get("pending").copied().unwrap_or(0),
         failed: sync_map.get("failed").copied().unwrap_or(0),
     };
     node_list.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.status.cmp(&b.status)));
 
-    let body = PublicStatusResponse {
+    let mut body = PublicStatusResponse {
         generated_at: Utc::now(),
         node_counts,
         route_counts,
         sync_counts,
         nodes: node_list,
     };
+    if let Some(filter) = &state.status_filter {
+        filter.apply(&mut body).await?;
+    }
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("max-age=30"),
+        HeaderValue::from_static(if state.status_filter.is_some() {
+            "no-store"
+        } else {
+            "max-age=30"
+        }),
     );
     Ok((headers, Json(ApiResponse::new(body))).into_response())
 }

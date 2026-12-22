@@ -2,8 +2,8 @@
   "title": "Backup and restore",
   "backToSettings": "Back to settings",
   "scope": {
-    "title": "SQLite backups",
-    "body": "Available for SQLite databases only. PostgreSQL is unsupported."
+    "title": "Encrypted backups",
+    "body": "Store the archive and passphrase separately. Verify the archive and follow the recovery instructions for the target database."
   },
   "export": {
     "encrypted": "Download encrypted backup",
@@ -28,8 +28,9 @@
     "noFile": "No backup file selected yet.",
     "doNotClose": "Stay on this page during verification. After confirmation, the backup replaces your data on the next panel restart.",
     "epochWarning": "The next restart activates the restore and changes the cluster epoch. Nodes perform a full sync when they reconnect.",
-    "preflightScope": "Verification checks decryption, integrity and format only. Certificate revocations after the backup and the separate signed Pro license still need review.",
-    "isolationWarning": "Block node connections before restarting. After restoring, check revoked node certificates against current records. If you use Pro, verify the signed license separately. It is excluded from this archive.",
+    "preflightScope": "Verification checks decryption, integrity and format only. Review any node certificates revoked after the backup.",
+    "offlineImport": "This database requires offline recovery. Stop the target panel and follow the deployment guide to import the archive into a separate empty database.",
+    "isolationWarning": "Block node connections before restarting. After restoring, check revoked node certificates against current records before allowing nodes to reconnect.",
     "confirmCheckbox": "I understand that a restart activates the restore and triggers a full sync. I will reconnect nodes only after completing these checks.",
     "lastStageReceipt": "Last confirmed staging on this page",
     "stagedFile": "Submitted file",
@@ -145,9 +146,8 @@
     "QUOTA_EXCEEDED": "Quota exceeded.",
     "SSRF_BLOCKED": "The target was blocked by SSRF policy.",
     "VALIDATION_FAILED": "Validation failed: {{field}}.",
-    "PRO_FEATURE_REQUIRED": "This account may not perform this backup operation.",
     "INTERNAL_ERROR": "Internal server error.",
-    "UNAVAILABLE": "This backup operation is unavailable on this panel; check that encrypted SQLite backup is configured.",
+    "UNAVAILABLE": "This backup operation is unavailable. Check that encrypted backups are configured.",
     "NETWORK_ERROR": "Network error.",
     "UNKNOWN_ERROR": "Unknown error."
   },
@@ -157,5 +157,15 @@
     "export": "Download",
     "schedule": "Schedule",
     "restore": "Restore"
+  },
+  "lastRun": {
+    "title": "Latest scheduled backup since startup",
+    "empty": "No result available. Reload to check again.",
+    "completed": "Local backup saved.",
+    "config_failed": "The scheduler could not load the backup configuration. Check the settings and storage.",
+    "export_failed": "Local export failed. Check the database and backup directory. No remote copies were sent.",
+    "delivery_failed": "Local backup saved. Check the destinations that failed and retry delivery.",
+    "failed": "Delivery failed for {{sinks}}",
+    "pushed": "Delivered to {{sinks}}"
   }
 }

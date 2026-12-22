@@ -29,13 +29,16 @@ async fn route_feedback_crosses_the_wire_without_alerts_or_replay_billing() {
     )
     .await;
     let far = sink.ingest(f.node, &report(2, 100)).await.unwrap();
+    assert_eq!(far.remaining_bytes, Some(900));
     assert_eq!(far.accelerated_rule_ids, [f.route.to_string()]);
     assert!(!far.quota_near_limit);
     let near = sink.ingest(f.node, &report(3, 300)).await.unwrap();
+    assert_eq!(near.remaining_bytes, Some(600));
     assert_eq!(near.accelerated_rule_ids, [f.route.to_string()]);
     assert!(near.quota_near_limit);
     assert_eq!(route_used(&f.db, f.route).await, 401);
     let replay = sink.ingest(f.node, &report(3, 300)).await.unwrap();
+    assert_eq!(replay.remaining_bytes, None);
     assert_eq!(replay.accelerated_rule_ids, [] as [String; 0]);
     assert!(!replay.quota_near_limit);
     assert_eq!(route_used(&f.db, f.route).await, 401);

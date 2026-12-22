@@ -43,6 +43,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
+#[path = "supervisor/resume.rs"]
+mod resume;
+
 const NODE_ID: Uuid = Uuid::from_u128(1);
 const RULE_A: &str = "00000000-0000-7000-8000-0000000000a1";
 const EPOCH: &str = "epoch-1";
@@ -226,6 +229,15 @@ async fn require_same_session_recovery(
     shared: &PanelShared,
     initial: &ControlEnvelope,
 ) {
+    if let Some(Payload::ResumeCheck(check)) = &initial.payload
+        && check.config_version != 0
+    {
+        assert!(
+            check.snapshot_hash.is_empty(),
+            "failed startup must request a signed full"
+        );
+        return;
+    }
     // Simulate a lost base. No new configuration event or reconnect will
     // deliver the full view until the agent asks for a checkpoint.
     let mut delta = relvo_proto::v1::SignedDeltaBatch {
@@ -332,14 +344,13 @@ async fn run_session(stream: TcpStream, session: usize, shared: Arc<PanelShared>
         // Dropping `ws` here kills the link; the panel accepts the
         // supervisor's reconnect as session 2.
     } else {
-        send_env(
-            &mut ws,
-            &envelope(Payload::UpToDate(UpToDate {
-                config_version: resume.config_version,
-                crl_version: resume.crl_version,
-            })),
-        )
-        .await;
+        let mut reply = envelope(Payload::UpToDate(UpToDate {
+            config_version: resume.config_version,
+            crl_version: resume.crl_version,
+        }));
+        reply.msg_id = format!("resume-{session}");
+        reply.correlation_id = "reconnected".into();
+        send_env(&mut ws, &reply).await;
         loop {
             match tokio::time::timeout(Duration::from_millis(200), ws.recv_message()).await {
                 Ok(Ok(bytes)) => record_received(&shared, &bytes),
@@ -385,8 +396,13 @@ fn service_render_carries_config_argument() {
         render_openrc(&spec)
     );
     assert!(
+        render_openrc(&spec).contains(
+            "start_pre() {\n\tcheckpath -f -m 0600 -o \"$command_user\" \"$output_log\"\n}"
+        )
+    );
+    assert!(
         render_procd(&spec)
-            .contains("procd_set_param command \"$PROG\" --config /etc/relvo/agent.toml"),
+            .contains("\"/etc/relvo/relvo-agent\" \"$PROG\" --config /etc/relvo/agent.toml"),
         "{}",
         render_procd(&spec)
     );
@@ -458,6 +474,8 @@ async fn supervisor_applies_snapshot_echoes_and_resends_after_reconnect() {
         },
         control_proxy: None,
         max_offline_secs: None,
+        websockets: relvo_agent::config::WebSockets::default(),
+        source_audit: None,
         tunnel_listens: Vec::new(),
         agent_version: Some("supervisor-test".into()),
     };
@@ -523,6 +541,29 @@ async fn supervisor_applies_snapshot_echoes_and_resends_after_reconnect() {
     })
     .await;
 
+    let phases: Vec<_> = outcome1
+        .lock()
+        .unwrap()
+        .received
+        .iter()
+        .filter_map(|env| match &env.payload {
+            Some(Payload::RouteStatusReport(report)) if report.rule_id == RULE_A => {
+                Some((report.sync_state, report.actual_listen_port))
+            }
+            _ => None,
+        })
+        .take(3)
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            (i32::from(SyncState::Received), 0),
+            (i32::from(SyncState::Bound), u32::from(listen_port)),
+            (i32::from(SyncState::Applied), u32::from(listen_port)),
+        ]
+    );
+    assert!(!outcome1.lock().unwrap().received.iter().any(|env|matches!(&env.payload,
+        Some(Payload::RouteStatusReport(report)) if report.rule_id==inbound_id && report.sync_state==i32::from(SyncState::Bound))));
     // Real bytes through the supervisor-owned engine.
     let mut stream = TcpStream::connect(("127.0.0.1", listen_port))
         .await

@@ -3,10 +3,11 @@
 //! TCP sessions follow actual changes to their individual rule.
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
 
 use relvo_core::engine::{RuleManager, Runtime};
 use relvo_core::sockopt::SocketOptions;
-use relvo_proto::v1::{ErrorDetail, RouteNodeStatusReport, SyncState};
+use relvo_proto::v1::{RouteLifecycleState, RouteNodeStatusReport, UpToDate};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -22,70 +23,126 @@ pub(super) struct ReconcileOutcome {
 }
 
 impl AgentRuntime {
-    pub(super) fn status_reports(
-        &self,
-        outcomes: &[RuleCompileOutcome],
-        now: i64,
-        bind_conflicts: Option<&HashSet<Uuid>>,
-    ) -> Vec<RouteNodeStatusReport> {
-        outcomes
-            .iter()
-            .map(|outcome| {
-                let (sync_state, error) = match &outcome.status {
-                    CompileStatus::Applied => (SyncState::Applied, None),
-                    CompileStatus::SkippedInactive => (
-                        SyncState::Pending,
-                        Some(ErrorDetail {
-                            code: "inactive".into(),
-                            message: "rule lifecycle is not active".into(),
-                            ..Default::default()
-                        }),
-                    ),
-                    CompileStatus::Failed(message) => (
-                        SyncState::Failed,
-                        Some(ErrorDetail {
-                            code: "apply_failed".into(),
-                            message: message.clone(),
-                            // Only a fresh bind attempt can authorize a port
-                            // retry. Never infer the cause from error text.
-                            params: if bind_conflicts
-                                .is_some_and(|ids| ids.contains(&outcome.rule_id))
-                            {
-                                [("io_kind".to_owned(), "AddrInUse".to_owned())].into()
-                            } else {
-                                HashMap::new()
-                            },
-                        }),
-                    ),
-                };
-                RouteNodeStatusReport {
-                    node_id: self.config.node_id.to_string(),
-                    rule_id: outcome.rule_id.to_string(),
-                    version: outcome.version,
-                    sync_state: i32::from(sync_state),
-                    actual_listen_port: outcome.actual_listen_port,
-                    error,
-                    reported_at_unix: now,
-                }
+    /// A receiver is usable only when this server was built from the
+    /// very same receiver table that was published by reconciliation.
+    /// The supervisor additionally checks the listener for its scheme.
+    pub(crate) fn tunnel_installed(&self, generation: &Snapshot) -> bool {
+        self.tunnel_server.is_some()
+            && !self.tunnel_stale()
+            && self.tunnel_lifetime.routes.as_ref().is_some_and(|routes| {
+                routes.belongs_to(generation)
+                    && self
+                        .tunnel_policy
+                        .as_ref()
+                        .is_some_and(|p| p.installed(routes))
             })
-            .collect()
     }
 
+    /// A 304 confirms the signed view. It does not apply rules or prove that
+    /// any listener is still serving. Check every local placement again.
+    pub(crate) fn resume_statuses(
+        &mut self,
+        session_epoch: &str,
+        reply: &UpToDate,
+        now: i64,
+    ) -> Option<(Arc<Snapshot>, Vec<RouteNodeStatusReport>)> {
+        let generation = self.current_snapshot();
+        // A queued apply may have completed after ResumeCheck. On cold start,
+        // the persisted snapshot alone cannot identify a live generation.
+        let Some(generation) = generation.filter(|g| {
+            g.cluster_epoch == session_epoch
+                && g.config_version == reply.config_version
+                && self.crl_verifier.current_version() == reply.crl_version
+                && self.manager_epoch.as_deref() == Some(session_epoch)
+        }) else {
+            self.retry_snapshot = true;
+            return None;
+        };
+        let (Some(manager), Some(routes)) = (
+            self.manager.as_ref(),
+            self.tunnel_lifetime
+                .routes
+                .as_ref()
+                .filter(|r| r.belongs_to(&generation)),
+        ) else {
+            warn!("runtime not reconciled during resume; requesting a signed checkpoint");
+            self.retry_snapshot = true;
+            return None;
+        };
+        let mut outcomes = Vec::with_capacity(generation.rules.len());
+        for (&rule_id, rule) in &generation.rules {
+            let mut actual_listen_port = 0;
+            let status = if rule.lifecycle_state == i32::from(RouteLifecycleState::Active) {
+                match routes.disposition(rule_id) {
+                    compile::Disposition::Reject(reason) => CompileStatus::Failed(reason.into()),
+                    compile::Disposition::Receiver => {
+                        let stage = rule
+                            .pro_extensions
+                            .get(relvo_proto::stage::CAPABILITY)
+                            .map(|raw| relvo_proto::stage::Stage::parse(raw))
+                            .transpose();
+                        if stage == Ok(routes.stage(rule_id)) {
+                            CompileStatus::Applied
+                        } else {
+                            CompileStatus::Failed("signed route stage is not installed".into())
+                        }
+                    }
+                    compile::Disposition::Ingress => {
+                        if let Some(compiled) = self.rule_cache.current(rule_id, rule)
+                            && manager.serves(compiled)
+                        {
+                            actual_listen_port = u32::from(*compiled.ports.start());
+                            CompileStatus::Applied
+                        } else {
+                            CompileStatus::Failed("current rule listener is not serving".into())
+                        }
+                    }
+                }
+            } else {
+                CompileStatus::SkippedInactive
+            };
+            outcomes.push(RuleCompileOutcome {
+                rule_id,
+                version: rule.version,
+                status,
+                actual_listen_port,
+            });
+        }
+        Some((generation, self.status_reports(&outcomes, now, None)))
+    }
+
+    // compile_snapshot_checked clears the epoch-bound entries while
+    // retaining configured admission, inspection and audit providers.
     async fn prepare_epoch(&mut self, generation: &Snapshot) {
         if self
             .manager_epoch
             .as_ref()
             .is_some_and(|epoch| epoch != &generation.cluster_epoch)
+            && let Some(manager) = self.manager.take()
+            && tokio::time::timeout(MANAGER_SHUTDOWN_TIMEOUT, manager.shutdown())
+                .await
+                .is_err()
         {
-            if let Some(manager) = self.manager.take()
-                && tokio::time::timeout(MANAGER_SHUTDOWN_TIMEOUT, manager.shutdown())
-                    .await
-                    .is_err()
-            {
-                warn!("previous epoch's RuleManager shutdown timed out");
-            }
-            self.rule_cache = compile::RuleCache::new();
+            warn!("previous epoch's RuleManager shutdown timed out");
         }
+    }
+
+    fn live_pacing_rules(
+        &self,
+        outgoing: Option<&Snapshot>,
+        generation: &Snapshot,
+    ) -> HashMap<Uuid, Arc<relvo_core::engine::Rule>> {
+        let mut pacing = HashMap::new();
+        if let Some(old) = outgoing {
+            for (&id, spec) in &old.rules {
+                if super::lifetime::pacing_only(old, generation, id)
+                    && let Some(live) = self.rule_cache.current(id, spec)
+                {
+                    pacing.insert(id, live.clone());
+                }
+            }
+        }
+        pacing
     }
 
     pub(super) async fn reconcile_engine(
@@ -101,6 +158,25 @@ impl AgentRuntime {
                 .retire_changed(&self.diag_state, old, generation, false);
         }
         self.prepare_epoch(generation).await;
+        let (outcomes, bind_conflicts) =
+            self.reconcile_listeners(generation, outgoing, &force).await;
+        let (tunnel_rotated, tunnel_stale) = self.rotate_tunnel(generation);
+        Ok(ReconcileOutcome {
+            outcomes,
+            bind_conflicts,
+            tunnel_rotated,
+            tunnel_stale,
+        })
+    }
+
+    /// A retry of the installed signed view must not rotate its tunnel
+    /// admission policy, reset traffic accounting, or retire live sessions.
+    pub(super) async fn reconcile_listeners(
+        &mut self,
+        generation: &Snapshot,
+        outgoing: Option<&Snapshot>,
+        force: &HashSet<Uuid>,
+    ) -> (Vec<RuleCompileOutcome>, HashSet<Uuid>) {
         let diag_state = self.diag_state.clone();
         let registry = self.registry.clone();
         let metrics_for = move |rule_id: Uuid| super::metrics_arc(&diag_state, &registry, rule_id);
@@ -115,6 +191,7 @@ impl AgentRuntime {
         };
         // One assigned role, one local operation: only an ingress creates
         // a user listener; a relay/exit installs a receive policy (port 0).
+        let pacing = self.live_pacing_rules(outgoing, generation);
         let signed = self.tunnel_lifetime.routes.as_ref();
         let compiled = compile::compile_snapshot_checked(
             generation,
@@ -160,16 +237,12 @@ impl AgentRuntime {
         self.manager_epoch = Some(generation.cluster_epoch.clone());
         manager.set_verified_udp_mux_rules(mux_ingresses(generation, &compiled.rules));
         let failures = manager
-            .apply_verified_view(&compiled.rules, &compiled.routes, &force)
+            .apply_verified_view_with_pacing(&compiled.rules, &compiled.routes, force, &pacing)
             .await;
-        let serving: HashSet<_> = compiled
-            .rules
-            .iter()
-            .filter(|rule| manager.serves(rule))
-            .map(|rule| rule.tcp.rule_id)
-            .collect();
+        record_publication(generation.config_version, failures.len());
         let mut outcomes = compiled.outcomes;
-        let bind_conflicts = report_bind_results(&mut outcomes, &serving, &failures);
+        let bind_conflicts =
+            report_bind_results(&mut outcomes, &compiled.rules, manager, &failures);
         if let Some(hook) = self
             .reconcile_hook
             .lock()
@@ -178,25 +251,36 @@ impl AgentRuntime {
         {
             hook();
         }
-        let (tunnel_rotated, tunnel_stale) = self.rotate_tunnel(generation);
         self.record_outcomes(generation, &outcomes);
-        Ok(ReconcileOutcome {
-            outcomes,
-            bind_conflicts,
-            tunnel_rotated,
-            tunnel_stale,
-        })
+        (outcomes, bind_conflicts)
     }
+}
+
+fn record_publication(version: u64, failures: usize) {
+    tracing::debug!(
+        target: "relvo_agent::status_timing",
+        config_version = version,
+        monotonic_us = relvo_core::sockopt::listener_elapsed_us(),
+        failures,
+        "listener publication complete"
+    );
 }
 
 /// Report only verified placements that actually made it into the live engine.
 fn report_bind_results(
     outcomes: &mut [RuleCompileOutcome],
-    serving: &HashSet<Uuid>,
+    rules: &[Arc<relvo_core::engine::Rule>],
+    manager: &RuleManager,
     failures: &HashMap<Uuid, io::Error>,
 ) -> HashSet<Uuid> {
     let mut conflicts = HashSet::new();
+    // The compiler emits ingress rules in outcome order. Walk them together
+    // instead of building a second index of all live listeners on every delta.
+    // Consume the matching rule even if binding failed, and never attribute
+    // the next ingress to a receiver, skipped rule or different UUID.
+    let mut ingresses = rules.iter().peekable();
     for outcome in outcomes {
+        let rule = ingresses.next_if(|rule| rule.tcp.rule_id == outcome.rule_id);
         if let Some(error) = failures.get(&outcome.rule_id) {
             if error.kind() == io::ErrorKind::AddrInUse {
                 conflicts.insert(outcome.rule_id);
@@ -206,7 +290,7 @@ fn report_bind_results(
             outcome.actual_listen_port = 0;
         } else if outcome.status == CompileStatus::Applied
             && outcome.actual_listen_port != 0
-            && !serving.contains(&outcome.rule_id)
+            && !rule.is_some_and(|rule| manager.serves(rule))
         {
             outcome.status = CompileStatus::Failed("listener not serving after apply".to_owned());
             outcome.actual_listen_port = 0;

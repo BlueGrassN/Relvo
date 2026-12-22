@@ -419,3 +419,128 @@ fn reaudit_active_epoch_switches_back_without_accepting_an_undurable_view() {
     assert_eq!(loaded.cluster_epoch, live.cluster_epoch);
     assert_eq!(loaded.config_version, live.config_version);
 }
+
+#[test]
+fn signed_node_wide_delta_restamps_only_versions_and_replays_to_the_exact_checkpoint() {
+    let f = Fixture::new();
+    let store = f.store();
+    let other = Uuid::new_v4();
+    let full_at = |version, bytes| {
+        let mut full = FullSnapshot {
+            cluster_epoch: EPOCH.to_owned(),
+            config_version: version,
+            issued_at_unix: NOW,
+            rules: vec![
+                f.rule(version, bytes),
+                RuleSpec {
+                    rule_id: other.to_string(),
+                    ..f.rule(version, 64)
+                },
+            ],
+            egress_policies: vec![EgressRulePolicy {
+                rule_id: other.to_string(),
+                version,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        full.snapshot_hash = full_snapshot_hash(&full).to_vec();
+        full.panel_signature = sign(&f.key, &full.snapshot_hash).to_vec();
+        full
+    };
+    store
+        .persist(&store.apply_full(&full_at(1, 1), NOW).unwrap().persist)
+        .unwrap();
+    let mut delta = f.signed_delta(
+        2,
+        vec![RuleDeltaOp {
+            op: Some(Op::Rule(f.rule(2, 2))),
+        }],
+    );
+    delta.advance_row_versions = true;
+    assert!(matches!(
+        store.apply_delta(&delta, NOW),
+        Err(SnapshotStoreError::Verify(_))
+    ));
+    assert_eq!(store.current().unwrap().config_version, 1);
+    delta.snapshot_hash = delta_snapshot_hash(&delta).to_vec();
+    delta.panel_signature = sign(&f.key, &delta.snapshot_hash).to_vec();
+    store
+        .persist(&store.apply_delta(&delta, NOW).unwrap().persist)
+        .unwrap();
+    let reopened = f.store();
+    let replay = reopened.load_persisted().unwrap().unwrap();
+    assert_eq!(replay.snapshot_hash.as_slice(), delta.snapshot_hash);
+    assert_eq!(replay.rules[&other].version, 2);
+    assert_eq!(replay.egress[&other].version, 2);
+    assert_eq!(replay.rules[&other].user_id, "x".repeat(64));
+    assert_eq!(replay.rules[&f.rule].user_id, "xx");
+    let full = full_at(2, 2);
+    let identical = reopened.apply_full(&full, NOW).unwrap();
+    assert!(!identical.changed);
+    assert_eq!(
+        identical.generation.snapshot_hash.as_slice(),
+        full.snapshot_hash
+    );
+}
+
+#[test]
+fn stamped_delta_rejects_wrong_upsert_versions_and_nonuniform_baselines_atomically() {
+    let f = Fixture::new();
+    let store = f.store();
+    store.persist(&f.full(&store, 1)).unwrap();
+    let signed = |version, op| {
+        let mut d = f.signed_delta(version, vec![RuleDeltaOp { op: Some(op) }]);
+        d.advance_row_versions = true;
+        d.snapshot_hash = delta_snapshot_hash(&d).to_vec();
+        d.panel_signature = sign(&f.key, &d.snapshot_hash).to_vec();
+        d
+    };
+    let reject = |d| {
+        let old = store.current().unwrap();
+        assert!(matches!(
+            store.apply_delta(&d, NOW),
+            Err(SnapshotStoreError::Apply(
+                SnapshotApplyError::InconsistentRowVersion
+            ))
+        ));
+        assert!(std::sync::Arc::ptr_eq(&old, &store.current().unwrap()));
+    };
+    reject(signed(2, Op::Rule(f.rule(3, 2))));
+    let egress = EgressRulePolicy {
+        rule_id: f.rule.to_string(),
+        version: 1,
+        ..Default::default()
+    };
+    reject(signed(2, Op::EgressPolicy(egress.clone())));
+    let mixed = f.signed_delta(
+        2,
+        vec![
+            RuleDeltaOp {
+                op: Some(Op::Rule(f.rule(2, 2))),
+            },
+            RuleDeltaOp {
+                op: Some(Op::EgressPolicy(egress)),
+            },
+        ],
+    );
+    store.apply_delta(&mixed, NOW).unwrap();
+    reject(signed(3, Op::Rule(f.rule(3, 3))));
+}
+
+#[test]
+fn maximal_base_cannot_claim_an_incremental_step_to_itself() {
+    let f = Fixture::new();
+    let store = f.store();
+    store.persist(&f.full(&store, u64::MAX)).unwrap();
+    let mut batch = f.signed_delta(u64::MAX, vec![]);
+    batch.base_version = u64::MAX;
+    batch.snapshot_hash = delta_snapshot_hash(&batch).to_vec();
+    batch.panel_signature = sign(&f.key, &batch.snapshot_hash).to_vec();
+    assert!(matches!(
+        store.apply_delta(&batch, NOW),
+        Err(SnapshotStoreError::Apply(
+            SnapshotApplyError::NonIncrementalTarget { .. }
+        ))
+    ));
+}

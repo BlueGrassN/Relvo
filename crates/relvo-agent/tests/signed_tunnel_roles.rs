@@ -19,7 +19,7 @@ use relvo_proto::v1::{
 };
 use relvo_proto::{SIGNED_TUNNEL_ROLE_CAPABILITY, SIGNED_TUNNEL_UDP_UNAVAILABLE};
 use relvo_sys_io::PipePool;
-use relvo_transport::frame::{FrameCmd, NextHopSpec, RvFrameHeader};
+use relvo_transport::frame::{FrameCmd, RvFrameHeader};
 use relvo_transport::registry::TransportRegistry;
 use uuid::Uuid;
 
@@ -69,7 +69,20 @@ fn runtime(key: &SigningKey, local: u128, dir: &Path, schemes: &[&str]) -> Agent
             pro_extensions: HashMap::new(),
         })
         .collect();
-    assemble(cfg, TransportRegistry::new())
+    let mut registry = TransportRegistry::new();
+    if schemes.contains(&"wss") {
+        use relvo_crypto::ca::{MtlsPeerPolicy, RootCa};
+        use relvo_crypto::crl::CrlVerifier;
+        use relvo_transport::{tls::TlsTransportModule, wss::WssTransportModule};
+
+        let at = SystemTime::now().into();
+        let ca = RootCa::generate("signed-role", at).unwrap();
+        let cert = ca.issue_node(*id(local).as_bytes(), &[], &[], at).unwrap();
+        let policy = MtlsPeerPolicy::new(Arc::new(CrlVerifier::new(key.verifying_key())));
+        let tls = TlsTransportModule::new(&policy, &ca.certificate_pem(), &cert).unwrap();
+        registry.register_private(tls.clone(), WssTransportModule::new(tls, "/").unwrap());
+    }
+    assemble(cfg, registry)
 }
 
 fn assemble(cfg: RuntimeConfig, registry: TransportRegistry) -> AgentRuntime {
@@ -88,10 +101,24 @@ fn rule(local: u128, role: TunnelRole, listen: u16) -> RuleSpec {
     let (index, preds) = match role {
         TunnelRole::Ingress => (None, vec![]),
         TunnelRole::Relay => (Some(0), vec![A, B]),
-        TunnelRole::Egress => (Some(1), vec![RELAY]),
+        TunnelRole::Egress => (Some(0), vec![RELAY]),
         TunnelRole::Unspecified => unreachable!(),
     };
-    RuleSpec {
+    let mut spec = RuleSpec {
+        tunnel_direction: relvo_proto::v1::TunnelDirection::Forward.into(),
+        pro_extensions: [(
+            relvo_proto::stage::CAPABILITY.into(),
+            relvo_proto::stage::Stage {
+                plan: [5; 16],
+                remaining: match role {
+                    TunnelRole::Ingress => 2,
+                    TunnelRole::Relay => 1,
+                    _ => 0,
+                },
+            }
+            .encode(),
+        )]
+        .into(),
         rule_id: id(RULE).to_string(),
         version: 1,
         lifecycle_state: RouteLifecycleState::Active.into(),
@@ -102,6 +129,7 @@ fn rule(local: u128, role: TunnelRole, listen: u16) -> RuleSpec {
         port_map_mode: PortMapMode::PortToPort.into(),
         hops: vec![
             HopSpec {
+                origin: relvo_proto::v1::NodeOrigin::Local.into(),
                 hop_index: 0,
                 node_id: id(RELAY).to_string(),
                 scheme: "tls".into(),
@@ -109,6 +137,7 @@ fn rule(local: u128, role: TunnelRole, listen: u16) -> RuleSpec {
                 ..Default::default()
             },
             HopSpec {
+                origin: relvo_proto::v1::NodeOrigin::Local.into(),
                 hop_index: 1,
                 node_id: id(EXIT).to_string(),
                 scheme: "wss".into(),
@@ -128,7 +157,16 @@ fn rule(local: u128, role: TunnelRole, listen: u16) -> RuleSpec {
             predecessor_node_ids: preds.into_iter().map(|n| id(n).to_string()).collect(),
         }),
         ..Default::default()
+    };
+    match role {
+        TunnelRole::Ingress => spec.hops.truncate(1),
+        TunnelRole::Egress => {
+            spec.hops.remove(0);
+            spec.hops[0].hop_index = 0;
+        }
+        _ => {}
     }
+    spec
 }
 fn full(key: &SigningKey, rule: RuleSpec, with_egress: bool) -> FullSnapshot {
     let mut f = FullSnapshot {
@@ -149,6 +187,13 @@ fn full(key: &SigningKey, rule: RuleSpec, with_egress: bool) -> FullSnapshot {
         rules: vec![rule],
         ..Default::default()
     };
+    if f.rules[0]
+        .pro_extensions
+        .contains_key(relvo_proto::stage::CAPABILITY)
+    {
+        f.required_extensions
+            .push(relvo_proto::stage::CAPABILITY.into());
+    }
     f.snapshot_hash = full_snapshot_hash(&f).to_vec();
     f.panel_signature = sign(key, &f.snapshot_hash).to_vec();
     f
@@ -163,6 +208,11 @@ fn delta(key: &SigningKey, base: u64, op: RuleDeltaOp) -> SignedDeltaBatch {
         issued_at_unix: now(),
         ..Default::default()
     };
+    if matches!(d.ops[0].op.as_ref(),Some(Op::Rule(r)) if r.pro_extensions.contains_key(relvo_proto::stage::CAPABILITY))
+    {
+        d.required_extensions
+            .push(relvo_proto::stage::CAPABILITY.into());
+    }
     d.snapshot_hash = delta_snapshot_hash(&d).to_vec();
     d.panel_signature = sign(key, &d.snapshot_hash).to_vec();
     d
@@ -170,26 +220,18 @@ fn delta(key: &SigningKey, base: u64, op: RuleDeltaOp) -> SignedDeltaBatch {
 fn frame(relay: bool) -> RvFrameHeader {
     RvFrameHeader {
         flags: 0,
-        hop_ttl: 5,
+        // Direct policy calls observe the TTL after dispatch consumed this edge.
+        hop_ttl: u8::from(relay),
         rule_id: id(RULE),
         cmd: FrameCmd::TcpConnect,
-        remaining_hops: if relay {
-            vec![NextHopSpec {
-                next_node_id: id(EXIT),
-                scheme_code: 3,
-                endpoint: "exit.example.test:443".into(),
-                via_endpoint: None,
-            }]
-        } else {
-            vec![]
-        },
+        plan: Some([5; 16]),
         target: "app.example.test:8443".into(),
         grant: None,
     }
 }
 
 #[tokio::test]
-async fn first_receiving_hop_authorizes_only_signed_suffix_and_named_predecessors() {
+async fn relay_requires_the_signed_plan_position_and_named_predecessors() {
     let key = generate_keypair().unwrap();
     let dir = Temp::new();
     let mut node = runtime(&key, RELAY, &dir.0, &["tls"]);
@@ -227,10 +269,13 @@ async fn first_receiving_hop_authorizes_only_signed_suffix_and_named_predecessor
             .is_none()
     );
     let mut other = f.clone();
-    other.remaining_hops.clear();
+    other.plan = None;
     assert!(p.relay_on("tls", peer, Some(id(A)), &other).is_none());
     other = f.clone();
-    other.remaining_hops[0].scheme_code = 2;
+    other.plan = Some([6; 16]);
+    assert!(p.relay_on("tls", peer, Some(id(A)), &other).is_none());
+    other = f.clone();
+    other.hop_ttl = 0;
     assert!(p.relay_on("tls", peer, Some(id(A)), &other).is_none());
     other = f.clone();
     other.target = "app.example.test:8444".into();
@@ -259,7 +304,12 @@ async fn final_receiving_hop_binds_authorized_target_mapping_and_actual_transpor
         .apply_full_snapshot(&full(&key, spec, true), now())
         .await
         .unwrap();
-    assert_eq!(r.statuses[0].sync_state, i32::from(SyncState::Applied));
+    assert_eq!(
+        r.statuses[0].sync_state,
+        i32::from(SyncState::Applied),
+        "{:?}",
+        r.statuses[0].error
+    );
     assert_eq!(r.statuses[0].actual_listen_port, 0);
     assert_eq!(
         r.generation.rule_leg_role(id(RULE), id(EXIT)),
@@ -291,6 +341,42 @@ async fn final_receiving_hop_binds_authorized_target_mapping_and_actual_transpor
     other.target = "app.example.test:8446".into();
     assert!(p.egress_on("wss", peer, Some(id(RELAY)), &other).is_none());
     node.shutdown_and_flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_capability_name_alone_cannot_enable_a_listener_or_select_an_exit() {
+    let key = generate_keypair().unwrap();
+    for (scheme, capability) in [
+        ("fixture_stream", "fixture_stream"),
+        ("tls", "relvo.test-policy.v1"),
+    ] {
+        let dir = Temp::new();
+        let mut cfg = RuntimeConfig::new(id(A), key.verifying_key(), dir.0.clone());
+        cfg.known_extensions.insert(capability.into());
+        cfg.selector_factory = Some(Arc::new(|decision| Arc::new(decision.clone())));
+        let mut node = assemble(cfg, TransportRegistry::new());
+        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut spec = rule(A, TunnelRole::Ingress, port);
+        spec.pro_extensions.clear();
+        let hop = &mut spec.hops[0];
+        hop.scheme = scheme.into();
+        hop.origin = relvo_proto::v1::NodeOrigin::Local.into();
+        hop.server_name = relvo_crypto::ca::node_dns_name(*id(RELAY).as_bytes());
+        hop.pro_extensions.insert(capability.into(), b"1".to_vec());
+        let mut snapshot = full(&key, spec, false);
+        snapshot.required_extensions.push(capability.into());
+        snapshot.snapshot_hash = full_snapshot_hash(&snapshot).to_vec();
+        snapshot.panel_signature = sign(&key, &snapshot.snapshot_hash).to_vec();
+        let result = node.apply_full_snapshot(&snapshot, now()).await.unwrap();
+        assert_eq!(result.statuses[0].sync_state, i32::from(SyncState::Failed));
+        assert_eq!(result.statuses[0].actual_listen_port, 0);
+        node.shutdown_and_flush().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -523,7 +609,9 @@ async fn signed_udp_requires_an_authenticated_marker_and_never_inherits_tcp_perm
         let installed = agent.apply_full_snapshot(&marked, now()).await.unwrap();
         assert_eq!(
             installed.statuses[0].sync_state,
-            i32::from(SyncState::Applied)
+            i32::from(SyncState::Applied),
+            "{:?}",
+            installed.statuses[0].error
         );
         let policy = agent.tunnel_policy_for(&installed.generation);
         assert!(policy.allow_udp_mux(scheme, peer, id(sender), &packet));

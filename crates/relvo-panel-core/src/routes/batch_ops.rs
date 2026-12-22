@@ -19,6 +19,7 @@
 mod apply;
 mod endpoint;
 mod export;
+mod preview;
 
 #[cfg(test)]
 mod tests;
@@ -55,12 +56,7 @@ pub(super) struct PreparedItem {
 }
 
 fn err_body(err: &ApiError) -> ApiErrorBody {
-    ApiErrorBody {
-        code: err.code,
-        message: err.message.clone(),
-        params: err.params.clone(),
-        request_id: err.request_id.clone(),
-    }
+    err.body()
 }
 
 pub(super) fn body_to_error(body: &ApiErrorBody) -> ApiError {
@@ -68,7 +64,7 @@ pub(super) fn body_to_error(body: &ApiErrorBody) -> ApiError {
         code: body.code,
         message: body.message.clone(),
         params: body.params.clone(),
-        request_id: body.request_id.clone(),
+        request_id: Some(body.request_id.clone()),
     }
 }
 
@@ -150,6 +146,20 @@ fn resolve_ids(req: &BatchOpsRequest) -> Result<(Vec<Uuid>, HashMap<Uuid, i32>),
             }
         }
     }
+    if !req.expected_revisions.is_empty()
+        && (!matches!(
+            req.op,
+            BatchOpKind::ReplaceTarget | BatchOpKind::SwitchIngress | BatchOpKind::SwitchEgress
+        ) || req.expected_revisions.len() != ids.len()
+            || ids
+                .iter()
+                .any(|id| req.expected_revisions.get(id).is_none_or(String::is_empty)))
+    {
+        return Err(validation(
+            "expected_revisions",
+            "expected one preview revision per changed route",
+        ));
+    }
     Ok((ids, sort_map))
 }
 
@@ -175,10 +185,12 @@ fn validate_op_params(req: &BatchOpsRequest) -> Result<(), ApiError> {
             }
         }
         BatchOpKind::SwitchEgress => {
-            if p.egress_node_id.is_none() {
+            if p.egress_node_id.is_none()
+                && (p.egress_group_id.is_none() || p.egress_endpoint.is_some())
+            {
                 return Err(validation(
                     "params.egress_node_id",
-                    "egress_node_id is required for switch_egress",
+                    "choose a fixed node or provide a group without an endpoint",
                 ));
             }
         }
@@ -235,6 +247,19 @@ async fn preload_items(
     items
 }
 
+async fn derived_group(state: &AppState, body: &BatchOpsRequest) -> Option<Uuid> {
+    match (
+        body.op,
+        body.params.ingress_group_id,
+        body.params.pinned_ingress_node_id,
+    ) {
+        (BatchOpKind::SwitchIngress, None, Some(pinned)) => {
+            endpoint::resolve_derived_group(&state.db, pinned).await
+        }
+        _ => None,
+    }
+}
+
 async fn batch_ops_handler(
     State(state): State<AppState>,
     Subject(subject): Subject,
@@ -254,16 +279,7 @@ async fn batch_ops_handler(
     // here (same membership query/order as validate::resolve_ingress)
     // and pass it into the transactional apply, which sets it
     // explicitly on the update patch.
-    let derived_group = match (
-        body.op,
-        body.params.ingress_group_id,
-        body.params.pinned_ingress_node_id,
-    ) {
-        (BatchOpKind::SwitchIngress, None, Some(pinned)) => {
-            endpoint::resolve_derived_group(&state.db, pinned).await
-        }
-        _ => None,
-    };
+    let derived_group = derived_group(&state, &body).await;
 
     if atomic {
         // One BEGIN IMMEDIATE transaction for the whole batch: any
@@ -341,6 +357,7 @@ async fn batch_ops_handler(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/routes/batch-ops", post(batch_ops_handler))
+        .route("/api/v1/routes/batch-ops/preview", post(preview::handler))
         .route(
             "/api/v1/routes/export-port-table",
             get(export::export_port_table),

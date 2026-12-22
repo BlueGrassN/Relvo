@@ -16,6 +16,7 @@ pub struct Model {
     pub multiplier_bps: i32,
     pub overhead_factor_bps: i32,
     pub allow_private_targets: bool,
+    pub source_policy: Option<Value>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

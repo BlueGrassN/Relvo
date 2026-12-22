@@ -1,7 +1,7 @@
 //! Track each node’s last signed view to keep snapshot versions monotonic.
 use sea_orm::Statement;
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::schema::{big_integer, binary, pk_uuid};
+use sea_orm_migration::schema::{big_integer, binary, boolean, pk_uuid};
 
 pub(super) struct M0045SignedTunnelViews;
 
@@ -25,6 +25,8 @@ impl MigrationTrait for M0045SignedTunnelViews {
                     .col(pk_uuid("node_id"))
                     .col(big_integer("version"))
                     .col(binary("fingerprint"))
+                    .col(ColumnDef::new(Alias::new("confirmed_hash")).binary().null())
+                    .col(boolean("status_pending").default(false))
                     .foreign_key(
                         ForeignKey::create()
                             .name("fk_node_snapshot_view_node")

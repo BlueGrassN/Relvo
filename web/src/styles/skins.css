@@ -1,4 +1,4 @@
-/* Each skin uses the same semantic tokens in the console, public pages and Pro. */
+/* Each skin uses the same semantic tokens in the console and public pages. */
 :root[data-relvo-skin="studio"] {
   --background: #f6f7fc;
   --surface: #fff;

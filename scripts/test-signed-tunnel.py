@@ -40,12 +40,15 @@ def args():
     p.add_argument("--panel", type=Path, required=True)
     p.add_argument("--agent", type=Path, required=True)
     p.add_argument("--concurrent-group", action="store_true", help="also verify two concurrent ingress hosts in distinct local network namespaces")
+    p.add_argument("--source-audit", action="store_true", help="only exercise local source recording and expiry")
     p.add_argument("--shared-sni", action="store_true", help="also exercise two direct SNI names on one listener")
     p.add_argument("--shared-udp", action="store_true", help="also verify signed multi-client UDP and accounting")
     p.add_argument("--offline-seconds", type=int, metavar="10..900", default=0,
                    help="verify sustained three-hop traffic and replay after a stopped panel")
     p.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
     options = p.parse_args()
+    if options.source_audit and (options.shared_sni or options.shared_udp or options.concurrent_group or options.offline_seconds):
+        p.error("--source-audit is a standalone scenario")
     if options.offline_seconds and not 10 <= options.offline_seconds <= 900:
         p.error("outage must be 10 to 900 seconds")
     return options
@@ -56,7 +59,7 @@ def emit(msg):
 
 
 class Fixture:
-    def __init__(self, options, temp):
+    def __init__(self, options, temp, *, https_days=1):
         self.options, self.root = options, temp
         self.children = Processes(temp)
         self.echo = None
@@ -65,7 +68,7 @@ class Fixture:
         self.user_port = self.alloc()
         self.panel_port = self.alloc()
         self.control_port = self.alloc()
-        tls_material(temp)
+        tls_material(temp, days=https_days)
         self.api = Api(temp, self.panel_port)
 
     def alloc(self):
@@ -110,7 +113,7 @@ class Fixture:
     def endpoint(self):
         return f"wss://{LO}:{self.control_port}/agent-ws"
 
-    def setup_node(self, name):
+    def setup_node(self, name, *, max_offline_secs=None):
         ports = {kind: self.alloc() for kind in ("tls", "wss")}
         # A real enclave endpoint on isolated lo, not a public or fixture-rewritten dial.
         data = self.api.call("POST", "/nodes", dict(name=name, port_pool_spec=str(self.user_port),
@@ -126,7 +129,8 @@ class Fixture:
         state = path / "state"
         state.mkdir(parents=True)
         cfg = path / "agent.toml"
-        cfg.write_text(f'panel_public_key_hex = "{self.public_key}"\n'
+        cap = "" if max_offline_secs is None else f"max_offline_secs = {int(max_offline_secs)}\n"
+        cfg.write_text(cap + f'panel_public_key_hex = "{self.public_key}"\n'
                        f'[enroll]\nbase_url = "{self.api.origin}"\n'
                        f'[identity]\nstate_dir = "{state}"\n' +
                        "".join(f'[[tunnel_listens]]\nscheme = "{k}"\nlisten_addr = "{TARGET}:{p}"\n' for k,p in ports.items()))
@@ -173,12 +177,12 @@ class Fixture:
                              server_name=n["id"].replace("-", "") + ".node.relvo.internal"))
         return hops
 
-    def make_route(self, paths, pinned, target_port=None, protocol="tcp", *, group=None, listen_ip=LO):
+    def make_route(self, paths, pinned, target_port=None, protocol="tcp", *, group=None, listen_ip=LO, target_host=TARGET):
         hops = self.hops(paths)
         req = dict(workspace_id=self.workspace, ingress_group_id=group or self.ingress, remark="signed-tunnel-fixture",
                    protocol=protocol, direction="forward", matcher_type="port", matcher_value=str(self.user_port),
                    listen_port_start=self.user_port, listen_port_end=self.user_port,
-                   targets=[dict(host=TARGET, port=target_port or self.echo.port, allow_private_lan=True)], hops=hops)
+                   targets=[dict(host=target_host, port=target_port or self.echo.port, allow_private_lan=True)], hops=hops)
         if listen_ip is not None:
             req["listen_ip_override"] = listen_ip
         if pinned:
@@ -222,6 +226,10 @@ class Fixture:
 
     def run(self):
         self.panel()
+        if self.options.source_audit:
+            from signed_tunnel_fixture.source_audit import exercise
+            exercise(self)
+            return
         a, b, c, d, new = [self.setup_node(x) for x in ["ingress", "relay-a", "relay-b", "egress", "standby"]]
         self.ingress = self.group("entries", "ingress", [a])
         self.group("relays", "relay", [b, c])

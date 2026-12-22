@@ -6,7 +6,9 @@
 mod operations;
 pub use operations::PendingOperation;
 pub mod port;
+mod status;
 mod transition;
+pub(crate) use status::{retain_status_rows, sync_direct};
 pub use transition::{RouteChange, Transition};
 
 use chrono::Utc;
@@ -16,19 +18,26 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use super::RouteService;
 use super::helpers;
-use super::model::route_ports;
 use super::patch::apply_patch;
-use super::ports::load_existing;
+use super::validate::{Source, prepare_listener};
 use super::view::{input_from_model, to_response};
-use super::{RouteService, prepare_with_capabilities};
 use crate::dto::enums::RouteLifecycleState as Lifecycle;
-use crate::dto::enums::{CutoffMode, Protocol};
 use crate::dto::route::{RouteNodeStatusResponse, RouteResponse, RouteUpdateRequest};
 use crate::entity::{route, route_node_status};
 use crate::error::ApiError;
 use crate::services::quota::model::parse_enum;
 use crate::services::quota::{begin_immediate, map_db, not_found, validation};
+
+pub(super) struct PreparedEdit {
+    pub(super) model: route::Model,
+    pub(super) input: super::model::RouteInput,
+    old_cycle: crate::dto::enums::ResetCycle,
+    // Current recipients always precede nodes that only need a withdrawal.
+    current_count: usize,
+    pub(super) affected: Vec<Uuid>,
+}
 
 pub(super) async fn locked_route(
     txn: &DatabaseTransaction,
@@ -46,13 +55,14 @@ pub(super) async fn locked_route(
 }
 
 /// Only traffic-owned suspensions can be lifted by a counter or cap edit.
-async fn traffic_state(
+pub(super) async fn traffic_state(
     txn: &DatabaseTransaction,
     state: Lifecycle,
     workspace_id: Uuid,
     used: i64,
     limit: Option<i64>,
     expires: Option<chrono::DateTime<Utc>>,
+    flow: Option<(Uuid, &dyn crate::hub::flow::FlowCoordinator)>,
 ) -> Result<Lifecycle, ApiError> {
     use crate::services::quota::cutoff;
     if !matches!(state, Lifecycle::Active | Lifecycle::QuotaExceeded) {
@@ -62,21 +72,29 @@ async fn traffic_state(
     if expires.is_some_and(|t| t <= now) {
         return Ok(Lifecycle::ExpiredSuspended);
     }
-    if limit.is_some_and(|cap| used >= cap) {
+    let rule_exhausted = limit.is_some_and(|cap| used >= cap);
+    if rule_exhausted && flow.is_none() {
         return Ok(Lifecycle::QuotaExceeded);
     }
-    if cutoff::load(txn, [workspace_id].into(), now)
+    let workspace_exhausted = cutoff::load(txn, [workspace_id].into(), now)
         .await
         .map_err(map_db)?
         .get(&workspace_id)
-        .is_some_and(|ws| !ws.has_capacity)
-    {
+        .is_some_and(|ws| !ws.has_capacity);
+    if workspace_exhausted || rule_exhausted {
+        if let Some((id, flow)) = flow
+            && flow
+                .continue_after_quota(txn, workspace_id, id, workspace_exhausted, rule_exhausted)
+                .await?
+        {
+            return Ok(Lifecycle::Active);
+        }
         return Ok(Lifecycle::QuotaExceeded);
     }
     Ok(Lifecycle::Active)
 }
 
-async fn reset_status_rows(
+pub(super) async fn reset_status_rows(
     txn: &sea_orm::DatabaseTransaction,
     route_id: Uuid,
     node_ids: &[Uuid],
@@ -95,41 +113,9 @@ async fn reset_status_rows(
     helpers::insert_status_rows(txn, route_id, node_ids).await
 }
 
-/// Retain delivery history for `no_new`, but invalidate the previous ACK
-/// before the new path is visible. In particular, during a failback the
-/// returning node, relay and ingress may all have old "synced" rows.
-pub(crate) async fn retain_status_rows(
-    txn: &sea_orm::DatabaseTransaction,
-    route_id: Uuid,
-    node_ids: &[Uuid],
-) -> Result<(), ApiError> {
-    use route_node_status::Column as C;
-    use sea_orm::sea_query::Expr;
-
-    route_node_status::Entity::update_many()
-        .col_expr(C::State, Expr::val("pending"))
-        .col_expr(C::LastError, Expr::val(""))
-        .col_expr(C::UpdatedAt, Expr::val(Utc::now()))
-        .filter(C::RouteId.eq(route_id))
-        .exec(txn)
-        .await
-        .map_err(map_db)?;
-    let rows = route_node_status::Entity::find()
-        .filter(route_node_status::Column::RouteId.eq(route_id))
-        .all(txn)
-        .await
-        .map_err(map_db)?;
-    let missing: Vec<Uuid> = node_ids
-        .iter()
-        .copied()
-        .filter(|n| !rows.iter().any(|r| &r.node_id == n))
-        .collect();
-    helpers::insert_status_rows(txn, route_id, &missing).await
-}
-
 impl RouteService {
-    /// An edit can raise a cap or lower usage while a paid subscription
-    /// is due, even before its separate expiry scan runs.
+    /// An edit may raise a cap or lower usage after an independent
+    /// deadline but before the separate expiry scan runs.
     async fn edited_state(
         &self,
         txn: &DatabaseTransaction,
@@ -145,6 +131,10 @@ impl RouteService {
             used,
             limit,
             expires,
+            self.capabilities
+                .flow
+                .as_deref()
+                .map(|flow| (model.id, flow)),
         )
         .await?;
         if next == Lifecycle::Active && !self.activation_allowed(txn, model.id, Utc::now()).await? {
@@ -161,7 +151,7 @@ impl RouteService {
     ) -> Result<RouteResponse, ApiError> {
         self.update_guarded(id, req, actor_id, async |_, _| Ok(()))
             .await
-            .and_then(|updated| to_response(&updated))
+            .and_then(|updated| self.display(&updated))
     }
 
     /// Evaluate an additional precondition on the locked row inside the
@@ -182,6 +172,7 @@ impl RouteService {
                 &txn,
                 id,
                 req.expected_config_revision.as_deref(),
+                req.traffic_limit_bytes.is_some(),
                 check,
                 |input| {
                     apply_patch(input, req);
@@ -201,39 +192,26 @@ impl RouteService {
         txn: &DatabaseTransaction,
         id: Uuid,
         expected_revision: Option<&str>,
+        edit_limit: bool,
         check: impl AsyncFnOnce(&DatabaseTransaction, &route::Model) -> Result<(), ApiError>,
         edit: impl FnOnce(&mut super::model::RouteInput) -> Result<(), ApiError>,
     ) -> Result<route::Model, ApiError> {
-        let model = locked_route(txn, id).await?;
-        if let Some(expected) = expected_revision
-            && (expected.is_empty() || expected != to_response(&model)?.config_revision)
+        let PreparedEdit {
+            model,
+            mut input,
+            old_cycle,
+            current_count,
+            affected,
+        } = self
+            .prepare_edit(txn, id, expected_revision, check, edit)
+            .await?;
+        if (edit_limit || input.traffic_limit_bytes != model.traffic_limit_bytes)
+            && let Some(gate) = &self.capabilities.activation_gate
         {
-            return Err(crate::services::quota::with_params(
-                crate::error::ErrorCode::Conflict,
-                "route configuration changed",
-                [("reason_code".into(), "stale_route".into())],
-            ));
+            input.traffic_limit_bytes = gate
+                .edit_traffic_limit(txn, id, input.traffic_limit_bytes)
+                .await?;
         }
-        super::peer::ordinary(&model)?;
-        check(txn, &model).await?;
-        crate::services::billing::retirement::lock_ingress(txn, &model).await?;
-        let existing = load_existing(txn).await?;
-        let mut input = input_from_model(&model)?;
-        let old_cycle = input.traffic_reset_cycle;
-        let old_protocol = input.protocol;
-        let old_affected = helpers::affected_nodes(txn, &input).await?;
-        edit(&mut input)?;
-        // The engine cannot force-terminate UDP sessions from the old listener.
-        if old_protocol != Protocol::Tcp
-            && input.protocol == Protocol::Tcp
-            && input.cutoff_mode_override == Some(CutoffMode::HardCut)
-        {
-            return Err(validation(
-                "cutoff_mode_override",
-                "switch to TCP and let UDP sessions drain before enabling hard_cut",
-            ));
-        }
-        prepare_with_capabilities(txn, &mut input, &existing, Some(id), &self.capabilities).await?;
         let mut active = helpers::active_from_input(&input, id)?;
         active.lifecycle_state = Set(self
             .edited_state(
@@ -252,23 +230,71 @@ impl RouteService {
             active.traffic_reset_at = Set(model.traffic_reset_at);
         }
         let updated = active.update(txn).await.map_err(map_db)?;
-        crate::services::billing::retirement::record_replacements(txn, &model, &updated).await?;
+        let at = Utc::now();
+        crate::services::billing::retirement::record_replacements(txn, &model, &updated, at)
+            .await?;
+        helpers::bump_nodes(txn, &affected).await?;
+        if updated.hops_json != model.hops_json
+            || updated.ingress_group_id != model.ingress_group_id
+            || updated.external_ref != model.external_ref
+            || updated.multiplier_override_bps != model.multiplier_override_bps
+        {
+            crate::services::billing::meta::ensure_billable_at(txn, &[id], at).await?;
+        }
+        retain_status_rows(txn, id, &affected[..current_count]).await?;
+        self.stage_change(txn, Some(&model), &updated, "updated")
+            .await?;
+        Ok(updated)
+    }
+
+    pub(super) async fn prepare_edit(
+        &self,
+        txn: &DatabaseTransaction,
+        id: Uuid,
+        expected_revision: Option<&str>,
+        check: impl AsyncFnOnce(&DatabaseTransaction, &route::Model) -> Result<(), ApiError>,
+        edit: impl FnOnce(&mut super::model::RouteInput) -> Result<(), ApiError>,
+    ) -> Result<PreparedEdit, ApiError> {
+        let model = locked_route(txn, id).await?;
+        if let Some(expected) = expected_revision
+            && (expected.is_empty() || expected != to_response(&model)?.config_revision)
+        {
+            return Err(crate::services::quota::with_params(
+                crate::error::ErrorCode::Conflict,
+                "route configuration changed",
+                [("reason_code".into(), "stale_route".into())],
+            ));
+        }
+        super::peer::ordinary(&model)?;
+        check(txn, &model).await?;
+        let mut input = input_from_model(&model)?;
+        self.capabilities.require_available(&model, &input)?;
+        crate::services::billing::retirement::lock_ingress(txn, &model).await?;
+        let old_cycle = input.traffic_reset_cycle;
+        let old_affected = helpers::affected_nodes(txn, &input).await?;
+        edit(&mut input)?;
+        prepare_listener(
+            txn,
+            &mut input,
+            Source::Current,
+            Some(id),
+            &self.capabilities,
+        )
+        .await?;
         let mut affected = helpers::affected_nodes(txn, &input).await?;
+        let current_count = affected.len();
         for node_id in old_affected {
             if !affected.contains(&node_id) {
                 affected.push(node_id);
             }
         }
-        helpers::bump_nodes(txn, &affected).await?;
-        if !input.hops.is_empty()
-            && (updated.hops_json != model.hops_json
-                || updated.ingress_group_id != model.ingress_group_id
-                || updated.multiplier_override_bps != model.multiplier_override_bps)
-        {
-            crate::services::billing::meta::ensure_billable(txn, &[id]).await?;
-        }
-        retain_status_rows(txn, id, &affected).await?;
-        Ok(updated)
+        Ok(PreparedEdit {
+            model,
+            input,
+            old_cycle,
+            current_count,
+            affected,
+        })
     }
 
     pub async fn delete(&self, id: Uuid, actor_id: Option<Uuid>) -> Result<(), ApiError> {
@@ -292,7 +318,7 @@ impl RouteService {
             Transition::Resume
         };
         let change = self.transition_in_txn(&txn, id, action).await?;
-        let response = to_response(&change.model)?;
+        let response = self.display(&change.model)?;
         txn.commit().await.map_err(map_db)?;
         self.publish_transition(change, actor_id).await;
         Ok(response)
@@ -318,21 +344,46 @@ impl RouteService {
         &self,
         route_id: Uuid,
     ) -> Result<Vec<RouteNodeStatusResponse>, ApiError> {
+        use crate::entity::node;
         let model = route::Entity::find_by_id(route_id)
             .one(&self.db)
             .await
             .map_err(map_db)?
             .ok_or_else(|| not_found("route", route_id))?;
-        let start = route_ports(&model).0;
-        let rows = route_node_status::Entity::find()
+
+        let rows = route_node_status::current()
             .filter(route_node_status::Column::RouteId.eq(route_id))
+            .filter(route_node_status::Column::State.ne(route_node_status::WITHDRAWN))
             .order_by_asc(route_node_status::Column::NodeId)
             .all(&self.db)
             .await
             .map_err(map_db)?;
+        let revision = to_response(&model)?.config_revision;
+        let versions: std::collections::HashMap<Uuid, i64> = node::Entity::find()
+            .select_only()
+            .columns([node::Column::Id, node::Column::ConfigVersion])
+            .filter(node::Column::Id.is_in(rows.iter().map(|row| row.node_id)))
+            .into_tuple::<(Uuid, i64)>()
+            .all(&self.db)
+            .await
+            .map_err(map_db)?
+            .into_iter()
+            .collect();
         rows.into_iter()
-            .map(|row| {
+            .map(|mut row| {
+                let desired = versions
+                    .get(&row.node_id)
+                    .copied()
+                    .ok_or_else(|| not_found("node", row.node_id))?;
+                if row.reported_version != desired {
+                    "pending".clone_into(&mut row.state);
+                    row.last_error.clear();
+                    row.actual_listen_port = None;
+                }
                 Ok(RouteNodeStatusResponse {
+                    desired_version: u64::try_from(desired).unwrap_or_default(),
+                    reported_version: u64::try_from(row.reported_version).unwrap_or_default(),
+                    config_revision: revision.clone(),
                     route_id: row.route_id,
                     node_id: row.node_id,
                     state: parse_enum(&row.state, "sync state", row.route_id)?,
@@ -343,7 +394,7 @@ impl RouteService {
                     },
                     applied_version: u64::try_from(row.applied_version).unwrap_or(0),
                     updated_at: row.updated_at,
-                    actual_listen_port: if start > 0 { Some(start) } else { None },
+                    actual_listen_port: row.actual_listen_port.and_then(|p| u32::try_from(p).ok()),
                 })
             })
             .collect()

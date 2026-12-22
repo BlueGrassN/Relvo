@@ -104,13 +104,23 @@ impl ReplyAddress {
         #[cfg(not(target_os = "linux"))]
         let _ = self;
         #[cfg(target_os = "linux")]
+        return self.with_control(|info| match info {
+            Some(control) => send_packet(socket, peer, payload, control),
+            None => SockRef::from(socket).send_to(payload, &peer.into()),
+        });
+        #[cfg(not(target_os = "linux"))]
+        SockRef::from(socket).send_to(payload, &peer.into())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_control<T>(&self, send: impl FnOnce(Option<ControlMessage<'_>>) -> T) -> T {
         match &self.packet_info {
             Some(ControlMessageOwned::Ipv4PacketInfo(info)) => {
                 let mut info = *info;
                 // ipi_spec_dst already holds the kernel's local unicast address.
                 // Leave interface selection to routing so it cannot override the source.
                 info.ipi_ifindex = 0;
-                return send_packet(socket, peer, payload, ControlMessage::Ipv4PacketInfo(&info));
+                send(Some(ControlMessage::Ipv4PacketInfo(&info)))
             }
             Some(ControlMessageOwned::Ipv6PacketInfo(info)) => {
                 let mut info = *info;
@@ -121,11 +131,10 @@ impl ReplyAddress {
                 } else if !ip.is_unicast_link_local() {
                     info.ipi6_ifindex = 0;
                 }
-                return send_packet(socket, peer, payload, ControlMessage::Ipv6PacketInfo(&info));
+                send(Some(ControlMessage::Ipv6PacketInfo(&info)))
             }
-            _ => {}
+            _ => send(None),
         }
-        SockRef::from(socket).send_to(payload, &peer.into())
     }
 }
 

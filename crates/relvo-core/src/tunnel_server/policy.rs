@@ -12,6 +12,18 @@ use uuid::Uuid;
 /// transport, never by frame contents.
 #[async_trait]
 pub trait TunnelPolicy: Send + Sync {
+    /// Signed local forwarding context. Only a rule with a plan
+    /// can relay traffic to another node.
+    fn route_stage(&self, _rule: Uuid) -> Option<relvo_proto::stage::Stage> {
+        None
+    }
+
+    /// No relay policy is installed by default. A marked outbound hop
+    /// without its validated selector must never dial the placeholder.
+    fn relay_selector(&self, _rule: Uuid) -> Option<&dyn crate::TargetSelector> {
+        None
+    }
+
     /// Additional authorization for `UdpMux` only. Existing relay and egress
     /// approvals remain mandatory. The node is the authenticated predecessor.
     fn allow_udp_mux(
@@ -26,12 +38,8 @@ pub trait TunnelPolicy: Send + Sync {
 
     /// Returns the approved next node ID and its configured transport endpoint.
     ///
-    /// Nil convention: a returned `Uuid::nil()` is the explicit no-binding
-    /// case and is valid ONLY for `raw`/`cdn_wss` endpoints, whose
-    /// transports can never report an authenticated `peer_node_id`. For
-    /// `tls`/`wss` endpoints the returned node MUST be the authenticated
-    /// non-nil node. `handle` denies any relay violating this convention
-    /// before dialing.
+    /// Relays require an authenticated, non-nil TLS or WSS peer. The local
+    /// plan is the sole authority for the next endpoint and node identity.
     fn relay(
         &self,
         _: SocketAddr,

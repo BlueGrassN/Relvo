@@ -31,7 +31,7 @@ vi.mock('@/features/auth/useSession', () => vi.importActual('../auth/useSession'
 vi.mock('@/app/PanelEvents', () => ({ usePanelEvents: () => ({ subscribe: () => () => {} }) }));
 vi.mock('@/app/shellContext', () => ({ useShellContext: () => ({ registerPaletteCommand: () => () => {} }) }));
 vi.mock('@/app/plugins', () => ({
-  useRouteWizardSlots: () => [], useRouteTransports: () => [], useRouteTargetEditor: () => undefined,
+  useRouteWizardSlots: () => [], useRouteTransports: () => [], useRoutePathOptions: () => ({}), useRouteTargetEditor: () => undefined,
 }));
 vi.mock('@/components/shared/HopChainBadge', () => ({ HopChainBadge: () => null }));
 vi.mock('@/components/shared/DataTable', () => ({ DataTable: () => null }));

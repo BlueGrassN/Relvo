@@ -2,14 +2,15 @@ import { Panel, usePanel } from '../../components/shared/Panel';
 import { Gauge, Layers, PlusCircle, WalletCards } from 'lucide-react';
 import { TrafficMeter } from './RuleDisplay';
 import './quotas.css';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { PortalExtensionContext } from '../portal/extensions';
+import { useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { ADMIN_ROLES } from '../auth/authApi';
 import type { SessionContextValue } from '../auth/useSession';
 import { GrantActions } from './GrantActions';
 import { QuotaPolicyActions, QuotaPolicyForm } from './QuotaPolicyActions';
-import { grantTargetKey, invalidateQuota, managedTerms, quotaNumber } from './quotaLifecycle';
+import { grantTargetKey, invalidateQuota, quotaNumber } from './quotaLifecycle';
 import { formatBytes } from './routeForm';
 import { localizedError } from './routeErrors';
 import { useGrantPolicyChoice, type GrantPolicyChoice } from './useGrantPolicyChoice';
@@ -34,20 +35,32 @@ interface GrantCardDisplay {
   remainingLabel: string;
 }
 
-export function GrantCard({ grant, actions, display }: {
+export interface GrantCardProps {
   grant: QuotaGrantResponse;
   actions?: ReactNode;
   /** Selected explicitly by the portal. Usage, limit and actions are unchanged. */
   display?: GrantCardDisplay;
+}
+
+export function GrantCard(props: GrantCardProps) {
+  const { t } = useTranslation('billing');
+  const View = useContext(PortalExtensionContext).Grant ?? QuotaBalanceCard;
+  const actions = props.grant.read_only !== false
+    ? <p className="text-xs text-muted-foreground">{t('quota.readOnly')}</p>
+    : props.actions;
+  return <View {...props} actions={actions} />;
+}
+
+export function QuotaBalanceCard({ grant, actions, display, caption, total, available, details }: GrantCardProps & {
+  caption?: string; total?: string; available?: string; details?: ReactNode;
 }) {
   const { t, i18n } = useTranslation('billing');
-  const managed = managedTerms(grant);
   const pct = usagePct(grant.used_bytes, grant.total_bytes);
   const remaining = display ? display.remaining : Math.max(0, grant.total_bytes - grant.used_bytes);
   return (
     <div className="rv-card rt-balance">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <span className="rt-quota-caption"><Gauge aria-hidden />{managed?.name || t('quota.packageBalance')}</span>
+        <span className="rt-quota-caption"><Gauge aria-hidden />{caption || t('quota.packageBalance')}</span>
         <span className="text-xs text-muted-foreground">
           {display ? display.expiry : grant.expires_at ? `${t('quota.expiresAt')}: ${new Date(grant.expires_at).toLocaleString(i18n.language)}` : t('quota.perpetual')}
         </span>
@@ -57,18 +70,15 @@ export function GrantCard({ grant, actions, display }: {
         <div><dt className="text-xs text-muted-foreground">{t('quota.used')}</dt><dd>{formatBytes(grant.used_bytes, i18n.language)}</dd></div>
         <div>
           <dt className="text-xs text-muted-foreground">{display?.remainingLabel ?? t('quota.remaining')}</dt>
-          <dd>{remaining === null ? '—' : managed?.unlimited && remaining > 0 ? t('quota.unlimited') : formatBytes(remaining, i18n.language)}</dd>
+          <dd>{remaining === null ? '—' : available ?? formatBytes(remaining, i18n.language)}</dd>
         </div>
-        <div><dt className="text-xs text-muted-foreground">{t('quota.limit')}</dt><dd>{managed?.unlimited ? t('quota.unlimited') : formatBytes(grant.total_bytes, i18n.language)}</dd></div>
-        {managed && <div data-quota="rules">
-          <dt className="text-xs text-muted-foreground">{t('quota.maxRules')}</dt>
-          <dd>{managed.maxRules === null ? t('quota.unlimited') : managed.maxRules}</dd>
-        </div>}
+        <div><dt className="text-xs text-muted-foreground">{t('quota.limit')}</dt><dd>{total ?? formatBytes(grant.total_bytes, i18n.language)}</dd></div>
+        {details}
       </dl>
       {grant.reset_at ? (
         <p className="mt-1 text-xs text-muted-foreground">{t('quota.resetAt')}: {new Date(grant.reset_at).toLocaleString(i18n.language)}</p>
       ) : null}
-      {managed ? <p className="text-xs text-muted-foreground">{t('quota.managed')}</p> : actions}
+      {actions}
     </div>
   );
 }
@@ -300,7 +310,7 @@ export function QuotaSection({ grants, policies, workspaceId, isAdmin = false, c
       {pagination ? <QuotaPagination pager={pagination.grants} /> : null}
       {pagination?.grants.total === 0 ? <p className="rt-quota-empty">{t('quota.emptyGrants')}</p> : null}
       {grantCards ?? grants.map((g) => (
-        <GrantCard key={g.id} grant={g} actions={grantScope && (!workspaceId || workspaceId === g.workspace_id)
+        <GrantCard key={g.id} grant={g} actions={g.read_only === false && grantScope && (!workspaceId || workspaceId === g.workspace_id)
           ? <GrantActions key={JSON.stringify([grantScope.key, grantTargetKey(g)])} grant={g} scope={grantScope} />
           : null} />
       ))}

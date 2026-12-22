@@ -109,6 +109,30 @@ function BackupFrequency({ value, change }: { value: string; change: (seconds: s
   );
 }
 
+function ScheduleStatus({ last }: { last: BackupConfigView['last_run'] }) {
+  const { t, i18n } = useTranslation('backup');
+  const names = (sinks: BackupSinkId[]) => sinks.map(sink =>
+    t(sink === 'telegram' ? 'schedule.tg.title' : `schedule.${sink}.title`)).join(' · ');
+  const time = last && new Date(last.finished_at_unix * 1000);
+  return (
+    <section className="space-y-1 rounded-xl bg-background p-3 text-sm" id="bk-last-run" aria-live="polite">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <h3 className="font-medium">{t('lastRun.title')}</h3>
+        {time && <time dateTime={time.toISOString()} className="text-xs text-muted-foreground">
+          {time.toLocaleString(i18n.resolvedLanguage)}
+        </time>}
+      </div>
+      {last ? (
+        <>
+          <p className={last.outcome === 'completed' ? 'text-accent' : 'text-danger'}>{t(`lastRun.${last.outcome}`)}</p>
+          {last.failed_sinks.length > 0 && <p className="text-danger">{t('lastRun.failed', { sinks: names(last.failed_sinks) })}</p>}
+          {last.pushed.length > 0 && <p>{t('lastRun.pushed', { sinks: names(last.pushed) })}</p>}
+        </>
+      ) : <p className="text-muted-foreground">{t('lastRun.empty')}</p>}
+    </section>
+  );
+}
+
 function LoadedSchedule({ initial, isCurrent }: { initial: BackupConfigView; isCurrent: () => boolean }) {
   const { t } = useTranslation('backup');
   const {
@@ -136,6 +160,7 @@ function LoadedSchedule({ initial, isCurrent }: { initial: BackupConfigView; isC
 
   return (
     <>
+      <ScheduleStatus last={view.last_run} />
       <fieldset disabled={busy} className="space-y-4">
         <div className="grid gap-3 sm:grid-cols-3">
           <BackupFrequency value={interval_secs} change={(seconds) => editScheduler({ interval_secs: seconds })} />

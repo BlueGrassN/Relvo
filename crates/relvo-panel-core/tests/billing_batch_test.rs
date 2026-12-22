@@ -1,6 +1,6 @@
 //! Billing batch tests cover deduplication, conflicts, watermarks,
 //! leg split, NIC modes, grant waterfall, take-strict limits,
-//! micro-batch queue bounds, TTL prune, lifecycle sweep, HTTP seam.
+//! micro-batch queue bounds, TTL prune, lifecycle sweep, hub ingest and HTTP reads.
 #![allow(clippy::too_many_lines)]
 
 use std::path::PathBuf;
@@ -17,8 +17,7 @@ use relvo_panel_core::error::ErrorCode;
 use relvo_panel_core::migration::Migrator;
 use relvo_panel_core::services::billing::queue::QueueConfig;
 use relvo_panel_core::services::billing::{
-    BillingService, IngestBatch, IngestItem, reset_global_service, set_global_service,
-    types::IngestBatch as CoreBatch,
+    BillingService, IngestBatch, IngestItem, types::IngestBatch as CoreBatch,
 };
 use relvo_panel_core::services::lifecycle::LifecycleService;
 use relvo_panel_core::services::rollup::{RollupService, buckets::utc_bucket_start};
@@ -36,10 +35,20 @@ use tokio::sync::broadcast;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+#[path = "billing/access.rs"]
+mod access;
+#[path = "billing/gaps.rs"]
+mod gaps;
 #[path = "billing/periods.rs"]
 mod periods;
+#[path = "billing/receipt_keys.rs"]
+mod receipt_keys;
+#[path = "billing/replay.rs"]
+mod replay;
 #[path = "billing/reporting.rs"]
 mod reporting;
+#[path = "billing/retention.rs"]
+mod retention;
 #[path = "billing/retirement.rs"]
 mod retirement;
 #[path = "billing/shutdown.rs"]
@@ -136,7 +145,6 @@ impl ExternalAuthenticator for NullExternal {
 
 struct Fixture {
     db: DatabaseConnection,
-    path: PathBuf,
     svc: BillingService,
     cache: Arc<DashMap<Uuid, RuleBillingMeta>>,
     bus: CaptureBus,
@@ -145,14 +153,59 @@ struct Fixture {
     group: Uuid,
     node: Uuid,
     route: Uuid,
+    // Drop the service and its pool handles before removing SQLite's files.
+    sqlite: Option<SqliteFiles>,
 }
 
-async fn migrated_db() -> (DatabaseConnection, PathBuf) {
-    let path = std::env::temp_dir().join(format!("w105c-{}.db", Uuid::new_v4()));
-    let url = format!("sqlite://{}", path.display());
-    let db = connect_sqlite(&url).await.expect("connect");
+/// Keep ownership across pool reopens. SQLite can leave a WAL, shared memory
+/// and a rollback journal alongside the database, including on test failure.
+struct SqliteFiles(PathBuf);
+
+impl SqliteFiles {
+    fn create() -> Self {
+        let dir = std::env::temp_dir().join(format!("relvo-billing-{}", Uuid::new_v4()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(&dir)
+            .expect("private billing test directory");
+        Self(dir)
+    }
+
+    fn url(&self) -> String {
+        format!("sqlite://{}", self.0.join("billing.db").display())
+    }
+}
+
+impl Drop for SqliteFiles {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0)
+            && !std::thread::panicking()
+        {
+            panic!("cannot remove billing fixture: {error}");
+        }
+    }
+}
+
+async fn migrated_db() -> (DatabaseConnection, SqliteFiles) {
+    let files = SqliteFiles::create();
+    let db = connect_sqlite(&files.url()).await.expect("connect");
     Migrator::up(&db, None).await.expect("migrate");
-    (db, path)
+    (db, files)
+}
+
+#[tokio::test]
+async fn sqlite_fixture_removes_database_and_sidecars() {
+    let (db, files) = migrated_db().await;
+    let root = files.0.clone();
+    assert!(root.join("billing.db").is_file());
+    db.close().await.unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        std::fs::write(root.join(format!("billing.db{suffix}")), b"test").unwrap();
+    }
+    drop(files);
+    assert!(!root.try_exists().unwrap());
 }
 
 async fn seed_base(
@@ -206,7 +259,20 @@ async fn fixture_with(
     config: Option<QueueConfig>,
     event_bus: Option<Arc<dyn EventBus>>,
 ) -> Fixture {
-    let (db, path) = migrated_db().await;
+    let (db, files) = migrated_db().await;
+    seed_fixture(db, Some(files), config, event_bus).await
+}
+
+async fn fixture_on(db: &DatabaseConnection) -> Fixture {
+    seed_fixture(db.clone(), None, None, None).await
+}
+
+async fn seed_fixture(
+    db: DatabaseConnection,
+    sqlite: Option<SqliteFiles>,
+    config: Option<QueueConfig>,
+    event_bus: Option<Arc<dyn EventBus>>,
+) -> Fixture {
     let (ws, policy, group, node, route) = (id(1), id(2), id(3), id(4), id(5));
     seed_base(&db, ws, policy, group, node, route).await;
     let cache = Arc::new(DashMap::new());
@@ -227,7 +293,7 @@ async fn fixture_with(
     };
     Fixture {
         db,
-        path,
+        sqlite,
         svc,
         cache,
         bus,
@@ -311,7 +377,9 @@ async fn direct_route_only_accepts_ingress_with_explicit_sample_time() {
     let bad = batch(f.node, 1, vec![missing]);
     let err = f.svc.ingest_and_flush(f.node, bad).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::ValidationFailed);
-    let items = vec![item(f.route, "ingress", 1000, 2000, 100, 300, 7)];
+    let mut current = item(f.route, "ingress", 1000, 2000, 100, 300, 7);
+    current.period_hour_unix = Utc::now().timestamp();
+    let items = vec![current];
     let ack = f
         .svc
         .ingest_and_flush(f.node, batch(f.node, 1, items))
@@ -450,6 +518,166 @@ async fn billing_batch_grant_waterfall() {
 }
 
 #[tokio::test]
+async fn ordinary_workspace_alerts_cross_each_threshold_once_even_on_replay() {
+    let f = fixture().await;
+    seed_grant(&f.db, id(11), f.workspace, f.policy, 100, None, None).await;
+    seed_grant(&f.db, id(12), f.workspace, f.policy, 1, None, None).await;
+    for (seq, bytes, expected) in [(1, 80, 0), (2, 1, 1), (3, 19, 1), (4, 1, 2)] {
+        for _ in 0..2 {
+            f.svc
+                .ingest_and_flush(
+                    f.node,
+                    batch(
+                        f.node,
+                        seq,
+                        vec![item(f.route, "ingress", bytes, 0, 0, 0, 0)],
+                    ),
+                )
+                .await
+                .expect("ack");
+            let seen = f.bus.events.lock().unwrap();
+            let messages = seen
+                .iter()
+                .filter(|event| event.event_type == "workspace_quota_alert")
+                .map(|event| {
+                    relvo_panel_core::security::notify::alert_event_from_panel(event)
+                        .unwrap()
+                        .message
+                })
+                .collect::<Vec<_>>();
+            let expected_messages = [80, 100].map(|pct| {
+                format!(
+                    "workspace_quota_alert\nworkspace_id={} usage={pct}%",
+                    f.workspace
+                )
+            });
+            assert_eq!(messages, expected_messages[..expected]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn usage_observer_sees_one_committed_change_per_workspace() {
+    let f = fixture().await;
+    seed_grant(&f.db, id(11), f.workspace, f.policy, 1000, None, None).await;
+    seed_grant(&f.db, id(12), f.workspace, f.policy, 2000, None, None).await;
+    seed_grant(
+        &f.db,
+        id(13),
+        f.workspace,
+        f.policy,
+        500,
+        None,
+        Some(PERIOD - 10),
+    )
+    .await;
+    assert!(f.svc.set_usage_observer(|usage| vec![PanelEvent {
+        event_id: Uuid::new_v4(),
+        event_type: "usage_observed".to_owned(),
+        actor_id: None,
+        payload: serde_json::json!({
+            "workspace":usage.workspace_id, "total":usage.total_bytes,
+            "before":usage.before_bytes, "after":usage.after_bytes, "read_only":usage.has_read_only
+        }),
+        occurred_at_unix: usage.at_unix,
+    }]));
+    assert!(!f.svc.set_usage_observer(|_| vec![]));
+    // Untrusted manual grant metadata cannot change metering.
+    let metadata = serde_json::json!({"read_only": true, "hint":"example"});
+    update(
+        &f.db,
+        "UPDATE quota_grant SET metadata = ? WHERE id = ?",
+        vec![metadata.clone().into(), u(id(11))],
+    )
+    .await;
+    for seq in [1, 1, 2] {
+        let bytes = if seq == 1 { 1500 } else { 300 };
+        f.svc
+            .ingest_and_flush(
+                f.node,
+                batch(
+                    f.node,
+                    seq,
+                    vec![item(f.route, "ingress", bytes, 0, 0, 0, 0)],
+                ),
+            )
+            .await
+            .expect("ack");
+    }
+    // A read-only row is still metered without a registered authority.
+    seed_grant(
+        &f.db,
+        f.policy,
+        f.workspace,
+        f.policy,
+        1000,
+        None,
+        Some(Utc::now().timestamp() + 86400),
+    )
+    .await;
+    update(
+        &f.db,
+        "UPDATE quota_grant SET read_only = TRUE, metadata = ? WHERE id = ?",
+        vec![metadata.into(), u(f.policy)],
+    )
+    .await;
+    f.svc
+        .ingest_and_flush(
+            f.node,
+            batch(f.node, 3, vec![item(f.route, "ingress", 1, 0, 0, 0, 0)]),
+        )
+        .await
+        .expect("ack");
+    let events = f.bus.events.lock().expect("lock");
+    let changes: Vec<_> = events
+        .iter()
+        .filter(|e| e.event_type == "usage_observed")
+        .collect();
+    assert_eq!(changes.len(), 3);
+    assert_eq!(changes[2].payload["total"], 4000);
+    assert_eq!(changes[2].payload["read_only"], true);
+    assert_eq!(
+        changes[0].payload,
+        serde_json::json!({"workspace":f.workspace,"total":3000,"before":0,"after":1500,"read_only":false})
+    );
+    assert_eq!(changes[1].payload["before"], 1500);
+    assert_eq!(changes[1].payload["after"], 1800);
+}
+
+#[tokio::test]
+async fn fractional_alert_threshold_waits_for_the_first_whole_byte_above_it() {
+    let f = fixture().await;
+    seed_grant(&f.db, id(11), f.workspace, f.policy, 100_000, None, None).await;
+    update(
+        &f.db,
+        "UPDATE route SET traffic_limit_bytes = ?, traffic_alert_pct = ? WHERE id = ?",
+        vec![bi(7), i32v(80), u(f.route)],
+    )
+    .await;
+    for (seq, bytes, count) in [(1, 5, 0), (2, 1, 1), (3, 1, 1)] {
+        f.svc
+            .ingest_and_flush(
+                f.node,
+                batch(
+                    f.node,
+                    seq,
+                    vec![item(f.route, "ingress", bytes, 0, 0, 0, 0)],
+                ),
+            )
+            .await
+            .expect("traffic committed");
+        let events = f.bus.events.lock().expect("lock");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == "quota_alert")
+                .count(),
+            count
+        );
+    }
+}
+
+#[tokio::test]
 async fn billing_batch_route_limit_and_alert() {
     let f = fixture().await;
     seed_grant(&f.db, id(11), f.workspace, f.policy, 100_000, None, None).await;
@@ -504,15 +732,10 @@ async fn billing_batch_nic_modes_and_override() {
             vec![s(direction), u(f.node)],
         )
         .await;
+        let mut sample = item(f.route, "ingress", 10, 0, 500, 300, 0);
+        sample.period_hour_unix = Utc::now().timestamp();
         f.svc
-            .ingest_and_flush(
-                f.node,
-                batch(
-                    f.node,
-                    1,
-                    vec![item(f.route, "ingress", 10, 0, 500, 300, 0)],
-                ),
-            )
+            .ingest_and_flush(f.node, batch(f.node, 1, vec![sample]))
             .await
             .expect("ack");
         let svc = RollupService::new(f.db.clone());
@@ -520,12 +743,18 @@ async fn billing_batch_nic_modes_and_override() {
             .node_rollups(f.node, &TrafficRollupQuery::default())
             .await
             .expect("rows");
-        assert!(rows.iter().all(|r| r.bucket_type != BucketType::Minute));
-        assert_eq!(
-            rows.iter().map(|r| r.counted_quota_bytes).sum::<i64>(),
-            expected * 2,
-            "{direction} hour+day"
-        );
+        assert_eq!(rows.len(), 3);
+        for bucket in [BucketType::Minute, BucketType::Hour, BucketType::Day] {
+            let row = rows
+                .iter()
+                .find(|row| row.bucket_type == bucket)
+                .expect("all resolutions");
+            assert_eq!(
+                (row.nic_rx_bytes, row.nic_tx_bytes, row.counted_quota_bytes),
+                (500, 300, expected),
+                "{direction} {bucket:?}"
+            );
+        }
     }
     // Route multiplier override replaces group M.
     let f = fixture().await;
@@ -548,8 +777,9 @@ async fn billing_batch_nic_modes_and_override() {
         .all(&f.db)
         .await
         .expect("deltas");
-    assert_eq!(deltas[0].applied_multiplier_bps, 20_000);
-    assert_eq!(deltas[0].applied_overhead_bps, 10_000);
+    assert_eq!(deltas[0].applied_multiplier_bps, Some(20_000));
+    assert_eq!(deltas[0].applied_overhead_bps, Some(10_000));
+    assert!(deltas[0].rate_segments.is_none());
 }
 
 #[tokio::test]
@@ -593,6 +823,7 @@ async fn billing_batch_queue_bound_coalescing() {
 
 #[tokio::test]
 async fn billing_batch_ttl_prune() {
+    use relvo_panel_core::entity::node_traffic_rollup;
     let f = fixture().await;
     let now = PERIOD + 9 * 86_400;
     let old_reported = now - 8 * 86_400;
@@ -616,12 +847,30 @@ async fn billing_batch_ttl_prune() {
     ] {
         exec(&f.db, "INSERT INTO traffic_rollup (route_id, bucket_type, bucket_start, raw_in_bytes, raw_out_bytes, wire_bytes, billed_bytes) VALUES (?, ?, ?, ?, ?, ?, ?)",
             vec![u(f.route), s(bucket), tv(start), bi(1), bi(1), bi(2), bi(1)]).await;
+        exec(&f.db,"INSERT INTO node_traffic_rollup(node_id,bucket_type,bucket_start,nic_rx_bytes,nic_tx_bytes,counted_quota_bytes) VALUES (?,?,?,1,1,2)",
+            vec![u(f.node),s(bucket),tv(start)]).await;
     }
     let report = RollupService::new(f.db.clone())
         .run_ttl_cleanup(dt(now))
         .await
         .expect("prune");
     assert!(report.batches_deleted >= 1 && report.deltas_deleted >= 1);
+    assert!(report.node_rollups_deleted >= 2 && report.route_rollups_deleted >= 2);
+    let nic = node_traffic_rollup::Entity::find()
+        .filter(node_traffic_rollup::Column::NodeId.eq(f.node))
+        .all(&f.db)
+        .await
+        .unwrap();
+    assert!(
+        nic.iter()
+            .any(|row| row.bucket_type == "day" && row.bucket_start == dt(now - 91 * 86_400))
+    );
+    assert!(nic.iter().all(|row| match row.bucket_type.as_str() {
+        "minute" => row.bucket_start >= dt(now - 7 * 86_400),
+        "hour" => row.bucket_start >= dt(now - 90 * 86_400),
+        "day" => true,
+        _ => false,
+    }));
     let remaining = traffic_rollup::Entity::find()
         .filter(traffic_rollup::Column::RouteId.eq(f.route))
         .all(&f.db)
@@ -639,6 +888,12 @@ async fn billing_batch_ttl_prune() {
         .expect("node")
         .expect("row");
     assert!(node_row.min_retained_seq_id >= 3);
+    let replay = batch(f.node, 3, vec![item(f.route, "ingress", 100, 0, 0, 0, 0)]);
+    f.svc
+        .ingest_and_flush(f.node, replay)
+        .await
+        .expect("pruned receipt acknowledged");
+    assert_eq!(route_used(&f.db, f.route).await, 100);
 }
 
 #[tokio::test]
@@ -667,11 +922,19 @@ async fn billing_batch_lifecycle_sweep() {
         .timestamp();
     exec(&f.db, "INSERT INTO node_traffic_rollup (node_id, bucket_type, bucket_start, nic_rx_bytes, nic_tx_bytes, counted_quota_bytes) VALUES (?, ?, ?, ?, ?, ?)",
         vec![u(f.node), s("day"), tv(day_start), bi(0), bi(150), bi(150)]).await;
-    let report = LifecycleService::new(f.db.clone())
+    let report = LifecycleService::with_event_bus(f.db.clone(), Some(Arc::new(f.bus.clone())))
         .run_sweep(dt(now))
         .await
         .expect("sweep");
     assert_eq!(report.routes_expired, 1);
+    assert!(
+        f.bus
+            .events
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|e| e.event_type == "routes_expired" && e.payload["count"] == 1)
+    );
     assert_eq!(report.routes_reset, 1);
     assert_eq!(report.nodes_fused, 1);
     assert_eq!(route_state(&f.db, f.route).await, "expired_suspended");
@@ -728,11 +991,11 @@ async fn billing_batch_proto_and_identity() {
 }
 
 #[tokio::test]
-async fn billing_batch_http_seam() {
-    reset_global_service();
+async fn billing_batch_hub_ingest_and_http_read_only() {
+    use relvo_panel_core::hub::{TrafficSink, db::DbTrafficSink};
+
     let f = fixture().await;
-    let svc = Arc::new(f.svc.clone());
-    set_global_service(svc);
+    let sink = DbTrafficSink::with_service(Arc::new(f.svc.clone()));
     let state = AppState::new(
         f.db.clone(),
         Arc::new(AllowAuthorizer),
@@ -749,10 +1012,7 @@ async fn billing_batch_http_seam() {
     };
     let router = relvo_panel_core::routes::traffic::router()
         .with_state(state.clone())
-        .layer(axum::Extension(subject.clone()))
-        .layer(axum::Extension(
-            relvo_panel_core::routes::traffic::AuthenticatedNode(f.node),
-        ));
+        .layer(axum::Extension(subject.clone()));
     let body = serde_json::json!({
         "node_id": f.node, "seq_id": 1, "reported_at_unix": PERIOD,
         "items": [{"route_id": f.route, "leg_role": "ingress", "raw_in_bytes": 100, "raw_out_bytes": 50, "wire_rx_bytes": 1, "wire_tx_bytes": 2, "diag_bytes": 0, "period_hour_unix": PERIOD}]
@@ -764,16 +1024,20 @@ async fn billing_batch_http_seam() {
         .body(Body::from(body.to_string()))
         .expect("req");
     let resp = router.clone().oneshot(req).await.expect("resp");
-    let post_status = resp.status();
-    let post_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-        .await
-        .expect("body");
-    assert_eq!(
-        post_status,
-        StatusCode::OK,
-        "{}",
-        String::from_utf8_lossy(&post_bytes)
-    );
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let mut report = replay::report(&f, 1);
+    report.items[0].period_hour_unix = report.reported_at_unix;
+    report.items[0].raw_in = 100;
+    report.items[0].raw_out = 50;
+    let mismatch = sink.ingest(id(77), &report).await.unwrap_err();
+    assert_eq!(mismatch.code, ErrorCode::Forbidden);
+    for _ in 0..2 {
+        let ack = sink
+            .ingest(f.node, &report)
+            .await
+            .expect("committed receipt");
+        assert_eq!((ack.seq_id, ack.accepted_items), (1, 1));
+    }
     let req = Request::builder()
         .uri(format!(
             "/traffic/routes/{}/rollups?bucket_type=hour",
@@ -811,7 +1075,6 @@ async fn billing_batch_http_seam() {
         .expect("req");
     let resp = deny_router.oneshot(req).await.expect("resp");
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-    reset_global_service();
 }
 
 struct OwnerRecorder {
@@ -1076,7 +1339,6 @@ async fn billing_batch_cache_user_preserved_and_sweep_retain() {
 
 #[tokio::test]
 async fn billing_batch_http_owner_scoping() {
-    reset_global_service();
     let f = fixture().await;
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorder = OwnerRecorder { seen: seen.clone() };
@@ -1171,7 +1433,22 @@ async fn billing_batch_expired_quota_route_not_reactivated() {
         report.routes_reactivated, 0,
         "expired route must not reactivate"
     );
-    assert_eq!(route_state(&f.db, f.route).await, "quota_exceeded");
+    // A quota-only lock would leave a reset rule permanently outside
+    // the expiry/renewal lifecycle, with its reserved port stranded.
+    assert_eq!(route_state(&f.db, f.route).await, "expired_suspended");
+    assert_eq!(report.routes_expired, 1);
+    let repeat = LifecycleService::with_event_bus(f.db.clone(), Some(Arc::new(f.bus.clone())))
+        .run_sweep(dt(PERIOD + 1))
+        .await
+        .expect("repeat sweep");
+    assert_eq!(
+        (
+            repeat.routes_reset,
+            repeat.routes_expired,
+            repeat.routes_reactivated
+        ),
+        (0, 0, 0)
+    );
     let row = node::Entity::find_by_id(f.node)
         .one(&f.db)
         .await
@@ -1180,6 +1457,15 @@ async fn billing_batch_expired_quota_route_not_reactivated() {
     assert_eq!(row.config_version, 0, "no node bumps for expired route");
     let events = f.bus.events.lock().expect("lock");
     assert!(!events.iter().any(|e| e.event_type == "route_reactivated"));
+    for kind in ["route_expired", "route_counter_reset"] {
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.event_type == kind && e.payload["route_id"] == f.route.to_string())
+                .count(),
+            1
+        );
+    }
 }
 
 #[tokio::test]

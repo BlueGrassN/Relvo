@@ -8,7 +8,7 @@ import {
   tunnelParts,
 } from './builders';
 import type { JsonValue } from './dto';
-import { nodeFormSchema, type GroupFormValues, type NodeFormValues } from './schemas';
+import { groupFormSchema, nodeFormSchema, type GroupFormValues, type NodeFormValues } from './schemas';
 
 const nodeValues: NodeFormValues = {
   name: 'edge-1',
@@ -40,6 +40,16 @@ const groupValues: GroupFormValues = {
   overheadBps: '10000',
   allowPrivateTargets: false,
 };
+
+it('allows a zero group rate without confirming it in the serializer, and keeps positive overhead', () => {
+  const schema = groupFormSchema(key => key);
+  const free = { ...groupValues, multiplierBps: '0' };
+  expect(schema.safeParse(free).success).toBe(true);
+  expect(buildGroupUpdate(free).multiplier_bps).toBe(0);
+  expect(buildGroupUpdate(free).confirm_free_rate).toBeUndefined();
+  expect(schema.safeParse({ ...free, overheadBps: '0' }).success).toBe(false);
+  expect(schema.safeParse({ ...free, multiplierBps: '-1' }).success).toBe(false);
+});
 
 describe('tunnel preservation on update (F1)', () => {
   it('never derives a base address from an alias, array, or alternate address encoding', () => {

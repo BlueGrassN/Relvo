@@ -4,8 +4,7 @@
  * `POST /api/v1/import/preview {format, content, context}` uses
  * `parse_import` in `crates/relvo-panel-core/src/importer/`. Only the
  * server turns source data into routes. It returns preview rows, the
- * import report and accepted items. The generated API types omit body
- * schemas, so the shared request adapter handles the type cast.
+ * import report and accepted items. Display-only limits are derived locally.
  *
  * Once a preview exists, `routesApi.batchCreateRoutes` submits the
  * accepted items to `POST /api/v1/routes/batch` as a
@@ -62,7 +61,7 @@ export interface ImportContextInput {
 /** Server preview with per-item results, the report and accepted routes. */
 export interface ImportPreviewOutcome {
   format: ImportFormatId;
-  rows: PreviewRow[];
+  rows: Omit<PreviewRow, 'limits'>[];
   report: ImportReport;
   /** Accepted DTOs, in source order — fed verbatim to batch commit. */
   items: RouteCreateRequest[];

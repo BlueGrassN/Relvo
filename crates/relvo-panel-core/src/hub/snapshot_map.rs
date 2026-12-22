@@ -19,7 +19,7 @@ fn lifecycle(state: RouteLifecycleState) -> i32 {
             ProtoLifecycle::SuspendedQuota
         }
         RouteLifecycleState::ExpiredSuspended => ProtoLifecycle::SuspendedExpired,
-        RouteLifecycleState::SuspendedPro => ProtoLifecycle::SuspendedProFeature,
+        RouteLifecycleState::SuspendedExtension => ProtoLifecycle::SuspendedExtension,
     };
     i32::from(value)
 }
@@ -85,9 +85,9 @@ pub(crate) fn direction(raw: TunnelDirection) -> i32 {
 pub(crate) fn inbound_proxy(raw: ProxyProtoMode) -> i32 {
     let value = match raw {
         ProxyProtoMode::Off => ProtoInbound::Off,
-        ProxyProtoMode::AutoAccept => ProtoInbound::AutoAccept,
-        ProxyProtoMode::V1Only => ProtoInbound::V1Only,
-        ProxyProtoMode::V2Only => ProtoInbound::V2Only,
+        ProxyProtoMode::Auto => ProtoInbound::Auto,
+        ProxyProtoMode::V1 => ProtoInbound::V1,
+        ProxyProtoMode::V2 => ProtoInbound::V2,
     };
     i32::from(value)
 }
@@ -95,9 +95,8 @@ pub(crate) fn inbound_proxy(raw: ProxyProtoMode) -> i32 {
 pub(crate) fn outbound_proxy(raw: OutboundProxyProto) -> i32 {
     let value = match raw {
         OutboundProxyProto::Off => ProtoOutbound::Off,
-        OutboundProxyProto::TcpStream => ProtoOutbound::TcpStream,
-        OutboundProxyProto::UdpDgram => ProtoOutbound::UdpDgram,
-        OutboundProxyProto::Auto => ProtoOutbound::Auto,
+        OutboundProxyProto::V1 => ProtoOutbound::V1,
+        OutboundProxyProto::V2 => ProtoOutbound::V2,
     };
     i32::from(value)
 }

@@ -171,6 +171,7 @@ pub(super) async fn create_group<C: ConnectionTrait>(
         multiplier_bps: Set(10_000),
         overhead_factor_bps: Set(10_000),
         allow_private_targets: Set(false),
+        source_policy: Set(None),
     }
     .insert(txn)
     .await?;
@@ -220,7 +221,7 @@ async fn held_by_node<C: ConnectionTrait>(txn: &C, id: Uuid) -> Result<Vec<PortR
         .into_tuple::<Uuid>()
         .all(txn)
         .await?;
-    route::Entity::find()
+    let mut held = route::Entity::find()
         .filter(
             Condition::any()
                 .add(route::Column::PinnedIngressNodeId.eq(id))
@@ -234,7 +235,15 @@ async fn held_by_node<C: ConnectionTrait>(txn: &C, id: Uuid) -> Result<Vec<PortR
         .await?
         .iter()
         .map(held_ports)
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    held.extend(
+        crate::services::route::ports::holds::load(txn)
+            .await?
+            .into_iter()
+            .filter(|hold| hold.node_id == id)
+            .map(|hold| PortRange::new(hold.first_port, hold.last_port)),
+    );
+    Ok(held)
 }
 
 pub(super) async fn configure_update<C: ConnectionTrait>(

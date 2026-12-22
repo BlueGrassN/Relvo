@@ -1,7 +1,7 @@
 //! Persist the configured private control address separately from Web settings.
 use relvo_schema::integer;
 use sea_orm_migration::prelude::*;
-use sea_orm_migration::schema::string;
+use sea_orm_migration::schema::{string, text};
 
 pub(super) struct M0049AgentControl;
 
@@ -21,6 +21,7 @@ impl MigrationTrait for M0049AgentControl {
                     .col(integer("id").primary_key().take())
                     .col(string("host"))
                     .col(integer("port"))
+                    .col(text("alternates").default(Expr::val("[]")).take())
                     .check(Check::named(
                         "ck_agent_control_singleton",
                         Expr::col(Alias::new("id")).eq(1_i32),

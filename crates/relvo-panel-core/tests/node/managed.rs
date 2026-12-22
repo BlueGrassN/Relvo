@@ -7,6 +7,51 @@ fn managed(addr: &str) -> Value {
     json!({"mode":"auto_tls","addr":addr})
 }
 
+#[tokio::test]
+async fn listener_visibility_tracks_registered_transports_without_erasing_the_stored_endpoint() {
+    let (mut state, path) = migrated_state().await;
+    let plain = NodeService::from_state(&state);
+    state.assigned_streams =
+        relvo_panel_core::state::AssignedStreams::new(&["test_stream"]).unwrap();
+    let registered = NodeService::from_state(&state);
+    let socket = json!({"scheme":"wss","addr":"ws.example","port":8444});
+    let full = json!({"addr":"edge.example","port":8443,"tunnel_listens":[
+        socket, {"scheme":"test_stream","addr":"alternate.example","port":8445}
+    ]});
+    let visible = json!({"addr":"edge.example","port":8443,"tunnel_listens":[socket]});
+    let id = registered
+        .create_node(node_req(json!({"tunnel_endpoint":full})))
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(plain.get_node(id).await.unwrap().tunnel_endpoint, visible);
+    let page = plain.list_nodes(&PageQuery::default()).await.unwrap();
+    assert_eq!(page.items[0].tunnel_endpoint, visible);
+    let edited = plain
+        .update_node(
+            id,
+            NodeUpdateRequest {
+                name: Some("renamed".into()),
+                tunnel_endpoint: Some(visible.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited.tunnel_endpoint, visible);
+    let replaced = NodeUpdateRequest {
+        tunnel_endpoint: Some(json!({"addr":"other.example","port":8443})),
+        ..Default::default()
+    };
+    assert_eq!(
+        plain.update_node(id, replaced).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(registered.get_node(id).await.unwrap().tunnel_endpoint, full);
+    state.db.close().await.unwrap();
+    cleanup(&path);
+}
+
 fn request(addr: &str, pool: &str) -> NodeCreateRequest {
     node_req(json!({
         "name":"managed","port_pool_spec":pool,"reserved_ports":"",

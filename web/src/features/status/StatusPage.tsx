@@ -89,7 +89,8 @@ export function StatusPage() {
   const mutations = useAnnouncementMutations();
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [selection, setSelection] = useState<EditSelection | null>(null);
-  const [mutationError, setMutationError] = useState<{ editor: EditSelection; message: string } | null>(null);
+  const writing = useRef(new WeakSet<EditSelection>());
+  const [writeState, setWriteState] = useState<{ editor: EditSelection; message: string | null } | null>(null);
 
   const managementPage = management && announcementsQuery.isSuccess && !announcementsQuery.isPlaceholderData
     && announcementsQuery.data.managementTicket === management.ticket
@@ -166,7 +167,7 @@ export function StatusPage() {
   const chooseManagementPage = (page: number | null) => {
     if (!actor || !ownsActor(actor) || committed.current?.management !== management) return;
     setSelection(null);
-    setMutationError(null);
+    setWriteState(null);
     setOpening(page === null ? null : {
       actor, actorKey: actor.key, page, openingId: mountId + ':' + ++openingSequence.current, ticket: Symbol(),
     });
@@ -178,20 +179,28 @@ export function StatusPage() {
   };
   const openEditor = (initial: AnnouncementResponse | null) => {
     if (!editView || !ownsEditView(editView)) return;
-    setMutationError(null);
+    setWriteState(null);
     setSelection({ view: editView, initial });
   };
   const closeEditor = (editor: EditSelection) => setSelection((current) => current === editor ? null : current);
   const panel = usePanel(() => { if (editing) closeEditor(editing); });
+  // A second native submit can arrive before the mutation observer renders
+  // the disabled controls. Keep this editor locked through its exit motion.
+  const beginWrite = (editor: EditSelection) => {
+    if (!ownsEditor(editor) || panel.ref.current?.inert || writing.current.has(editor)) return false;
+    writing.current.add(editor);
+    setWriteState({ editor, message: null });
+    return true;
+  };
   const editorCallbacks = (editor: EditSelection) => ({
     onSuccess: () => { if (ownsEditor(editor)) panel.close(); },
     onError: (e: unknown) => {
-      if (ownsEditor(editor)) setMutationError({ editor, message: localizedError(e, (k, o) => tRoutes(k, o)) });
+      writing.current.delete(editor);
+      if (ownsEditor(editor)) setWriteState({ editor, message: localizedError(e, (k, o) => tRoutes(k, o)) });
     },
   });
   const saveAnnouncement = (draft: Parameters<typeof mutations.create.mutate>[0]) => {
-    if (!editing || !ownsEditor(editing)) return;
-    setMutationError(null);
+    if (!editing || !beginWrite(editing)) return;
     if (editing.initial) mutations.update.mutate({ id: editing.initial.id, body: draft }, editorCallbacks(editing));
     else mutations.create.mutate(draft, editorCallbacks(editing));
   };
@@ -374,12 +383,12 @@ export function StatusPage() {
         <AnnouncementEditor
           key={editing.initial?.id ?? 'new'}
           initial={editing.initial}
-          busy={mutations.create.isPending || mutations.update.isPending || mutations.remove.isPending}
-          error={mutationError?.editor === editing ? mutationError.message : null}
+          busy={writeState?.editor === editing && writeState.message === null}
+          error={writeState?.editor === editing ? writeState.message : null}
           panel={panel}
           onSave={saveAnnouncement}
           onDelete={editing.initial ? (id) => {
-            if (ownsEditor(editing) && id === editing.initial?.id) mutations.remove.mutate(id, editorCallbacks(editing));
+            if (id === editing.initial?.id && beginWrite(editing)) mutations.remove.mutate(id, editorCallbacks(editing));
           } : undefined}
         />
       ) : null}

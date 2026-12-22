@@ -2,6 +2,8 @@ import { Link, useInRouterContext } from 'react-router';
 import { Panel, usePanel } from '../../components/shared/Panel';
 import { Activity, ChartColumn, Pencil, Settings2, Route, TriangleAlert } from 'lucide-react';
 import './rule-dialog.css';
+import { useRoutePathOptions } from '../../app/plugins';
+import { RouteDiagnostics } from './RouteLive';
 import { RuleState, TrafficMeter } from './RuleDisplay';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
@@ -10,6 +12,8 @@ import { HopChainBadge } from '@/components/shared/HopChainBadge';
 import { formatHostPort } from '../../lib/hostPort';
 import { formatBytes, formatMultiplier } from './routeForm';
 import { AddressSetup, RulePath, RuleSpeed } from './console/RuleSummary';
+import { isPathWithheld, ruleManagement } from './routeAccess';
+import { isApiClientError } from '../../api/client';
 import { clientAddress } from './console/routing';
 import { localizedError } from './routeErrors';
 import { routeDetailQueryOptions } from './routeDetailQuery';
@@ -30,6 +34,7 @@ import {
 export interface RouteDetailDrawerProps {
   routeId: string;
   canDiagnose?: boolean;
+  actor?: string | null;
   nodes?: NodeResponse[];
   groups?: readonly NodeGroupResponse[];
   onClose: () => void;
@@ -58,11 +63,12 @@ type SelectedRollupWindow = ReturnType<typeof recentRollupBounds> & { routeId: s
  * rollups (dual track: billed vs wire), and lifecycle actions whose
  * endpoints are landed: suspend/resume, extend, traffic adjust, delete.
  */
-export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose, onEdit }: RouteDetailDrawerProps) {
+export function RouteDetailDrawer({ routeId, canDiagnose, actor, nodes, groups, onClose, onEdit }: RouteDetailDrawerProps) {
   const { t, i18n } = useTranslation('routes');
   const { t: tb } = useTranslation('billing');
   const queryClient = useQueryClient();
   const routed = useInRouterContext();
+  const Details = useRoutePathOptions().pathEditor?.Details;
   const panel = usePanel(onClose);
   const [bucket, setBucket] = useState<BucketType>('hour');
   const [selectedWindow, setSelectedWindow] = useState<SelectedRollupWindow | null>(null);
@@ -78,6 +84,10 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
   // Cached detail can survive a failed refetch. It must not furnish actions
   // on a route that may have been removed or is no longer available.
   const route = routeQuery.isError ? undefined : routeQuery.data;
+  const withheld = isPathWithheld(route);
+  const access = ruleManagement(route);
+  const canAdjustRule = !access || access === 'unavailable';
+  const canDelete = canAdjustRule || access === 'released';
   const endpoint = route && route.listen_port_start > 0 ? clientAddress(route, groups ?? [], nodes ?? []) : null;
   const statusQuery = useQuery({
     queryKey: ['routes', routeId, 'status'],
@@ -122,6 +132,7 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
       return true;
     } catch (e) {
       setActionError(localizedError(e, t));
+      if (isApiClientError(e) && (e.code === 'CONFLICT' || e.code === 'FORBIDDEN')) invalidate();
       return false;
     }
   };
@@ -187,6 +198,9 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
                 <span className="text-xs text-muted-foreground">{t('fields.multiplierOverride')}: {formatMultiplier(route.multiplier_override_bps, i18n.language)}</span>
               ) : null}
             </div>
+            {!!route.tags?.length && <div className="flex flex-wrap gap-1" aria-label={t('fields.tags')}>
+              {route.tags.map((tag, i) => <bdi key={i} className="rv-badge break-all">#{tag}</bdi>)}
+            </div>}
             {endpoint && !endpoint.startsWith(':') ?
               <p className="break-all text-sm">{t('drawer.clientEndpoint')} <code className="select-all">{endpoint}</code></p> :
               <AddressSetup rule={route} />}
@@ -209,7 +223,7 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
               <div><dt className="text-xs text-muted-foreground">{t('fields.expiresAt')}</dt>
                 <dd>{route.expires_at ? new Date(route.expires_at).toLocaleString(i18n.language) : '—'}</dd></div>
               <div><dt className="text-xs text-muted-foreground">{t('drawer.targets')}</dt>
-                <dd>{route.targets.map((tg) => formatHostPort(tg.host, tg.port)).join(', ')}</dd></div>
+                <dd>{withheld ? '—' : route.targets.map((tg) => formatHostPort(tg.host, tg.port)).join(', ')}</dd></div>
             </dl>
             {pct != null ? <TrafficMeter percent={pct} label={t('columns.traffic')} /> : null}
           </section>
@@ -218,7 +232,6 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
         <section aria-label={t('drawer.nodeStatus')} className="space-y-2">
           <h3><Activity aria-hidden />{t('drawer.nodeStatus')}</h3>
           {statusQuery.isError ? <p role="alert" className="rt-error">{localizedError(statusQuery.error, t)}</p> : null}
-          {/* The status endpoint repeats the configured port; it is not a node observation. */}
           <p className="text-xs text-muted-foreground">{t('drawer.listenerNotVerified')}</p>
           {statusQuery.isPending ? <p className="text-xs text-muted-foreground">{t('drawer.loading')}</p> : null}
           {statusQuery.isSuccess && statusQuery.data.length === 0 ? <p className="text-xs text-muted-foreground">{t('drawer.noStatus')}</p> : null}
@@ -228,6 +241,14 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
                 <bdi className="font-medium">{nodes?.find(n => n.id === s.node_id)?.name || s.node_id.slice(0, 8)}</bdi>{' · '}
                 {t(`syncState.${s.state}`)}{' · v'}
                 {s.applied_version}{' · '}
+                {s.desired_version != null && s.reported_version != null &&
+                  <span>{t('drawer.generations', { desired: s.desired_version, reported: s.reported_version })} · </span>}
+                {s.config_revision && <span title={s.config_revision}>{t('drawer.revision')} {s.config_revision.slice(0, 10)} · </span>}
+                {route && s.route_id === route.id && (s.state === 'bound' || s.state === 'synced')
+                  && (!s.config_revision || !route.config_revision || s.config_revision === route.config_revision)
+                  && (s.desired_version == null || s.reported_version === s.desired_version) && s.actual_listen_port != null
+                  && Number.isInteger(s.actual_listen_port) && s.actual_listen_port > 0 && s.actual_listen_port <= 65535
+                  && <span>{t('drawer.observedPort')} {s.actual_listen_port} · </span>}
                 <span className="text-muted-foreground">
                   {t('drawer.statusUpdatedAt')}: <time dateTime={s.updated_at}>{new Date(s.updated_at).toLocaleString(i18n.language)}</time>
                 </span>
@@ -238,28 +259,31 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
           <div className="flex flex-wrap gap-2">
             <button type="button" className={btnClass} disabled={statusQuery.isFetching}
               onClick={() => void statusQuery.refetch()}>{t('drawer.refreshStatus')}</button>
-            {route && routed && canDiagnose && <Link to={'/diag?rule_id=' + encodeURIComponent(route.id)} className={btnClass}>{t('drawer.diagnose')}</Link>}
+            {route && !withheld && routed && canDiagnose && <Link to={'/diag?rule_id=' + encodeURIComponent(route.id)} className={btnClass}>{t('drawer.diagnose')}</Link>}
           </div>
         </section>
 
+        {route && !withheld && Details && <Details route={route} nodes={nodes ?? []} groups={groups ?? []} />}
+        {route && !withheld && canDiagnose && actor && statusQuery.isSuccess &&
+          <RouteDiagnostics key={actor + route.id} actor={actor} route={route}
+            statuses={statusQuery.data} nodes={nodes ?? []} />}
         {route ? (
           <section aria-label={t('drawer.actions')} aria-busy={actionsBusy} className="space-y-3 border-t border-border pt-3">
             <h3><Settings2 aria-hidden />{t('drawer.actions')}</h3>
+            {access && <p className="text-muted-foreground">{t('management.' + access)}</p>}
             {actionError ? <p role="alert" className="rt-error">{actionError}</p> : null}
             {applied ? <p role="status" className="text-accent">{t('drawer.updated')}</p> : null}
             <div className="flex flex-wrap gap-2">
-              <button type="button" className="rv-btn rv-primary text-xs" disabled={actionsBusy} onClick={() => onEdit(route)}>
+              {!access && <button type="button" className="rv-btn rv-primary text-xs" disabled={actionsBusy} onClick={() => onEdit(route)}>
                 <Pencil aria-hidden />{t('actions.edit')}
-              </button>
-              {route.lifecycle_state === 'suspended' ? (
+              </button>}
+              {route.lifecycle_state === 'suspended' ? !access &&
                 <button type="button" className={btnClass} disabled={actionsBusy} onClick={() => void resumeMut.mutateAsync()}>{t('actions.resume')}</button>
-              ) : (
-                <button type="button" className={btnClass} disabled={actionsBusy} onClick={() => void suspendMut.mutateAsync()}>{t('actions.suspend')}</button>
-              )}
-              <button type="button" className="rv-btn rv-danger text-xs" disabled={actionsBusy}
-                onClick={() => { setActionError(null); setConfirmDelete(true); }}>{t('actions.delete')}</button>
+                : canAdjustRule && <button type="button" className={btnClass} disabled={actionsBusy} onClick={() => void suspendMut.mutateAsync()}>{t('actions.suspend')}</button>}
+              {canDelete && <button type="button" className="rv-btn rv-danger text-xs" disabled={actionsBusy}
+                onClick={() => { setActionError(null); setConfirmDelete(true); }}>{t('actions.delete')}</button>}
             </div>
-            {confirmDelete ? (
+            {canDelete && confirmDelete ? (
               <Panel panel={confirmation} role="alertdialog" icon={TriangleAlert}
                 title={t('drawer.confirmDelete')} busy={deleteMut.isPending}>
                 <div className="rv-panel-body rt-modal-body">
@@ -274,7 +298,7 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
                 </footer>
               </Panel>
             ) : null}
-            <details className="rt-fold">
+            {canAdjustRule && <details className="rt-fold">
               <summary>{t('drawer.adjustments')}</summary>
               <div className="space-y-3">
                 <div className="rt-adjust">
@@ -298,7 +322,7 @@ export function RouteDetailDrawer({ routeId, canDiagnose, nodes, groups, onClose
                   <button type="button" className={btnClass} disabled={actionsBusy || !canAdjust} onClick={() => void adjustMut.mutateAsync()}>{t('actions.adjustTraffic')}</button>
                 </div>
               </div>
-            </details>
+            </details>}
           </section>
         ) : null}
         <details className="rt-fold space-y-2">

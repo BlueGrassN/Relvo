@@ -6,6 +6,31 @@ use crate::{
 };
 
 pub const HEADER_NAME: &str = "X-Relvo-Token";
+pub const CERTIFICATE_HEADER: &str = "X-Relvo-Node-Certificate";
+
+/// A bounded public leaf accompanies an enrolled node's short-lived
+/// Upgrade token. The recipient must independently verify its CA and CRL.
+pub fn certificate_header(der: &[u8]) -> Result<String, CryptoError> {
+    if !(1..=4096).contains(&der.len()) {
+        return Err(malformed("invalid certificate length"));
+    }
+    Ok(URL_SAFE_NO_PAD.encode(der))
+}
+
+/// Parse the public leaf and its Ed25519 key. This does not authenticate
+/// the sender. Verify the leaf, assigned node and token before Upgrade.
+pub fn parse_certificate_header(header: &[u8]) -> Result<(Vec<u8>, VerifyingKey), CryptoError> {
+    let invalid = || malformed("invalid node certificate");
+    if !(1..=5462).contains(&header.len()) {
+        return Err(invalid());
+    }
+    let der = URL_SAFE_NO_PAD.decode(header).map_err(|_| invalid())?;
+    let parsed = crate::parse_certificate(&der)?;
+    let data = parsed.public_key().subject_public_key.data.as_ref();
+    let key =
+        VerifyingKey::from_bytes(data.try_into().map_err(|_| invalid())?).map_err(|_| invalid())?;
+    Ok((der, key))
+}
 
 /// Minimum Ed25519 signature field length (86 chars of unpadded base64url for
 /// 64 bytes) is checked before any nonce decoding.

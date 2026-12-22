@@ -1,6 +1,6 @@
 //! Partition before the first handoff. A sequence that may already have
 //! a panel receipt must never be renumbered or have its contents changed.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use relvo_proto::v1::{TrafficBatchReport, TrafficDeltaItem};
 use relvo_proto::{MAX_CONTROL_FRAME_BYTES, MAX_TRAFFIC_ITEMS, Message};
@@ -37,25 +37,52 @@ pub(super) fn fits_wire(report: &TrafficBatchReport) -> bool {
         && report.encoded_len() <= MAX_CONTROL_FRAME_BYTES - ENVELOPE_OVERHEAD
 }
 
-/// The receiver bills once per rule/leg/hour within a report. Preserve that
-/// boundary even when hours collide after a long disconnect.
-pub(super) fn compact_items<'a>(
-    sources: impl Iterator<Item = &'a TrafficBatchReport>,
-) -> Option<Vec<TrafficDeltaItem>> {
-    let mut seen = HashSet::new();
-    let mut items = Vec::new();
-    for report in sources {
-        if items.len() + report.items.len() > MAX_TRAFFIC_ITEMS {
-            return None;
+/// Only pack a short run eagerly when every hourly key is distinct,
+/// or a current cumulative receiver confirms support for multiple samples.
+/// The page still preserves every observation and its receipt boundary.
+#[derive(Default)]
+struct Boundaries<'a> {
+    seen: HashSet<(&'a str, i32, i64)>,
+    direction: HashMap<(&'a str, i32, i64), std::cmp::Ordering>,
+}
+impl<'a> Boundaries<'a> {
+    fn accepts(&mut self, item: &'a TrafficDeltaItem, cumulative: bool) -> bool {
+        let hour = key(item);
+        if !cumulative {
+            return self.seen.insert(hour);
         }
-        for item in &report.items {
-            if !seen.insert(key(item)) {
-                return None;
-            }
-            items.push(item.clone());
+        if !self.seen.insert((hour.0, hour.1, item.period_hour_unix)) {
+            return false;
+        }
+        if item.wire_rx == item.wire_tx {
+            return true;
+        }
+        let dir = item.wire_rx.cmp(&item.wire_tx);
+        *self.direction.entry(hour).or_insert(dir) == dir
+    }
+}
+pub(super) fn small_run_fits<'a>(
+    sources: impl Iterator<Item = &'a TrafficBatchReport>,
+    cumulative: bool,
+    frame_limit: usize,
+) -> bool {
+    let mut seen = Boundaries::default();
+    let mut items = 0;
+    let mut bytes = FRAME_OVERHEAD;
+    for report in sources {
+        items += report.items.len();
+        bytes = bytes.saturating_add(report.encoded_len());
+        if items > MAX_TRAFFIC_ITEMS
+            || bytes > frame_limit
+            || !report
+                .items
+                .iter()
+                .all(|item| seen.accepts(item, cumulative))
+        {
+            return false;
         }
     }
-    Some(items)
+    true
 }
 
 impl TrafficWal {
@@ -67,10 +94,11 @@ impl TrafficWal {
     /// Sync a prefix of whole reports together. When space is tight even
     /// one slot must allow progress. Return (first sequence, durable items)
     /// so only the suffix is recredited. Errors leave every item uncommitted.
-    pub(crate) fn append_samples(
+    pub(crate) fn append_drains(
         &self,
         node_id: &str,
         items: &[TrafficDeltaItem],
+        cuts: &[usize],
         now: i64,
     ) -> Result<(u64, usize), WalError> {
         validate_samples(items, now).map_err(WalError::InvalidSample)?;
@@ -83,7 +111,7 @@ impl TrafficWal {
         if slots == 0 {
             return Err(WalError::Full("too many pending batches"));
         }
-        let mut reports = self.partition(node_id, items, now, first, slots)?;
+        let mut reports = self.partition(node_id, items, cuts, now, first, slots)?;
         let mut frames = Vec::new();
         let mut count = 0;
         let mut next = first;
@@ -110,7 +138,7 @@ impl TrafficWal {
             inner.batches.insert(
                 report.seq_id,
                 StoredBatch {
-                    report,
+                    entry: super::Entry::Single(report),
                     sent: false,
                 },
             );
@@ -122,6 +150,7 @@ impl TrafficWal {
         &self,
         node: &str,
         items: &[TrafficDeltaItem],
+        cuts: &[usize],
         at: i64,
         mut next: u64,
         slots: usize,
@@ -129,13 +158,23 @@ impl TrafficWal {
         let mut reports = Vec::new();
         let mut tail = items;
         while !tail.is_empty() && reports.len() < slots {
-            // Avoid folding retries from different drains of the same hour.
-            let mut seen = HashSet::new();
-            let n = tail
-                .iter()
-                .take(MAX_TRAFFIC_ITEMS)
-                .take_while(|item| seen.insert(key(item)))
-                .count();
+            // Bytes from the same sampler drain share one per-hour sum.
+            // Retained drains still have independent rounding windows.
+            // Only offline compaction may later combine eligible reports.
+            let mut origins = HashMap::new();
+            let mut seen = Boundaries::default();
+            let offset = items.len() - tail.len();
+            let mut n = 0;
+            for item in tail.iter().take(MAX_TRAFFIC_ITEMS) {
+                let drain = cuts.partition_point(|&cut| cut <= offset + n);
+                if *origins.entry(key(item)).or_insert(drain) != drain {
+                    break;
+                }
+                if !seen.accepts(item, true) {
+                    break;
+                }
+                n += 1;
+            }
             let mut report = TrafficBatchReport {
                 node_id: node.to_owned(),
                 seq_id: next,
@@ -181,6 +220,33 @@ mod tests {
     }
 
     #[test]
+    fn precise_seconds_share_a_drain_but_retries_keep_their_own_rounding_window() {
+        let path = path();
+        let wal = TrafficWal::open(&path, WalConfig::default()).unwrap();
+        let mut drains = crate::telemetry::sampler::Drains {
+            items: (3601..=3612).flat_map(|t| items(1, t)).collect(),
+            cuts: vec![2, 5],
+        };
+        drains.discard_prefix(2);
+        assert_eq!(drains.cuts, [3]);
+        wal.append_drains("node", &drains.items, &drains.cuts, 3613)
+            .unwrap();
+        drop(wal);
+        let wal = TrafficWal::open(&path, WalConfig::default()).unwrap();
+        let stored = wal.pending();
+        assert_eq!(
+            stored.iter().map(|r| r.items.len()).collect::<Vec<_>>(),
+            [3, 7]
+        );
+        assert_eq!(
+            stored.into_iter().flat_map(|r| r.items).collect::<Vec<_>>(),
+            drains.items
+        );
+        drop(wal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn same_hour_max_and_fractional_charges_keep_their_original_boundaries() {
         for bytes in [100, 3] {
             let path = path();
@@ -202,7 +268,7 @@ mod tests {
                 .unwrap();
             }
             let original = wal.pending();
-            assert_eq!(wal.compact(7200).unwrap().merged_batches, 0);
+            assert_eq!(wal.compact(7200).unwrap().packed_slots, 0);
             drop(wal);
             let wal = TrafficWal::open(&path, WalConfig::default()).unwrap();
             assert_eq!(wal.pending(), original);
@@ -213,23 +279,64 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_reports_keep_exact_seconds_and_preserve_nic_max() {
+        for flip in [false, true] {
+            let path = path();
+            let cfg = WalConfig::default();
+            let wal = TrafficWal::open(&path, cfg).unwrap();
+            let request = wal.append_batch("node", items(1, 3500), 3500).unwrap();
+            wal.mark_sent(request.seq_id).unwrap();
+            assert!(
+                wal.ack_current(&relvo_proto::v1::TrafficBatchAck {
+                    seq_id: request.seq_id,
+                    accepted_items: 1,
+                    cumulative_accounting: true,
+                    ..Default::default()
+                })
+                .unwrap()
+            );
+            for at in [3599, 3600, 3601] {
+                let reversed = flip && at == 3601;
+                let mut rows = items(1, at);
+                rows[0].wire_rx = if reversed { 2 } else { 1 };
+                rows[0].wire_tx = if reversed { 1 } else { 2 };
+                wal.append_batch("node", rows, at).unwrap();
+            }
+            assert_eq!(
+                wal.compact(6000).unwrap().packed_slots,
+                if flip { 0 } else { 2 }
+            );
+            drop(wal);
+            let reopened = TrafficWal::open(&path, cfg).unwrap();
+            let observed = reopened
+                .pending()
+                .into_iter()
+                .flat_map(|r| r.items)
+                .map(|s| s.period_hour_unix)
+                .collect::<Vec<_>>();
+            assert_eq!(observed, [3599, 3600, 3601]);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn fresh_reports_obey_item_and_control_frame_limits() {
         let path = path();
         let wal = TrafficWal::open(&path, WalConfig::default()).unwrap();
         assert_eq!(
-            wal.append_samples("node", &items(4096, 1), 1).unwrap(),
+            wal.append_drains("node", &items(4096, 1), &[], 1).unwrap(),
             (1, 4096)
         );
         assert!(wal.append_batch("node", items(4097, 1), 1).is_err());
         assert_eq!(
-            wal.append_samples("node", &items(4097, 1), 1).unwrap(),
+            wal.append_drains("node", &items(4097, 1), &[], 1).unwrap(),
             (2, 4097)
         );
         let mut large = items(2, 1);
         for i in &mut large {
             i.user_id = "x".repeat(MAX_CONTROL_FRAME_BYTES / 2);
         }
-        assert_eq!(wal.append_samples("node", &large, 1).unwrap(), (4, 2));
+        assert_eq!(wal.append_drains("node", &large, &[], 1).unwrap(), (4, 2));
         drop(wal);
         let wal = TrafficWal::open(&path, WalConfig::default()).unwrap();
         let reports = wal.pending();
@@ -251,7 +358,7 @@ mod tests {
                 .unwrap();
         }
         let original = wal.pending();
-        assert_eq!(wal.compact(6 * 3600).unwrap().merged_batches, 0);
+        assert_eq!(wal.compact(6 * 3600).unwrap().packed_slots, 0);
         assert_eq!(wal.pending(), original);
         drop(wal);
         std::fs::remove_file(path).unwrap();
@@ -295,7 +402,7 @@ mod tests {
         let mut samples = items(MAX_TRAFFIC_ITEMS + 1, 3601);
         samples.last_mut().unwrap().period_hour_unix = -1;
         assert!(matches!(
-            wal.append_samples("node", &samples, 3601),
+            wal.append_drains("node", &samples, &[], 3601),
             Err(WalError::InvalidSample(_))
         ));
         assert_eq!(wal.pending_count(), 0);

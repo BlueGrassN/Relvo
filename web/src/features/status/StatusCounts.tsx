@@ -58,10 +58,12 @@ export function StatusCounts({ data }: { data: PublicStatusResponse }) {
         [t('health.routesSuspended'), routes.suspended, 'var(--muted)'],
         [t('health.routesExpiredSuspended'), routes.expired_suspended, 'var(--warning)'],
         [t('health.routesQuotaExceeded'), routes.quota_exceeded, 'var(--danger)'],
-        [t('health.routesSuspendedPro'), routes.suspended_pro, 'var(--status-violet)'],
+        [t('health.routesUnavailable'), routes.suspended_extension, 'var(--status-violet)'],
       ]} />
       <Counts title={t('health.syncTotal')} total={sync.total} icon={RefreshCcw} rows={[
         [t('health.syncSynced'), sync.synced, 'var(--accent)'],
+        [t('health.syncReceived'), sync.received, 'var(--primary)'],
+        [t('health.syncBound'), sync.bound, 'var(--status-violet)'],
         [t('health.syncPending'), sync.pending, 'var(--warning)'],
         [t('health.syncFailed'), sync.failed, 'var(--danger)'],
       ]} />

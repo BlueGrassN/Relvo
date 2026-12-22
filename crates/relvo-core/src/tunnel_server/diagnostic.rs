@@ -140,7 +140,7 @@ impl TunnelServerModule {
             TunnelListener::Transport(listener) => {
                 // The scheme alone cannot promote another server's untrusted
                 // listener to a certificate-authenticated extension.
-                let registered = self.is_assigned_stream(&listener.scheme);
+                let registered = self.binds_listener(&listener.scheme);
                 if registered != listener.assigned_to.is_some()
                     || listener
                         .assigned_to
@@ -386,7 +386,9 @@ impl<'a> AcceptedDiag<'a> {
 pub(super) async fn bounded(
     run: impl Future<Output = Result<(), CoreError>>,
 ) -> Result<(), CoreError> {
-    timeout(Duration::from_secs(15), run)
+    // The 15-second sender window stops new payload. Leave bounded time for
+    // the in-flight block, TLS terminator and authenticated delivery receipt.
+    timeout(Duration::from_millis(15_500), run)
         .await
         .map_err(|_| TransportError::Timeout)?
 }

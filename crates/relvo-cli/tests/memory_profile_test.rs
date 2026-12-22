@@ -131,10 +131,49 @@ fn malformed_cgroup_memory_max_selects_the_small_budget() {
 #[cfg(target_os = "linux")]
 #[test]
 fn detects_the_linux_build_hosts_profile() {
-    let report = std::fs::read_to_string("/proc/meminfo").unwrap();
-    let expected = match std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-        Ok(limit) => MemoryProfile::from_meminfo_and_cgroup_memory_max(&report, &limit),
-        Err(_) => MemoryProfile::from_meminfo(&report),
+    use std::{io::Read, path::Path};
+
+    let read = |path: &Path| -> std::io::Result<String> {
+        let mut text = String::new();
+        std::fs::File::open(path)?
+            .take(65_537)
+            .read_to_string(&mut text)?;
+        assert!(text.len() <= 65_536);
+        Ok(text)
     };
+    let report = read(Path::new("/proc/meminfo")).unwrap();
+    let root = Path::new("/sys/fs/cgroup");
+    let membership = read(Path::new("/proc/self/cgroup")).unwrap_or_default();
+    let mut group = root.to_owned();
+    if root.join("cgroup.controllers").exists()
+        && let Some(path) = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+    {
+        for component in Path::new(path).components() {
+            let std::path::Component::Normal(name) = component else {
+                assert_eq!(MemoryProfile::detect(false), Low);
+                return;
+            };
+            group.push(name);
+            assert!(!group.is_symlink());
+        }
+    }
+    // Independently check limits from the service up to the visible root.
+    let mut expected = MemoryProfile::from_meminfo(&report);
+    while group.starts_with(root) {
+        match read(&group.join("memory.max")) {
+            Ok(limit)
+                if MemoryProfile::from_meminfo_and_cgroup_memory_max(&report, &limit)
+                    == Standard => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && group.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && group == root => {}
+            _ => {
+                expected = Low;
+                break;
+            }
+        }
+        group.pop();
+    }
     assert_eq!(MemoryProfile::detect(false), expected);
 }

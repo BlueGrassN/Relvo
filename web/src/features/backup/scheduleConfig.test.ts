@@ -237,3 +237,18 @@ describe('schedule save validation', () => {
     expect(fetchStub).toHaveBeenCalledTimes(1);
   });
 });
+
+
+it('keeps redacted delivery status out of the save payload', async () => {
+  const last = { finished_at_unix: 1700000000, outcome: 'delivery_failed', pushed: ['telegram'], failed_sinks: ['s3', 'webdav'] };
+  served = { ...baseline, last_run: { ...last, error: 'private-error', url: 'private-endpoint' } };
+  const view = await getBackupConfig();
+  expect(view.last_run).toEqual(last);
+  await saveBackupConfig(buildScheduleSave(view, view.scheduler, {}, empty));
+  expect(puts).toEqual([{ scheduler: baseline.scheduler }]);
+  for (const change of [{ failed_sinks: ['private-endpoint'] }, { failed_sinks: ['telegram'] },
+    { failed_sinks: [] }, { outcome: 'completed' }, { finished_at_unix: 1e15 }]) {
+    served = { ...baseline, last_run: { ...last, ...change } };
+    expect((await getBackupConfig()).last_run).toBeUndefined();
+  }
+});

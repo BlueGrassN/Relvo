@@ -9,6 +9,8 @@ import { formatHostPort } from '../../lib/hostPort';
 import { checkAgentSettings, saveAgentSettings, useAgentSettings } from '../account/agentSettings';
 import { RequestError } from '../account/management/shared';
 import { bareHost } from '../nodes/managed';
+import type { AgentEndpoint } from '../account/agentSettings';
+import { AgentAlternates, validAlternates } from './AgentAlternates';
 
 export function AgentConnectionSettings() {
   const { t } = useTranslation('settings');
@@ -18,17 +20,22 @@ export function AgentConnectionSettings() {
   const initial = result.data;
   const [draftHost, setHost] = useState<string>();
   const [draftPort, setPort] = useState<string>();
+  const [draftEntries, setEntries] = useState<AgentEndpoint[]>();
   const [confirmed, setConfirm] = useState<string>();
   const [detection, setDetection] = useState<'found' | 'missing'>();
   const host = draftHost ?? (initial?.host || initial?.suggested_ip || '');
   const port = draftPort ?? String(initial?.port ?? '');
-  const address = { host: host.trim(), port: Number(port) };
-  const dirty = !initial?.configured || initial.host !== address.host || initial.port !== address.port;
-  const migration = initial?.configured && dirty && JSON.stringify([initial.host, initial.port, address.host, address.port]);
+  const entries = draftEntries ?? initial?.alternates ?? [];
+  const alternates = entries.map(entry => ({ host: entry.host.trim(), port: entry.port }));
+  const address = { host: host.trim(), port: Number(port), alternates };
+  const dirty = !initial?.configured || initial.host !== address.host || initial.port !== address.port
+    || JSON.stringify(initial.alternates) !== JSON.stringify(alternates);
+  const migration = initial?.configured && dirty && JSON.stringify([initial.host, initial.port, initial.alternates, address]);
   const confirm = Boolean(migration && confirmed === migration);
   const hostError = host && !bareHost(host) ? t('agent.invalidHost') : undefined;
-  const valid = Boolean(address.host && !hostError && /^\d+$/.test(port) && address.port >= 1 && address.port <= 65535);
+  const primaryValid = Boolean(address.host && !hostError && /^\d+$/.test(port) && address.port >= 1 && address.port <= 65535);
 
+  const valid = primaryValid && validAlternates(address, alternates);
   const mutation = useMutation({
     mutationFn: (action: 'save' | 'check') =>
       action === 'save' ? saveAgentSettings(address) : checkAgentSettings(address),
@@ -37,6 +44,7 @@ export function AgentConnectionSettings() {
       client.setQueryData(key, next);
       setHost(undefined);
       setPort(undefined);
+      setEntries(undefined);
       setDetection(undefined);
       setConfirm(undefined);
     },
@@ -91,6 +99,8 @@ export function AgentConnectionSettings() {
             onChange={event => { resetFeedback(); setPort(event.target.value); }} />
         </FormField>
       </div>
+      <AgentAlternates entries={entries} port={address.port} busy={busy} invalid={primaryValid && !valid}
+        onChange={next => { resetFeedback(); setEntries(next); }} />
       {!initial.configured && initial.host && !error &&
         <p role="alert" className="text-sm text-danger">{t('agent.inactive')}</p>}
       {!detection && !initial.configured && !initial.suggested_ip && !host &&
@@ -113,7 +123,7 @@ export function AgentConnectionSettings() {
           <Save aria-hidden />{t(confirm ? 'agent.confirm' : 'agent.save')}
         </button>
         {dirty && initial.configured && <button className="rv-btn" disabled={busy} type="button"
-          onClick={() => { resetFeedback(); setHost(undefined); setPort(undefined); }}>{t('settings.discard')}</button>}
+          onClick={() => { resetFeedback(); setHost(undefined); setPort(undefined); setEntries(undefined); }}>{t('settings.discard')}</button>}
         {params.get('from') === 'nodes' && initial.configured && !dirty &&
           <Link className="rv-btn" to="/nodes?create=1">{t('agent.continue')}</Link>}
       </div>

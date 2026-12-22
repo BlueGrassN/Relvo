@@ -3,12 +3,16 @@ import { pathIssue, pathPatch, reuseSelection, unchangedHops, type PathInventory
 import { buildUpdatePayload, emptyRouteForm, routeFormFromResponse, type RouteFormState } from '../routeForm';
 import type { RouteWizardProps } from '../RouteWizard';
 import { applySlotPatch } from '../wizardDraft';
+import { ruleManagement } from '../routeAccess';
 
 function openDraft(props: RouteWizardProps, inventory: PathInventory) {
   const { initial, workspaceId, startGroupId, startPath, reuseRoute, variant } = props;
+  if (ruleManagement(initial ?? reuseRoute)) {
+    return { form: emptyRouteForm(workspaceId), selection: null, blocked: true };
+  }
   const admin = variant === 'admin';
   if (initial) {
-    return { form: routeFormFromResponse(initial), selection: admin ? reuseSelection(initial, inventory) : null };
+    return { form: routeFormFromResponse(initial, admin ? inventory.pathEditor?.hop : undefined), selection: admin ? reuseSelection(initial, inventory) : null };
   }
   const form = { ...emptyRouteForm(workspaceId), ingress_group_id: startGroupId ?? '' };
   if (!admin) return { form, selection: null };
@@ -60,7 +64,7 @@ export function useRuleDraft(props: RouteWizardProps) {
   };
 
   const updatePayload = () => {
-    const update = buildUpdatePayload(form, opened.form);
+    const update = buildUpdatePayload(form, opened.form, inventory.pathEditor?.hop);
     // Single-line inputs strip line breaks from stored tags.
     if (displayTags(opened.form.tags_text) === displayTags(form.tags_text)) delete update.tags;
     // A list refresh must never upgrade the revision of an open draft.
