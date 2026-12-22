@@ -37,6 +37,7 @@ impl Reservations {
         manager: &RuleManager,
         id: Uuid,
         keys: &[ListenerKey],
+        force: bool,
         can_share: impl Fn(ListenerKey) -> bool,
     ) -> io::Result<()> {
         // Every key of one rule has one listen IP; expand_rule_ports emits distinct
@@ -44,7 +45,13 @@ impl Reservations {
         for &key in keys {
             let ip = key.0.ip();
             if (self.wanted.contains(&key) && !can_share(key))
-                || manager.retiring.contains_key(&key)
+                // The hub can temporarily omit an ingress while waiting for
+                // its next hop. Only a verified, forced mux switch may inherit
+                // this exact owner's draining direct socket.
+                || manager.retiring.get(&key).is_some_and(|old| {
+                    !(force && old.owner == id && old.direct.is_some()
+                        && manager.signed_udp_mux.contains(&id))
+                })
                 || key.1 == Protocol::Udp
                     && manager.owners.get(&key).is_some_and(|owner| *owner != id)
                 || self.groups.get(&group(key)).is_some_and(|&prior| {
@@ -66,6 +73,13 @@ impl Reservations {
 }
 
 impl RuleManager {
+    pub(crate) fn draining_udp(
+        &self,
+        key: ListenerKey,
+    ) -> Option<std::sync::Arc<crate::dispatcher::Binding>> {
+        self.retiring.get(&key)?.direct.as_ref()?.upgrade()
+    }
+
     pub(super) async fn retire_removed(&mut self, wanted: &HashSet<ListenerKey>) {
         let mut tcp = Vec::new();
         for (key, owner) in self.owners.extract_if(|k, _| !wanted.contains(k)) {
@@ -76,6 +90,7 @@ impl RuleManager {
                     super::Retiring {
                         owner,
                         stop,
+                        direct: listener.draining_direct(),
                         task: listener.retire(),
                     },
                 );

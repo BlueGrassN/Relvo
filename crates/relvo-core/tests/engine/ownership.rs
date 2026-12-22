@@ -207,3 +207,88 @@ async fn hard_udp_withdrawal_allows_immediate_reinstall_before_the_next_tick() {
     assert!(manager.listeners().next().is_none());
     manager.shutdown().await;
 }
+
+// Reach the ownership check with a valid mux plan. Rejected plans never dial.
+struct PlanOnlyTls;
+
+#[async_trait::async_trait]
+impl TransportFactory for PlanOnlyTls {
+    fn scheme(&self) -> &'static str {
+        "tls"
+    }
+
+    async fn connect(&self, _: &TunnelEndpoint) -> Result<Arc<dyn TunnelSession>, TransportError> {
+        unreachable!()
+    }
+
+    async fn listen(&self, _: &ListenerConfig) -> Result<BoxedSessionAcceptor, TransportError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn draining_direct_udp_rejects_ineligible_mux_takeovers() {
+    use std::collections::HashSet;
+
+    let keep = HashSet::new();
+    let direct = HashMap::new();
+    for (id, ip, forced, verified) in [
+        (ID, Ipv4Addr::LOCALHOST, false, true),
+        (OTHER, Ipv4Addr::LOCALHOST, true, true),
+        (ID, Ipv4Addr::UNSPECIFIED, true, true),
+        (ID, Ipv4Addr::LOCALHOST, true, false),
+    ] {
+        let mut rt = runtime();
+        Arc::get_mut(&mut rt.transports)
+            .unwrap()
+            .register(Arc::new(PlanOnlyTls));
+        let mut manager = RuleManager::new(rt);
+        let addr = UdpSocket::bind(local(0))
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let initial = update(ID, addr.port(), Protocol::Udp, 1);
+        let failures = manager
+            .apply_verified_view(&[initial], &direct, &keep)
+            .await;
+        assert!(failures.is_empty(), "{failures:?}");
+        // Publish both views in one poll so the retiring worker still owns the socket.
+        assert!(
+            manager
+                .apply_verified_view(&[], &direct, &keep)
+                .await
+                .is_empty()
+        );
+
+        let mut candidate = rule(id, addr.port(), Protocol::Udp);
+        candidate.version = 3;
+        candidate.listen_ip = ip.into();
+        candidate.hops = vec![HOP];
+        let mut next = hop(HOP, local(443));
+        next.scheme = "tls".into();
+        let routes = HashMap::from([(id, vec![next])]);
+        if verified {
+            manager.set_verified_udp_mux_rules([id]);
+        } else {
+            manager = manager.with_udp_mux_rules([id]);
+        }
+        let force = HashSet::from([id]);
+        let failures = manager
+            .apply_verified_view(
+                &[Arc::new(candidate)],
+                &routes,
+                if forced { &force } else { &keep },
+            )
+            .await;
+        assert_eq!(failures[&id].kind(), io::ErrorKind::AddrInUse);
+        assert!(manager.listeners().next().is_none());
+        assert_eq!(manager.version(id), None);
+        // Only a cutoff for the original owner may stop its drain.
+        if !forced || id != ID {
+            let error = std::net::UdpSocket::bind(addr).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        }
+        manager.shutdown().await;
+    }
+}

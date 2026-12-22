@@ -254,6 +254,7 @@ struct Retiring {
     owner: Uuid,
     task: JoinHandle<()>,
     stop: Option<CancellationToken>,
+    direct: Option<Weak<crate::dispatcher::Binding>>,
 }
 
 impl RuleManager {

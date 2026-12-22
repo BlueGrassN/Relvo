@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -248,6 +248,7 @@ pub struct Chain {
     pub manager: RuleManager,
     pub meters: Vec<Arc<RuleMetrics>>,
     pub tasks: JoinSet<()>,
+    first: ResolvedHop,
 }
 
 impl Chain {
@@ -341,7 +342,7 @@ impl Chain {
         let ids = vec![first.node_id];
         let mut manager = RuleManager::new(Runtime {
             local_node: node(0),
-            routes: HashMap::from([(RULE, vec![first])]),
+            routes: HashMap::from([(RULE, vec![first.clone()])]),
             transports: Arc::new(registry(0)),
             dns: Arc::new(dns.resolver(false)),
             pipes: Arc::new(PipePool::new(1, 4096)),
@@ -358,6 +359,7 @@ impl Chain {
             manager,
             meters,
             tasks,
+            first,
         }
     }
 }
@@ -463,7 +465,7 @@ pub(super) async fn replace_target(
     assert_eq!(manager.version(RULE), Some(2));
 }
 
-async fn datagram(client: &UdpSocket, target: &UdpSocket, data: &[u8]) {
+async fn datagram(client: &UdpSocket, target: &UdpSocket, data: &[u8]) -> SocketAddr {
     let mut packet = [0; 128];
     client.send(data).await.unwrap();
     let (count, peer) = target.recv_from(&mut packet).await.unwrap();
@@ -471,27 +473,52 @@ async fn datagram(client: &UdpSocket, target: &UdpSocket, data: &[u8]) {
     target.send_to(data, peer).await.unwrap();
     let reply = client.recv(&mut packet).await.unwrap();
     assert_eq!(&packet[..reply], data);
+    peer
+}
+
+fn udp_listener_inodes(port: u16) -> HashSet<u64> {
+    let address = format!("{:08X}:{port:04X}", u32::from_ne_bytes([127, 0, 0, 1]));
+    std::fs::read_to_string("/proc/self/net/udp")
+        .unwrap()
+        .lines()
+        .filter_map(|row| {
+            let mut fields = row.split_whitespace();
+            if fields.nth(1)? != address {
+                return None;
+            }
+            Some(fields.nth(7)?.parse::<u64>().unwrap())
+        })
+        .collect()
 }
 
 #[tokio::test]
 #[ignore = "requires isolated mtls-chain loopback namespace"]
 async fn failed_udp_mode_stage_keeps_direct_sessions_until_successful_handover() {
-    use std::collections::HashSet;
+    udp_mode_handover(false).await;
+}
 
+#[tokio::test]
+#[ignore = "requires isolated mtls-chain loopback namespace"]
+async fn verified_udp_mux_reclaims_draining_direct_listener_after_empty_view() {
+    udp_mode_handover(true).await;
+}
+
+async fn udp_mode_handover(wait_for_egress: bool) {
     let addr = super::fixture();
     let dns = Dns::bind().await;
     let origin = UdpSocket::bind(BIND).await.unwrap();
     let direct = UdpSocket::bind(BIND).await.unwrap();
-    let blocked = UdpSocket::bind(BIND).await.unwrap();
     let port = origin.local_addr().unwrap().port();
     let exercise = async {
-        let chain = Chain::start(&dns, 1, FrameCmd::UdpMux, port, false).await;
+        let mux = FrameCmd::UdpMux;
+        let chain = Chain::start(&dns, 1, mux, port, false).await;
+        let ingress = chain.ingress;
         let mut manager = chain
             .manager
             .with_udp_mux_rules([])
             .with_automatic_udp_queues(true);
         let client = UdpSocket::bind(BIND).await.unwrap();
-        client.connect(chain.ingress).await.unwrap();
+        client.connect(ingress).await.unwrap();
         let target = TargetEndpoint {
             host: addr.to_string(),
             port: direct.local_addr().unwrap().port(),
@@ -500,59 +527,73 @@ async fn failed_udp_mode_stage_keeps_direct_sessions_until_successful_handover()
             allow_private_lan: true,
         };
         let meter = &chain.meters[0];
-        let mut direct_rule = publication(
-            chain.ingress,
-            FrameCmd::UdpMux,
-            vec![],
-            target.clone(),
-            meter,
-        );
+        let mut direct_rule = publication(ingress, mux, vec![], target.clone(), meter);
         direct_rule.version = 2;
+        // Keep the direct association alive beyond the test deadline.
+        direct_rule.udp_idle_override = None;
         let original = Arc::new(direct_rule);
+        let no_hops = HashMap::new();
+        let keep = HashSet::new();
         let errors = manager
-            .apply_verified_view(
-                std::slice::from_ref(&original),
-                &HashMap::new(),
-                &HashSet::new(),
-            )
+            .apply_verified_view(std::slice::from_ref(&original), &no_hops, &keep)
             .await;
-        assert!(errors.is_empty());
-        datagram(&client, &direct, b"direct").await;
-        let mut conflict = publication(
-            blocked.local_addr().unwrap(),
-            FrameCmd::UdpMux,
-            vec![],
-            target.clone(),
-            meter,
-        );
-        conflict.tcp.rule_id = Uuid::new_v4();
-        let mut via = publication(
-            chain.ingress,
-            FrameCmd::UdpMux,
-            vec![node(1)],
-            TargetEndpoint {
-                host: HOST.into(),
-                port,
-                ..target
-            },
-            meter,
-        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let peer = datagram(&client, &direct, b"direct").await;
+        let prior = udp_listener_inodes(ingress.port());
+        let tunneled = TargetEndpoint {
+            host: HOST.into(),
+            port,
+            ..target
+        };
+        let mut via = publication(ingress, mux, vec![node(1)], tunneled, meter);
         via.version = 3;
         let via = Arc::new(via);
-        manager.set_verified_udp_mux_rules([RULE]);
-        let err = manager
-            .apply(&[via.clone(), Arc::new(conflict)])
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
-        assert!(manager.serves(&original));
-        datagram(&client, &direct, b"rollback").await;
-        manager.apply(&[via]).await.unwrap();
+        if wait_for_egress {
+            // The ingress view omits the rule until the exit acknowledges its stage.
+            let errors = manager.apply_verified_view(&[], &no_hops, &keep).await;
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(manager.version(RULE), None);
+            assert_eq!(original.guard.active_connections(), 1);
+            direct.send_to(b"draining", peer).await.unwrap();
+            let mut packet = [0; 32];
+            let count = client.recv(&mut packet).await.unwrap();
+            assert_eq!(&packet[..count], b"draining");
+            manager.set_verified_udp_mux_rules([RULE]);
+            let routes = HashMap::from([(RULE, vec![chain.first])]);
+            let errors = manager
+                .apply_verified_view(&[via], &routes, &HashSet::from([RULE]))
+                .await;
+            assert!(errors.is_empty(), "{errors:?}");
+        } else {
+            let blocked = UdpSocket::bind(BIND).await.unwrap();
+            let mut conflict = publication(
+                blocked.local_addr().unwrap(),
+                mux,
+                vec![],
+                original.target.clone(),
+                meter,
+            );
+            conflict.tcp.rule_id = Uuid::new_v4();
+            manager.set_verified_udp_mux_rules([RULE]);
+            let err = manager
+                .apply(&[via.clone(), Arc::new(conflict)])
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+            assert!(manager.serves(&original));
+            datagram(&client, &direct, b"rollback").await;
+            manager.apply(&[via]).await.unwrap();
+        }
         assert_eq!(manager.version(RULE), Some(3));
+        assert_eq!(original.guard.active_connections(), 0);
+        let current = udp_listener_inodes(ingress.port());
+        assert_eq!(current.len(), 1);
+        assert!(current.is_subset(&prior), "UDP listener was rebound");
+        direct.send_to(b"stale", peer).await.unwrap();
         datagram(&client, &origin, b"tunneled").await;
         manager.shutdown().await;
         chain.tasks.join_all().await;
-        UdpSocket::bind(chain.ingress).await.unwrap();
+        UdpSocket::bind(ingress).await.unwrap();
     };
     tokio::time::timeout(super::WAIT, dns.observe(addr, exercise))
         .await

@@ -19,8 +19,7 @@ use crate::tcp::TcpModule;
 use crate::udp::{UdpReloadHandle, UdpRouteConfig};
 
 mod handover;
-use handover::Binding;
-pub(crate) use handover::Change;
+pub(crate) use handover::{Binding, Change};
 mod sni;
 pub(crate) use sni::{TcpBind, TcpRoutes};
 mod udp_direct;
@@ -123,7 +122,7 @@ enum Publication {
 
 pub struct PortDispatcher {
     slot: Publication,
-    binding: Option<Binding>,
+    binding: Option<Arc<Binding>>,
     retire: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -179,7 +178,7 @@ fn prepare_tcp(
 
 fn start(
     slot: Publication,
-    binding: Option<Binding>,
+    binding: Option<Arc<Binding>>,
     retire: CancellationToken,
     udp_log: Option<Log>,
     run: impl Future<Output = ()> + Send + 'static,
@@ -293,18 +292,11 @@ impl RuleManager {
         listener_options: SocketOptions,
         mux: bool,
     ) -> io::Result<Change> {
-        let socket = Arc::new(udp_tunnel::prepare(
-            key.0,
-            &listener_options,
-            self.prior_socket(key)?,
-        )?);
+        let (inherited, credit) = self.tunnel_socket(key)?;
+        let socket = Arc::new(udp_tunnel::prepare(key.0, &listener_options, inherited)?);
         let stop = self.root.child_token();
         let hard_stop = self.root.child_token();
-        let binding = Binding::new(
-            Arc::downgrade(&socket),
-            hard_stop.clone(),
-            self.prior_binding(key).and_then(|b| b.credit.clone()),
-        );
+        let binding = Binding::new(Arc::downgrade(&socket), hard_stop.clone(), credit);
         if mux {
             let (slot, changed) = tokio::sync::watch::channel(handler);
             let run = udp_tunnel::serve_mux(

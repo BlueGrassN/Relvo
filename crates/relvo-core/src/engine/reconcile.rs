@@ -97,7 +97,7 @@ impl Staged {
                 }
             }
         }
-        self.keys.check(manager, id, &active.keys, |key| {
+        self.keys.check(manager, id, &active.keys, force, |key| {
             rule.shared_sni().is_some_and(|name| {
                 self.sni
                     .get(&key)
@@ -271,7 +271,10 @@ impl RuleManager {
         }
         let mut handovers = Vec::new();
         for (key, owner, change) in staged.changes {
-            if let Some(ready) = self.install(key, change) {
+            // The signed cutoff already cancelled this drain. Transfer its
+            // join handle only at publication, after every staged bind succeeded.
+            let draining = self.retiring.remove(&key).map(|old| old.task);
+            if let Some(ready) = self.install(key, change, draining) {
                 handovers.push(ready);
             }
             self.owners.insert(key, owner);
