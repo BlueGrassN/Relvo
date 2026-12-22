@@ -40,10 +40,13 @@ class Receiver(http.server.BaseHTTPRequestHandler):
             assert data == {'chat_id': 'test-chat', 'text': 'Relvo alert test\nNotification channel test'}
             self.server.telegram.append(data)
             status = 200
+        # Delimit the JSON acknowledgement independently of TLS shutdown.
+        reply = b'{"ok":true}' if status == 200 else b'{"ok":false}'
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(reply)))
         self.end_headers()
-        self.wfile.write(b'{"ok":true}' if status == 200 else b'{"ok":false}')
+        self.wfile.write(reply)
 
 
 class PlainRelay(socketserver.StreamRequestHandler):
