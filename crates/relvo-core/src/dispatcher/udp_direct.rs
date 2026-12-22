@@ -115,7 +115,7 @@ impl RuleManager {
             // A failed bind or an unpublished stage drops them automatically.
             let _lease = lease;
             loop {
-                match run.await {
+                match restarted.run_direct(run).await {
                     Ok(()) => break,
                     Err(error) => {
                         tracing::error!(%error, "UDP listener group failed");

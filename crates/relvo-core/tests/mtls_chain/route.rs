@@ -476,7 +476,7 @@ async fn datagram(client: &UdpSocket, target: &UdpSocket, data: &[u8]) -> Socket
     peer
 }
 
-fn udp_listener_inodes(port: u16) -> HashSet<u64> {
+fn udp_listener_queues(port: u16) -> HashMap<u64, u32> {
     let address = format!("{:08X}:{port:04X}", u32::from_ne_bytes([127, 0, 0, 1]));
     std::fs::read_to_string("/proc/self/net/udp")
         .unwrap()
@@ -486,9 +486,52 @@ fn udp_listener_inodes(port: u16) -> HashSet<u64> {
             if fields.nth(1)? != address {
                 return None;
             }
-            Some(fields.nth(7)?.parse::<u64>().unwrap())
+            let (_, rx) = fields.nth(2)?.split_once(':')?;
+            let inode = fields.nth(4)?.parse().unwrap();
+            Some((inode, u32::from_str_radix(rx, 16).unwrap()))
         })
         .collect()
+}
+
+async fn exercise_udp_drain(
+    client: &UdpSocket,
+    direct: &UdpSocket,
+    peer: SocketAddr,
+    queues: usize,
+) {
+    let ingress = client.peer_addr().unwrap();
+    let waiting = UdpSocket::bind(BIND).await.unwrap();
+    waiting.send_to(b"waiting", ingress).await.unwrap();
+    direct.send_to(b"draining", peer).await.unwrap();
+    let mut packet = [0; 32];
+    let count = client.recv(&mut packet).await.unwrap();
+    assert_eq!(&packet[..count], b"draining");
+
+    // No await on this current-thread runtime until the handover starts.
+    // Cover the inherited queue regardless of the kernel's reuseport hash.
+    assert!((1..=8).contains(&queues)); // Chain's UDP capacity.
+    for _ in 0..32 {
+        for _ in 0..queues {
+            let sender = std::net::UdpSocket::bind(BIND).unwrap();
+            sender.set_nonblocking(true).unwrap();
+            sender.send_to(b"waiting", ingress).unwrap();
+        }
+        let pending = udp_listener_queues(ingress.port());
+        if pending.len() == queues && pending.values().all(|&rx| rx > 0) {
+            return;
+        }
+    }
+    panic!("waiting clients did not reach all {queues} UDP queues");
+}
+
+fn assert_no_pending_datagrams(socket: UdpSocket, target: &str) {
+    // The workers have joined. Check the nonblocking socket directly, without
+    // relying on a readiness notification or a delay to detect late delivery.
+    let result = socket.into_std().unwrap().recv(&mut [0; 32]);
+    assert!(
+        matches!(result, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "unexpected datagram at {target} after handover: {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -539,7 +582,7 @@ async fn udp_mode_handover(wait_for_egress: bool) {
             .await;
         assert!(errors.is_empty(), "{errors:?}");
         let peer = datagram(&client, &direct, b"direct").await;
-        let prior = udp_listener_inodes(ingress.port());
+        let prior = udp_listener_queues(ingress.port());
         let tunneled = TargetEndpoint {
             host: HOST.into(),
             port,
@@ -554,10 +597,7 @@ async fn udp_mode_handover(wait_for_egress: bool) {
             assert!(errors.is_empty(), "{errors:?}");
             assert_eq!(manager.version(RULE), None);
             assert_eq!(original.guard.active_connections(), 1);
-            direct.send_to(b"draining", peer).await.unwrap();
-            let mut packet = [0; 32];
-            let count = client.recv(&mut packet).await.unwrap();
-            assert_eq!(&packet[..count], b"draining");
+            exercise_udp_drain(&client, &direct, peer, prior.len()).await;
             manager.set_verified_udp_mux_rules([RULE]);
             let routes = HashMap::from([(RULE, vec![chain.first])]);
             let errors = manager
@@ -586,13 +626,18 @@ async fn udp_mode_handover(wait_for_egress: bool) {
         }
         assert_eq!(manager.version(RULE), Some(3));
         assert_eq!(original.guard.active_connections(), 0);
-        let current = udp_listener_inodes(ingress.port());
+        let current = udp_listener_queues(ingress.port());
         assert_eq!(current.len(), 1);
-        assert!(current.is_subset(&prior), "UDP listener was rebound");
+        assert!(
+            current.keys().all(|i| prior.contains_key(i)),
+            "UDP listener was rebound"
+        );
         direct.send_to(b"stale", peer).await.unwrap();
         datagram(&client, &origin, b"tunneled").await;
         manager.shutdown().await;
         chain.tasks.join_all().await;
+        assert_no_pending_datagrams(direct, "direct target");
+        assert_no_pending_datagrams(origin, "tunnel target");
         UdpSocket::bind(ingress).await.unwrap();
     };
     tokio::time::timeout(super::WAIT, dns.observe(addr, exercise))

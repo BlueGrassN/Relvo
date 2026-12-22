@@ -14,8 +14,12 @@ use crate::engine::udp_queues::Lease;
 
 pub(crate) type Ready = oneshot::Receiver<()>;
 
-type Start =
-    Box<dyn FnOnce(&TaskTracker, Option<JoinHandle<()>>) -> (PortDispatcher, Option<Ready>) + Send>;
+pub(crate) struct Prior {
+    task: JoinHandle<()>,
+    from_drain: bool,
+}
+
+type Start = Box<dyn FnOnce(&TaskTracker, Option<Prior>) -> (PortDispatcher, Option<Ready>) + Send>;
 
 pub(crate) enum Change {
     Update(Box<dyn FnOnce() + Send>),
@@ -47,13 +51,60 @@ impl Binding {
         *self.queue.lock().unwrap_or_else(PoisonError::into_inner) = listener;
     }
 
-    fn duplicate(&self) -> io::Result<Option<std::net::UdpSocket>> {
+    /// Pin the primary socket until its siblings have all closed. Serialize
+    /// its final close with `duplicate()` so a concurrent handover either
+    /// inherits a live socket or finds the address free to bind.
+    pub(super) async fn run_direct(
+        &self,
+        group: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        let primary = self.listener();
+        let result = group.await;
+        let _guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(primary);
+        result
+    }
+
+    fn listener(&self) -> Option<Arc<UdpSocket>> {
         self.queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .upgrade()
+    }
+
+    fn duplicate(&self) -> io::Result<Option<std::net::UdpSocket>> {
+        self.listener()
             .map(|live| SockRef::from(live.as_ref()).try_clone().map(Into::into))
             .transpose()
+    }
+
+    /// An empty worker can stop reading its queue while other workers drain
+    /// existing clients. Discard those unadmitted datagrams before reporting
+    /// the new route ready. The new Tokio registration may not be readable
+    /// yet, so read the nonblocking socket directly.
+    async fn discard_pending(&self) {
+        let Some(listener) = self.listener() else {
+            return;
+        };
+        let socket = SockRef::from(listener.as_ref());
+        let mut byte = [std::mem::MaybeUninit::uninit()];
+        // Bound work under continuous traffic. Linux charges each datagram
+        // at least one cache line, even for an empty payload.
+        let limit = socket.recv_buffer_size().unwrap_or(512 * 1024) / 64 + 1;
+        for i in 1..=limit {
+            match socket.recv(&mut byte) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "could not clear the retiring UDP queue");
+                    break;
+                }
+            }
+            if i.is_multiple_of(128) {
+                tokio::task::yield_now().await;
+            }
+        }
     }
 }
 
@@ -126,7 +177,9 @@ impl RuleManager {
                     }
                     task
                 });
-                let (next, ready) = start(&self.tasks, prior.or(draining));
+                let from_drain = draining.is_some();
+                let prior = prior.or(draining).map(|task| Prior { task, from_drain });
+                let (next, ready) = start(&self.tasks, prior);
                 self.listeners.insert(key, next);
                 ready
             }
@@ -136,7 +189,8 @@ impl RuleManager {
 
 /// The successor owns this wait. Cancelling an apply caller cannot leave a
 /// former listener detached or allow two generations to read simultaneously.
-pub(super) async fn wait_for_prior(mut task: JoinHandle<()>) {
+pub(super) async fn wait_for_prior(prior: Prior, next: Option<&Binding>) {
+    let mut task = prior.task;
     match tokio::time::timeout(Duration::from_secs(3), &mut task).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(%error,"outgoing dispatcher failed"),
@@ -149,5 +203,10 @@ pub(super) async fn wait_for_prior(mut task: JoinHandle<()>) {
                 tracing::error!(%error,"could not stop outgoing dispatcher");
             }
         }
+    }
+    if prior.from_drain
+        && let Some(binding) = next
+    {
+        binding.discard_pending().await;
     }
 }

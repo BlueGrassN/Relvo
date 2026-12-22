@@ -215,16 +215,20 @@ fn start(
         };
         let (signal, ready) = tokio::sync::oneshot::channel();
         let wait = prior.is_some().then_some(ready);
+        // The task owns its queue credit until the socket has closed, even
+        // if the dispatcher is removed while existing sessions are draining.
+        let bound = binding.clone();
         let task = tasks.spawn(async move {
             let _udp_listener = udp_listener;
             let _exit = exit;
             if let Some(prior) = prior {
-                handover::wait_for_prior(prior).await;
+                handover::wait_for_prior(prior, bound.as_deref()).await;
                 if signal.send(()).is_err() {
                     tracing::debug!("handover caller dropped");
                 }
             }
             run.await;
+            drop(bound);
         });
         (
             PortDispatcher {
