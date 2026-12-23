@@ -471,3 +471,69 @@ fn e2e25_structured_direct_import_fixtures() {
         assert!(item.hops.is_empty());
     }
 }
+
+#[tokio::test]
+async fn v020_backup_can_be_restored_and_upgraded_to_alert_outbox_schema() {
+    use relvo_panel_core::migration::{MigratorV020, community_schema};
+    use sea_orm_migration::SchemaManager;
+
+    let dir = temp_dir("v020-backup-upgrade");
+    let source_secret = dir.join("source-secret");
+    let source_path = dir.join("source.db");
+    let (source, ws, source_ca) =
+        migrated_db(&source_path, &source_secret, SOURCE_EPOCH, "Legacy WS").await;
+    // Recreate the original v0.2.0 schema precisely; no alert rows exist.
+    Migrator::down(&source, Some(1)).await.unwrap();
+    let source_key = source_ca.panel_public_key_hex();
+    let source_svc = BackupService::new(
+        source.clone(),
+        source_secret,
+        dir.join("source-stage"),
+        Schema::new(MigratorV020),
+    );
+    let (bytes, manifest) = source_svc.export_bytes(PASS).await.unwrap();
+    assert_eq!(
+        manifest.migrations.last().map(String::as_str),
+        Some("m0049_agent_control")
+    );
+    source.close().await.unwrap();
+
+    let target_secret = dir.join("target-secret");
+    let target_path = dir.join("target.db");
+    let (target, _, _) = migrated_db(&target_path, &target_secret, TARGET_EPOCH, "Target WS").await;
+    let staging = target_secret.join("backup-staging");
+    let target_svc = BackupService::new(
+        target.clone(),
+        target_secret.clone(),
+        staging.clone(),
+        community_schema(),
+    );
+    let staged = target_svc.stage_restore(&bytes, PASS).await.unwrap();
+    assert_eq!(staged.validation.manifest.migrations, manifest.migrations);
+    target.close().await.unwrap();
+    relvo_panel_core::backup::activate_pending_restore(
+        &staging,
+        &target_path,
+        &target_secret,
+        &community_schema(),
+    )
+    .await
+    .unwrap();
+    let restored = connect_sqlite(&format!("sqlite://{}", target_path.display()))
+        .await
+        .unwrap();
+    let manager = SchemaManager::new(&restored);
+    assert!(!manager.has_table("alert_outbox").await.unwrap());
+    community_schema().open(&restored).await.unwrap();
+    assert!(manager.has_table("alert_outbox").await.unwrap());
+    assert_eq!(
+        workspace_name(&restored, ws).await.as_deref(),
+        Some("Legacy WS")
+    );
+    let ca = CaService::load_or_create(restored.clone(), &target_secret, "")
+        .await
+        .unwrap();
+    assert_eq!(ca.panel_public_key_hex(), source_key);
+    restored.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}

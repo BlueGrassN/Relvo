@@ -8,7 +8,7 @@
 //! `<secret_dir>/ca_master.key` (0600) by panel-core storage.
 
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -122,6 +122,11 @@ pub struct Config {
     /// Where public TLS is terminated. External is an explicit trusted
     /// reverse-proxy mode; it never enables native ACME or a local key.
     pub tls_termination: TlsTermination,
+    /// Exact proxy source addresses authorized to supply X-Forwarded-For
+    /// in external TLS mode. An empty list trusts no forwarding headers.
+    /// Every listed proxy must append its actual client IP or replace the
+    /// header with it; no CIDR or wildcard entries are accepted.
+    pub trusted_proxy_ips: Vec<IpAddr>,
     /// Log filter directive (e.g. `info,relvo_panel=debug`).
     /// `RUST_LOG` in the environment overrides this value.
     pub log_filter: Option<String>,
@@ -162,6 +167,7 @@ impl Default for Config {
             tls_cert_path: None,
             tls_key_path: None,
             tls_termination: TlsTermination::default(),
+            trusted_proxy_ips: Vec::new(),
             log_filter: None,
             acme: AcmeConfig::default(),
             alert_tg_bot_token_env: None,
@@ -209,6 +215,22 @@ impl Config {
     /// Validate cross-field invariants. Pure; exercised by tests.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_secret_base_path(&self.secret_base_path)?;
+        if !self.trusted_proxy_ips.is_empty() {
+            anyhow::ensure!(
+                self.tls_termination == TlsTermination::External,
+                "trusted_proxy_ips requires tls_termination = external"
+            );
+            anyhow::ensure!(
+                self.trusted_proxy_ips.len() <= 64
+                    && self.trusted_proxy_ips.iter().all(|ip| {
+                        let ip = ip.to_canonical();
+                        !ip.is_unspecified()
+                            && !ip.is_multicast()
+                            && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
+                    }),
+                "trusted_proxy_ips requires at most 64 valid unicast addresses"
+            );
+        }
         if let Some(previous) = self.private_control_previous_base_path.as_deref() {
             anyhow::ensure!(
                 self.private_control_listen.is_some(),

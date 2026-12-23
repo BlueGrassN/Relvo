@@ -203,7 +203,7 @@ async fn withdrawal_clock_changes_only_when_that_position_is_replaced() {
         retired_leg::Entity::find().all(&f.db).await.unwrap().len(),
         4
     );
-    let reason = Migrator::down(&f.db, Some(2))
+    let reason = Migrator::down(&f.db, Some(retired_billing_rollback_count(&f.db).await))
         .await
         .unwrap_err()
         .to_string();

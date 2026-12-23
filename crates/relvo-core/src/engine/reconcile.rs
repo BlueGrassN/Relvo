@@ -518,8 +518,19 @@ impl RuleManager {
                 .insert(id, Arc::downgrade(&active.sessions));
         }
         let retry = self.handovers(&staged, rules, &failures);
+        // Capture blockers before publication: a retiring task may finish
+        // during the await (or a different owner may be withdrawn by this
+        // same view). Continue to retry that verified intent once its
+        // reservations are gone, never by inheriting the old socket.
+        let mut deferred = self.deferred_udp_rebinds(&staged.keys.wanted, rules, &failures);
         self.publish(staged, |id, _, _| force.contains(&id)).await;
         self.finish_handovers(retry, routes, &mut failures).await;
+        deferred.retain(|id, _| {
+            failures
+                .get(id)
+                .is_some_and(|e| e.kind() == io::ErrorKind::AddrInUse)
+        });
+        self.deferred_udp_rebinds = deferred;
         if !failures.is_empty() {
             for rule in rules {
                 if let Some(error) = failures.get(&rule.tcp.rule_id)

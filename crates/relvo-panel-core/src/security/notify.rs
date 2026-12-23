@@ -24,6 +24,7 @@
 //! Never retry an ambiguous submission. The relay may already have
 //! accepted the message when its response was lost.
 
+pub mod outbox;
 mod resolver;
 mod smtp;
 
@@ -60,7 +61,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_MESSAGE_CHARS: usize = 2000;
 
 /// One operator alert, channel-agnostic.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlertEvent {
     pub event_type: String,
     pub title: String,
@@ -305,7 +306,7 @@ impl Notifier {
             .take(MAX_MESSAGE_CHARS)
             .collect();
         let body = serde_json::json!({ "chat_id": chat_id, "text": text });
-        self.post_json(&url, body, None, Acknowledgement::Telegram)
+        self.post_json(&url, body, None, Acknowledgement::Telegram, None)
             .await
     }
 
@@ -313,6 +314,16 @@ impl Notifier {
     /// configured, an `Authorization: Bearer …` header. Redirects
     /// are disabled on the client, so a 3xx is a failure, not a hop.
     pub async fn send_webhook(&self, event: &AlertEvent) -> Result<(), ApiError> {
+        self.send_webhook_with_id(event, None).await
+    }
+
+    /// Durable deliveries carry a stable HTTP idempotency key. A receiver
+    /// can use it to suppress repeats after ambiguous network failures.
+    pub async fn send_webhook_with_id(
+        &self,
+        event: &AlertEvent,
+        event_id: Option<uuid::Uuid>,
+    ) -> Result<(), ApiError> {
         let url = self.config.webhook_endpoint()?;
         let body = serde_json::to_value(WebhookPayload {
             event_type: &event.event_type,
@@ -327,7 +338,7 @@ impl Notifier {
             .as_ref()
             .filter(|secret| !secret.is_empty())
             .map(|secret| secret.as_str());
-        self.post_json(url, body, secret, Acknowledgement::Http)
+        self.post_json(url, body, secret, Acknowledgement::Http, event_id)
             .await
     }
 
@@ -342,6 +353,7 @@ impl Notifier {
         body: Value,
         bearer: Option<&str>,
         expected: Acknowledgement,
+        event_id: Option<uuid::Uuid>,
     ) -> Result<(), ApiError> {
         let last_err = ApiError::internal("alert delivery failed");
         for attempt in 0..ALERT_MAX_ATTEMPTS {
@@ -351,6 +363,9 @@ impl Notifier {
             let mut req = self.client.post(url).json(&body);
             if let Some(secret) = bearer {
                 req = req.bearer_auth(secret);
+            }
+            if let Some(id) = event_id {
+                req = req.header("Idempotency-Key", id.to_string());
             }
             let sent = req.send().await;
             if let Ok(resp) = sent {

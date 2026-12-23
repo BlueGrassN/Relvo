@@ -83,7 +83,8 @@ impl FromRequestParts<AppState> for OptionalAuthSubject {
     }
 }
 
-/// Use the transport peer for all password checks. In-process routers
+/// Use the transport peer (or the verified client IP supplied by the outer
+/// trusted-proxy middleware) for password checks. In-process routers
 /// without transport metadata share the same loopback budget.
 #[must_use]
 pub fn client_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> IpAddr {

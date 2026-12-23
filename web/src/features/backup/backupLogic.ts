@@ -10,7 +10,7 @@
  */
 
 /** Plaintext cap handed to RVBK1 (`backup/mod.rs:46`). */
-export const MAX_BACKUP_PLAINTEXT_BYTES = 64 * 1024 * 1024;
+export const MAX_BACKUP_PLAINTEXT_BYTES = 256 * 1024 * 1024;
 /** Outer cleartext-metadata cap (`backup/mod.rs:48`). */
 export const MAX_METADATA_BYTES = 64 * 1024;
 /** Largest accepted backup file (`backup/mod.rs:50`): plaintext + 49 B overhead + metadata + 4 B. */

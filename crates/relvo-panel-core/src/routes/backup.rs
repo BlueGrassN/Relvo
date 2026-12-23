@@ -45,7 +45,8 @@ pub use store::{ResolvedBackup, resolve_scheduler};
 /// JSON body ceiling for restore calls: the base64 bundle plus
 /// slack for the passphrase/JSON framing. Export responses are
 /// binary downloads (no request body beyond the passphrase).
-const MAX_RESTORE_BODY: usize = MAX_BUNDLE_BYTES / 3 * 4 + 4 + 1_048_576;
+const MAX_ENCODED_BUNDLE: usize = MAX_BUNDLE_BYTES.div_ceil(3) * 4;
+const MAX_RESTORE_BODY: usize = MAX_ENCODED_BUNDLE + 1_048_576;
 
 fn backup_service(state: &AppState) -> Result<Arc<BackupService>, ApiError> {
     state
@@ -78,7 +79,7 @@ struct PushRequest {
 }
 
 fn decode_bundle(encoded: &str) -> Result<Vec<u8>, ApiError> {
-    if encoded.len() > MAX_RESTORE_BODY {
+    if encoded.len() > MAX_ENCODED_BUNDLE {
         return Err(ApiError::bad_request("backup bundle too large"));
     }
     let bytes = STANDARD
@@ -164,8 +165,13 @@ async fn validate_restore(
     Json(body): Json<RestoreRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
     require_admin(&state, &subject).await?;
-    let bytes = decode_bundle(&body.bundle_base64)?;
-    let passphrase = body.passphrase.into_zeroizing();
+    let RestoreRequest {
+        bundle_base64,
+        passphrase,
+    } = body;
+    let bytes = decode_bundle(&bundle_base64)?;
+    drop(bundle_base64);
+    let passphrase = passphrase.into_zeroizing();
     let report = backup_service(&state)?
         .validate_restore(&bytes, passphrase.as_bytes())
         .await?;
@@ -182,8 +188,13 @@ async fn stage_restore(
     Json(body): Json<RestoreRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
     require_admin(&state, &subject).await?;
-    let bytes = decode_bundle(&body.bundle_base64)?;
-    let passphrase = body.passphrase.into_zeroizing();
+    let RestoreRequest {
+        bundle_base64,
+        passphrase,
+    } = body;
+    let bytes = decode_bundle(&bundle_base64)?;
+    drop(bundle_base64);
+    let passphrase = passphrase.into_zeroizing();
     let report = backup_service(&state)?
         .stage_restore(&bytes, passphrase.as_bytes())
         .await?;
@@ -256,8 +267,11 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v1/backup/config", get(get_config).put(put_config))
         .route("/api/v1/backup/export", post(export_backup))
-        .route("/api/v1/backup/restore/validate", post(validate_restore))
-        .route("/api/v1/backup/restore/stage", post(stage_restore))
         .route("/api/v1/backup/push", post(push_now))
-        .layer(DefaultBodyLimit::max(MAX_RESTORE_BODY))
+        .merge(
+            Router::new()
+                .route("/api/v1/backup/restore/validate", post(validate_restore))
+                .route("/api/v1/backup/restore/stage", post(stage_restore))
+                .layer(DefaultBodyLimit::max(MAX_RESTORE_BODY)),
+        )
 }

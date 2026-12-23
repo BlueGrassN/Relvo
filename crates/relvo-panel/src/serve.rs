@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod alert_delivery;
 mod control;
 mod quota_alerts;
 mod shutdown;
@@ -259,8 +260,9 @@ pub fn spawn_background_tasks(
 /// secrets resolved from the environment (config env-name fields,
 /// see `config.rs`) and dispatches via [`Notifier`].
 /// Settings are re-read per alert so admin changes apply without
-/// a restart. Broadcast lag warns and continues; a misconfigured
-/// channel set warns loudly per event and never panics the task.
+/// a restart. Core alerts are durably queued by the bus before broadcast;
+/// the worker reads due rows independently of slow network delivery.
+/// Unknown embedding extensions retain their separate broadcast path.
 /// Secrets are never logged (the notifier's own errors are
 /// generic channel/status strings by design).
 #[must_use]
@@ -298,72 +300,82 @@ fn spawn_alert_subscriber_with<F>(
     extension: fn(&PanelEvent) -> Option<AlertEvent>,
 ) -> tokio::task::JoinHandle<()>
 where
-    F: Fn(AlertConfig) -> Result<Notifier, relvo_panel_core::error::ApiError> + Send + 'static,
+    F: Fn(AlertConfig) -> Result<Notifier, relvo_panel_core::error::ApiError>
+        + Send
+        + Sync
+        + 'static,
 {
     // Subscribe synchronously, before spawning: events published
     // in the gap (startup bursts) must not be missed.
     let mut rx = state.event_bus.subscribe();
     tokio::spawn(async move {
-        let settings_service = SecuritySettingsService::new(state.db.clone());
-        let mut quotas = quota_alerts::QuotaAlerts::default();
-        loop {
-            match rx.recv().await {
-                Ok(event) => {
-                    if event.event_type == "node_quota_restored" {
-                        quotas.restore(&event);
-                    }
-                    let Some(alert) = alert_event_from_panel(&event).or_else(|| extension(&event))
-                    else {
-                        continue;
-                    };
-                    let settings = match settings_service.get().await {
-                        Ok(settings) => settings,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "alert settings load failed; alert skipped");
+        let durable = alert_delivery::run(
+            &state.db,
+            &make_notifier,
+            tg_bot_token.clone(),
+            webhook_secret.clone(),
+        );
+        let extensions = async {
+            let settings_service = SecuritySettingsService::new(state.db.clone());
+            loop {
+                match rx.recv().await {
+                    Ok(event) => {
+                        if alert_event_from_panel(&event).is_some()
+                            || event.event_type == "node_quota_restored"
+                        {
                             continue;
                         }
-                    };
-                    let config = AlertConfig::from_settings(
-                        &settings,
-                        tg_bot_token.clone(),
-                        webhook_secret.clone(),
-                    );
-                    let mut single = DeliveredChannels::default();
-                    let delivered = quotas.delivery(&event, &config).unwrap_or(&mut single);
-                    if (!config.tg_enabled || delivered.telegram)
-                        && (!config.webhook_enabled || delivered.webhook)
-                        && (!config.smtp_enabled || delivered.smtp)
-                    {
-                        continue;
-                    }
-                    match make_notifier(config) {
-                        Ok(notifier) => {
-                            let report = notifier.dispatch_pending(&alert, delivered).await;
-                            if !report.is_clean() {
+                        let Some(alert) = extension(&event) else {
+                            continue;
+                        };
+                        let settings = match settings_service.get().await {
+                            Ok(settings) => settings,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "alert settings load failed; alert skipped");
+                                continue;
+                            }
+                        };
+                        let config = AlertConfig::from_settings(
+                            &settings,
+                            tg_bot_token.clone(),
+                            webhook_secret.clone(),
+                        );
+                        let mut delivered = DeliveredChannels::default();
+                        if !config.tg_enabled && !config.webhook_enabled && !config.smtp_enabled {
+                            continue;
+                        }
+                        match make_notifier(config) {
+                            Ok(notifier) => {
+                                let report =
+                                    notifier.dispatch_pending(&alert, &mut delivered).await;
+                                if !report.is_clean() {
+                                    tracing::warn!(
+                                        event_type = %alert.event_type,
+                                        errors = ?report.errors,
+                                        "alert dispatch reported channel failures"
+                                    );
+                                }
+                            }
+                            Err(err) => {
                                 tracing::warn!(
                                     event_type = %alert.event_type,
-                                    errors = ?report.errors,
-                                    "alert dispatch reported channel failures"
+                                    error = %err,
+                                    "alert config invalid; alert skipped"
                                 );
                             }
                         }
-                        Err(err) => {
-                            tracing::warn!(
-                                event_type = %alert.event_type,
-                                error = %err,
-                                "alert config invalid; alert skipped"
-                            );
-                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(
+                            skipped,
+                            "extension alert subscriber lagged; core alerts remain durable"
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    // A missed restoration must not silence a new crossing.
-                    quotas = quota_alerts::QuotaAlerts::default();
-                    tracing::warn!(skipped, "alert subscriber lagged; continuing");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             }
-        }
+        };
+        tokio::join!(durable, extensions);
     })
 }
 
@@ -710,14 +722,38 @@ mod tests {
             };
             let captured = captured_srv.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0_u8; 8192];
-                if let Ok(Ok(n)) =
-                    tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
+                let read_request = async {
+                    let mut data = Vec::new();
+                    let mut chunk = [0_u8; 1024];
+                    loop {
+                        let n = stream.read(&mut chunk).await?;
+                        if n == 0 || data.len() + n > 8192 {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        data.extend_from_slice(&chunk[..n]);
+                        if let Some(end) = data.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&data[..end]);
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if data.len() >= end.saturating_add(4).saturating_add(length) {
+                                return Ok::<_, std::io::Error>(
+                                    String::from_utf8_lossy(&data).into_owned(),
+                                );
+                            }
+                        }
+                    }
+                };
+                if let Ok(Ok(body)) =
+                    tokio::time::timeout(Duration::from_secs(2), read_request).await
                 {
-                    captured
-                        .lock()
-                        .expect("captured lock")
-                        .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                    captured.lock().expect("captured lock").push(body);
                 }
                 let _ = stream
                     .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
@@ -776,6 +812,7 @@ mod tests {
 
     async fn check_webhook_delivery(enable_telegram: bool, event: &str) {
         use relvo_panel_core::security::entities::security_setting;
+        use relvo_panel_core::security::notify::outbox;
         use sea_orm::{ActiveModelTrait as _, EntityTrait as _, Set};
         #[expect(deprecated, reason = "Relvo selects the ring provider for musl builds")]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -829,7 +866,16 @@ mod tests {
             } else {
                 event
             };
-            if hit.iter().any(|b| b.contains(last)) {
+            let quota_checked = if event == "node_quota_alert" {
+                let rows = outbox::Entity::find().all(&state.db).await.unwrap();
+                rows.len() == 2 && rows.iter().all(|row| row.delivered & outbox::WEBHOOK != 0)
+            } else {
+                true
+            };
+            if quota_checked
+                && hit.iter().any(|b| b.contains(last))
+                && hit.iter().any(|b| b.contains(event))
+            {
                 assert_eq!(hit.iter().filter(|b| b.contains(event)).count(), 1);
                 assert!(hit.iter().all(|b| !b.contains("period_end_unix")));
                 break;
@@ -843,5 +889,154 @@ mod tests {
         handle.abort();
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep the durable queue lifecycle and worker restart in one end-to-end scenario"
+    )]
+    async fn core_alert_outbox_survives_broadcast_overflow_and_worker_restart() {
+        use relvo_panel_core::security::entities::security_setting;
+        use relvo_panel_core::security::notify::outbox;
+        use sea_orm::{
+            ActiveModelTrait as _, ColumnTrait as _, EntityTrait as _, PaginatorTrait as _,
+            QueryFilter as _, Set, TransactionTrait as _,
+        };
+        #[expect(deprecated, reason = "Relvo selects the ring provider for musl builds")]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("relvo-serve-outbox-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("secret")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let server = tokio::spawn(receive_alerts(listener, captured.clone()));
+        let url = format!("sqlite://{}?mode=rwc", dir.join("panel.db").display());
+        let assembled = assemble(&url, "", "", &[], &dir.join("secret"))
+            .await
+            .unwrap();
+        let state = assembled.state;
+        SecuritySettingsService::new(state.db.clone())
+            .get()
+            .await
+            .unwrap();
+        let mut setting: security_setting::ActiveModel = security_setting::Entity::find_by_id(1)
+            .one(&state.db)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        setting.alert_webhook_enabled = Set(true);
+        setting.alert_webhook_url = Set(Some(format!("http://{addr}/hook")));
+        setting.update(&state.db).await.unwrap();
+
+        let mut events = Vec::new();
+        let tx = state.db.begin().await.unwrap();
+        for _ in 0..384 {
+            let node = uuid::Uuid::new_v4();
+            let event = PanelEvent {
+                event_id: uuid::Uuid::new_v4(),
+                event_type: "node_expired".into(),
+                actor_id: None,
+                payload: serde_json::json!({"node_id": node, "deadline_unix": 10}),
+                occurred_at_unix: 11,
+            };
+            state.event_bus.stage(&tx, &event).await.unwrap();
+            events.push((node, event));
+        }
+        tx.commit().await.unwrap();
+        for (_, event) in &events {
+            state.event_bus.publish(event.clone()).await.unwrap();
+        }
+        let not_yet_published = PanelEvent {
+            event_id: uuid::Uuid::new_v4(),
+            event_type: "node_expired".into(),
+            actor_id: None,
+            payload: serde_json::json!({"node_id": uuid::Uuid::new_v4(), "deadline_unix": 12}),
+            occurred_at_unix: 13,
+        };
+        let tx = state.db.begin().await.unwrap();
+        state
+            .event_bus
+            .stage(&tx, &not_yet_published)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        assert_eq!(outbox::Entity::find().count(&state.db).await.unwrap(), 384);
+        let spawn = || {
+            spawn_alert_subscriber_with(
+                state.clone(),
+                None,
+                None,
+                |mut config| {
+                    config.allow_loopback_http = true;
+                    Notifier::new(config)
+                },
+                |_| None,
+            )
+        };
+        let worker = spawn();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if outbox::Entity::find()
+                    .filter(outbox::Column::CompletedAt.is_not_null())
+                    .count(&state.db)
+                    .await
+                    .unwrap()
+                    >= 8
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+        let _ = worker.await;
+        let completed = outbox::Entity::find()
+            .filter(outbox::Column::CompletedAt.is_not_null())
+            .count(&state.db)
+            .await
+            .unwrap();
+        assert!(completed < 384);
+        let worker = spawn();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if outbox::Entity::find()
+                    .filter(outbox::Column::CompletedAt.is_not_null())
+                    .count(&state.db)
+                    .await
+                    .unwrap()
+                    == 384
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let hits = captured.lock().unwrap();
+        for (node, event) in events {
+            let received: Vec<_> = hits
+                .iter()
+                .filter(|body| body.contains(&node.to_string()))
+                .collect();
+            assert!(!received.is_empty(), "lost alert {node}");
+            assert!(
+                received.iter().all(|body| {
+                    body.lines().any(|line| {
+                        line.eq_ignore_ascii_case(&format!("idempotency-key: {}", event.event_id))
+                    })
+                }),
+                "missing stable idempotency key"
+            );
+        }
+        assert!(hits.len() <= 385, "more than one ambiguous in-flight retry");
+        drop(hits);
+        worker.abort();
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -57,29 +57,75 @@ pub(crate) fn frames<'a>(
     }
     Ok(out)
 }
-pub(crate) fn assemble_container(
+// Gather the bounded on-disk snapshot directly into the envelope buffer.
+// Avoid keeping a second full database image alive during encryption.
+async fn assemble_container(
     manifest: &BackupManifest,
-    sqlite: &[u8],
+    sqlite_path: &Path,
     wrapped: &[Vec<u8>; 3],
     cert_pem: &str,
+    metadata_len: usize,
 ) -> Result<Vec<u8>, ApiError> {
+    use tokio::io::AsyncReadExt;
     let manifest_json =
         serde_json::to_vec(manifest).map_err(|_| internal("backup manifest failed"))?;
-    let mut out =
-        Vec::with_capacity(16 + manifest_json.len() + sqlite.len() + cert_pem.len() + 128);
+    let db_len = usize::try_from(manifest.db_len)
+        .map_err(|_| bad("database exceeds backup size limit (256 MiB plaintext)"))?;
+    let container_len = [
+        CONTAINER_MAGIC.len(),
+        6 * 4,
+        manifest_json.len(),
+        db_len,
+        wrapped[0].len(),
+        wrapped[1].len(),
+        cert_pem.len(),
+        wrapped[2].len(),
+    ]
+    .into_iter()
+    .try_fold(0usize, usize::checked_add)
+    .filter(|len| *len <= MAX_BACKUP_PLAINTEXT)
+    .ok_or_else(|| bad("database exceeds backup size limit (256 MiB plaintext)"))?;
+    let mut out = relvo_crypto::Zeroizing::new(Vec::new());
+    // Reserve the outer framing and AEAD tag up front, so encrypting and
+    // prepending metadata never reallocate a full-size buffer.
+    out.try_reserve_exact(container_len + 49 + metadata_len + 4)
+        .map_err(|_| internal("backup allocation failed"))?;
     out.extend_from_slice(CONTAINER_MAGIC);
-    for part in [manifest_json.as_slice(), sqlite, &wrapped[0], &wrapped[1]] {
-        put_len_prefixed(&mut out, part);
+    put_len_prefixed(&mut out, &manifest_json);
+    out.extend_from_slice(
+        &u32::try_from(db_len)
+            .map_err(|_| bad("database exceeds backup size limit (256 MiB plaintext)"))?
+            .to_be_bytes(),
+    );
+    let file = tokio::fs::File::open(sqlite_path)
+        .await
+        .map_err(|_| internal("database snapshot read failed"))?;
+    let read = file
+        .take(manifest.db_len + 1)
+        .read_to_end(&mut out)
+        .await
+        .map_err(|_| internal("database snapshot read failed"))?;
+    if read != db_len {
+        return Err(internal("database snapshot length changed"));
     }
+    put_len_prefixed(&mut out, &wrapped[0]);
+    put_len_prefixed(&mut out, &wrapped[1]);
     put_len_prefixed(&mut out, cert_pem.as_bytes());
     put_len_prefixed(&mut out, &wrapped[2]);
-    Ok(out)
+    Ok(std::mem::take(&mut *out))
 }
-pub(crate) fn build_outer(metadata: &[u8], bundle: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(metadata.len() + bundle.len() + 4);
-    put_len_prefixed(&mut out, metadata);
-    out.extend_from_slice(bundle);
-    out
+pub(crate) fn build_outer(metadata: &[u8], mut bundle: Vec<u8>) -> Vec<u8> {
+    let len = bundle.len();
+    let prefix = metadata.len() + 4;
+    bundle.resize(len + prefix, 0);
+    bundle.copy_within(..len, prefix);
+    bundle[..4].copy_from_slice(
+        &u32::try_from(metadata.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
+    bundle[4..prefix].copy_from_slice(metadata);
+    bundle
 }
 /// Staged CA blob: target-master `RVCK1` keys + backup metadata
 /// (its AAD) + root cert PEM, written by stage, read by activation.
@@ -235,8 +281,15 @@ impl BackupService {
             super::destinations::Direction::Export,
         )
         .await?;
-        let sqlite_bytes = read_bounded_async(&tmp, MAX_BACKUP_PLAINTEXT).await?;
-        work.finish()?;
+        let db_len = tokio::fs::metadata(&tmp)
+            .await
+            .map_err(|_| internal("database snapshot unavailable"))?
+            .len();
+        if db_len > MAX_BACKUP_PLAINTEXT as u64 {
+            return Err(bad(
+                "database exceeds backup size limit (256 MiB plaintext)",
+            ));
+        }
         let cert_pem = row
             .ca_cert_pem
             .clone()
@@ -250,16 +303,15 @@ impl BackupService {
             cluster_epoch: row.cluster_epoch.clone(),
             system_meta_epoch: system_epoch,
             migrations,
-            db_len: u64::try_from(sqlite_bytes.len()).unwrap_or(u64::MAX),
+            db_len,
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
         };
-        let container = assemble_container(&manifest, &sqlite_bytes, &wrapped, &cert_pem)?;
-        if container.len() > MAX_BACKUP_PLAINTEXT {
-            return Err(bad("database exceeds backup size limit"));
-        }
-        let bundle = aead::encrypt_backup(passphrase, &metadata, &container)
+        let container =
+            assemble_container(&manifest, &tmp, &wrapped, &cert_pem, metadata.len()).await?;
+        work.finish()?;
+        let bundle = aead::encrypt_backup_owned(passphrase, &metadata, container)
             .map_err(|_| internal("backup encryption failed"))?;
-        Ok((build_outer(&metadata, &bundle), manifest))
+        Ok((build_outer(&metadata, bundle), manifest))
     }
     /// Refuse staging while a restore is pending (marker present
     /// or unreadable): discard it first, so a failed stage can

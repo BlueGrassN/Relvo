@@ -104,7 +104,7 @@ impl Legacy {
         ));
         let encrypted =
             aead::encrypt_backup(PASS, &self.metadata, &container).expect("real archive AEAD");
-        build_outer(&self.metadata, &encrypted)
+        build_outer(&self.metadata, encrypted)
     }
 
     fn stage_from_older_writer(self, secret: &Path, dir: &Path) -> PendingRestore {

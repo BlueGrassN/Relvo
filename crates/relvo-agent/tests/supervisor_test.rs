@@ -477,6 +477,7 @@ async fn supervisor_applies_snapshot_echoes_and_resends_after_reconnect() {
         websockets: relvo_agent::config::WebSockets::default(),
         source_audit: None,
         tunnel_listens: Vec::new(),
+        tunnel_max_connections: relvo_core::tunnel_server::DEFAULT_MAX_CONCURRENT_CONNECTIONS,
         agent_version: Some("supervisor-test".into()),
     };
     let tunnel_factory: relvo_agent::runtime::TunnelFactory = Arc::new(|| {

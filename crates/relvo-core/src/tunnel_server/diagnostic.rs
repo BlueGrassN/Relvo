@@ -185,12 +185,17 @@ impl TunnelServerModule {
 
     async fn acquire_permit(&self) -> Result<Option<OwnedSemaphorePermit>, CoreError> {
         match self.semaphore() {
-            Some(semaphore) => Ok(Some(
-                semaphore
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| TransportError::Closed)?,
-            )),
+            Some(semaphore) => {
+                if semaphore.available_permits() == 0 {
+                    tracing::debug!("tunnel admission waiting for a concurrency slot");
+                }
+                Ok(Some(
+                    semaphore
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| TransportError::Closed)?,
+                ))
+            }
             None => Ok(None),
         }
     }

@@ -182,7 +182,7 @@ describe('manual backup API (mocked fetch, no archive or network)', () => {
 
 describe('bundle size cap (Rust MAX_BUNDLE_BYTES)', () => {
   it('mirrors plaintext + 49 + metadata + 4', () => {
-    expect(MAX_BUNDLE_BYTES).toBe(64 * 1024 * 1024 + 49 + 64 * 1024 + 4);
+    expect(MAX_BUNDLE_BYTES).toBe(256 * 1024 * 1024 + 49 + 64 * 1024 + 4);
     expect(isBackupFileTooLarge(MAX_BUNDLE_BYTES)).toBe(false);
     expect(isBackupFileTooLarge(MAX_BUNDLE_BYTES + 1)).toBe(true);
   });

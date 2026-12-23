@@ -33,6 +33,8 @@ pub use tls_state::{TlsIdentity, WebCertificate, WebCertificateStatus};
 mod tls_listener;
 use tls_listener::TlsListener;
 pub(crate) use tls_listener::serve_validation;
+#[path = "server/trusted_proxy.rs"]
+mod trusted_proxy;
 
 /// Cumulative deadline for an admitted TCP socket to establish TLS.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -102,10 +104,15 @@ pub fn with_external_tls_origin(config: &crate::config::Config, router: Router) 
     if config.tls_termination != crate::config::TlsTermination::External {
         return router;
     }
+    let trusted = Arc::new(config.trusted_proxy_ips.clone());
     router.layer(axum::middleware::map_request(
-        |mut request: axum::extract::Request| async move {
-            mark_https_request(&mut request);
-            request
+        move |mut request: axum::extract::Request| {
+            let trusted = Arc::clone(&trusted);
+            async move {
+                mark_https_request(&mut request);
+                trusted_proxy::apply(&mut request, &trusted);
+                request
+            }
         },
     ))
 }

@@ -18,6 +18,7 @@ mod m0045_signed_tunnel_views;
 mod m0047_tunnel_templates;
 mod m0048_retired_billing;
 mod m0049_agent_control;
+mod m0050_alert_outbox;
 
 pub use relvo_schema::Schema;
 use sea_orm_migration::prelude::*;
@@ -51,8 +52,26 @@ impl MigratorTrait for Migrator {
             Box::new(m0047_tunnel_templates::M0047TunnelTemplates),
             Box::new(m0048_retired_billing::M0048RetiredBilling),
             Box::new(m0049_agent_control::M0049AgentControl),
+            Box::new(m0050_alert_outbox::M0050AlertOutbox),
         ]
     }
+}
+
+/// The exact predecessor for the v0.2.1 additive alert outbox migration.
+pub struct MigratorV020;
+
+impl MigratorTrait for MigratorV020 {
+    fn migrations() -> Vec<Box<dyn MigrationTrait>> {
+        Migrator::migrations()
+            .into_iter()
+            .take_while(|migration| migration.name() != "m0050_alert_outbox")
+            .collect()
+    }
+}
+
+#[must_use]
+pub fn community_schema() -> Schema {
+    Schema::new(Migrator).with_predecessor(MigratorV020)
 }
 
 /// Connect to a database, applying the SQLite pragmas (`journal_mode=WAL`,
@@ -82,8 +101,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use uuid::Uuid;
 
-    const CORE_TABLES: [&str; 39] = [
+    const CORE_TABLES: [&str; 40] = [
         "agent_control",
+        "alert_outbox",
         "workspace",
         "user",
         "workspace_member",
@@ -252,7 +272,7 @@ mod tests {
         assert_eq!(applied_again.len(), applied.len());
         assert_eq!(
             applied_again.last().map(sea_orm_migration::Migration::name),
-            Some("m0049_agent_control"),
+            Some("m0050_alert_outbox"),
         );
 
         db.close().await.expect("close db");

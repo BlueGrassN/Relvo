@@ -643,6 +643,7 @@ async fn supervisor_wss_seeded_boot_dials_and_authenticates() {
         max_offline_secs: None,
         websockets: relvo_agent::config::WebSockets::default(),
         source_audit: None,
+        tunnel_max_connections: relvo_core::tunnel_server::DEFAULT_MAX_CONCURRENT_CONNECTIONS,
         tunnel_listens: Vec::new(),
         agent_version: Some("crl-seed-test".into()),
     };

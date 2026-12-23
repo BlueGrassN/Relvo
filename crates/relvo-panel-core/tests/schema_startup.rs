@@ -386,3 +386,61 @@ async fn reaudit_postgres_rejects_one_character_control_host() {
         std::panic::resume_unwind(error);
     }
 }
+
+#[tokio::test]
+async fn exact_v020_predecessor_is_verified_then_upgraded_additively() {
+    use relvo_panel_core::migration::{MigratorV020, community_schema};
+    let db = sqlite().await;
+    MigratorV020::up(&db, None).await.unwrap();
+    db.execute_unprepared(
+        "INSERT INTO agent_control (id, host, port) VALUES (1, 'example.org', 443)",
+    )
+    .await
+    .unwrap();
+    let old = stored(&db).await;
+    let schema = community_schema();
+    let migrations = schema.verify_compatible(&db).await.unwrap();
+    assert_eq!(
+        migrations.last().map(String::as_str),
+        Some("m0049_agent_control")
+    );
+    assert_eq!(stored(&db).await, old);
+    schema.open(&db).await.unwrap();
+    let upgraded = stored(&db).await;
+    assert_eq!(upgraded.history.len(), old.history.len() + 1);
+    assert!(
+        upgraded
+            .objects
+            .iter()
+            .any(|(name, _)| name == "alert_outbox")
+    );
+    let host: String = db
+        .query_one_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT host FROM agent_control WHERE id = 1",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get_by_index(0)
+        .unwrap();
+    assert_eq!(host, "example.org");
+    schema.open(&db).await.unwrap();
+    assert_eq!(stored(&db).await, upgraded);
+    schema.verify(&db).await.unwrap();
+}
+
+#[tokio::test]
+async fn predecessor_upgrade_rejects_corrupted_v020_schema_without_writes() {
+    use relvo_panel_core::migration::{MigratorV020, community_schema};
+    let db = sqlite().await;
+    MigratorV020::up(&db, None).await.unwrap();
+    db.execute_unprepared("DROP INDEX ix_quota_grant_workspace_id")
+        .await
+        .unwrap();
+    let before = stored(&db).await;
+    let schema = community_schema();
+    assert!(schema.verify_compatible(&db).await.is_err());
+    assert!(schema.open(&db).await.is_err());
+    assert_eq!(stored(&db).await, before);
+}

@@ -51,6 +51,7 @@ fn test_config(state_dir: PathBuf, max_offline_secs: Option<u64>) -> AgentConfig
         max_offline_secs,
         websockets: relvo_agent::config::WebSockets::default(),
         source_audit: None,
+        tunnel_max_connections: relvo_core::tunnel_server::DEFAULT_MAX_CONCURRENT_CONNECTIONS,
         tunnel_listens: Vec::new(),
         agent_version: None,
     }

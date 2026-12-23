@@ -238,6 +238,29 @@ fn listeners_are_optional_and_invalid_settings_fail_closed() {
     }
 }
 
+#[test]
+fn tunnel_concurrency_is_operator_configurable_and_bounded() {
+    let base = "[identity]\nstate_dir='state'\n";
+    assert_eq!(
+        AgentConfig::from_toml_str(base)
+            .unwrap()
+            .tunnel_max_connections,
+        relvo_core::tunnel_server::DEFAULT_MAX_CONCURRENT_CONNECTIONS
+    );
+    for limit in [1, 512, relvo_agent::config::MAX_TUNNEL_CONNECTIONS] {
+        let config =
+            AgentConfig::from_toml_str(&format!("tunnel_max_connections={limit}\n{base}")).unwrap();
+        assert_eq!(config.tunnel_max_connections, limit);
+    }
+    for bad in ["0", "-1", "16385", "99999999", "'512'"] {
+        assert!(
+            AgentConfig::from_toml_str(&format!("tunnel_max_connections={bad}\n{base}")).is_err()
+        );
+    }
+    let two = "[[tunnel_listens]]\nscheme='tls'\nlisten_addr='127.0.0.1:443'\n[[tunnel_listens]]\nscheme='wss'\nlisten_addr='127.0.0.1:444'\n";
+    assert!(AgentConfig::from_toml_str(&format!("tunnel_max_connections=1\n{base}{two}")).is_err());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires scripts/test-loopback-netns.sh agent-memory"]

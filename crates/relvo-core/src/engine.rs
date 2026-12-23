@@ -242,6 +242,9 @@ pub struct RuleManager {
     pub(crate) listeners: BTreeMap<ListenerKey, PortDispatcher>,
     owners: HashMap<ListenerKey, Uuid>,
     retiring: BTreeMap<ListenerKey, Retiring>,
+    // Verified ingress rules blocked by a departing UDP reservation. Only
+    // request a fresh signed view after the conflicting dispatchers exit.
+    deferred_udp_rebinds: HashMap<Uuid, Vec<ListenerKey>>,
     pub(crate) root: CancellationToken,
     pub(crate) tasks: TaskTracker,
     route_matcher: Option<Arc<dyn RouteMatcher>>,
@@ -295,6 +298,7 @@ impl RuleManager {
             listeners: BTreeMap::new(),
             owners: HashMap::new(),
             retiring: BTreeMap::new(),
+            deferred_udp_rebinds: HashMap::new(),
             root: CancellationToken::new(),
             tasks: TaskTracker::new(),
             route_matcher: None,

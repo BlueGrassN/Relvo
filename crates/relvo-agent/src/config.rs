@@ -39,6 +39,13 @@ pub const MAX_ENDPOINTS: usize = relvo_proto::MAX_CONTROL_ENDPOINTS;
 /// Upper bound on the enroll token file read by callers via this crate.
 pub const MAX_TOKEN_BYTES: u64 = 8 * 1024;
 
+/// Operator override bounds the shared inbound tunnel semaphore.
+pub const MAX_TUNNEL_CONNECTIONS: usize = 16_384;
+
+const fn default_tunnel_max_connections() -> usize {
+    relvo_core::tunnel_server::DEFAULT_MAX_CONCURRENT_CONNECTIONS
+}
+
 /// Redacted configuration failure: carries a static field name (or a
 /// coarse classification) only — never file contents, URLs, or
 /// credentials — mirroring `relvo-cli`'s `TrustError` pattern.
@@ -236,6 +243,9 @@ pub struct AgentConfig {
     /// Explicit operator-owned mTLS sockets; empty preserves direct-only installations.
     #[serde(default)]
     pub tunnel_listens: Vec<TunnelListenConfig>,
+    /// Shared cap on tunnel handshakes and active handlers across all listeners.
+    #[serde(default = "default_tunnel_max_connections")]
+    pub tunnel_max_connections: usize,
     #[serde(default)]
     pub websockets: WebSockets,
     /// No recording or local reader unless explicitly configured by the operator.
@@ -273,6 +283,11 @@ impl AgentConfig {
     /// Fail-closed validation of every field.
     pub fn validate(&self) -> Result<(), ConfigError> {
         tunnel::validate(&self.tunnel_listens)?;
+        if !(1..=MAX_TUNNEL_CONNECTIONS).contains(&self.tunnel_max_connections)
+            || self.tunnel_max_connections < self.tunnel_listens.len()
+        {
+            return Err(ConfigError::InvalidField("tunnel_max_connections"));
+        }
         self.websockets.validate(&self.tunnel_listens)?;
         if let Some(audit) = &self.source_audit {
             audit.validate()?;
