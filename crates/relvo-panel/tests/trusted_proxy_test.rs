@@ -97,7 +97,7 @@ async fn trusted_proxy_does_not_share_login_budget_and_untrusted_peer_cannot_spo
 #[test]
 fn forwarding_allowlist_is_optional_and_external_only() {
     use relvo_panel::config::Config;
-    assert!(Config::default().trusted_proxy_ips.is_empty());
+    assert_eq!(Config::default().trusted_proxy_ips, [] as [std::net::IpAddr; 0]);
     assert!(Config::from_toml("trusted_proxy_ips=['127.0.0.1']").is_err());
     let prefix = "tls_termination='external'\npanel_domain='panel.example.test'\n";
     for bad in [
