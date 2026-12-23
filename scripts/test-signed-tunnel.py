@@ -126,7 +126,7 @@ class Fixture:
         nid = data["id"]
         issued = self.api.call("POST", f"/nodes/{nid}/enroll-token", {}, 201)
         token = issued["token"]
-        if self.options.embedded_agents is not None and name == "ingress":
+        if getattr(self.options, "embedded_agents", None) is not None and name == "ingress":
             for arch in ("amd64", "arm64"):
                 artifact = f"relvo-agent-linux-{arch}"
                 for filename in (artifact, artifact + ".sha256"):
