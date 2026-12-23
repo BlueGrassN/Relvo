@@ -17,6 +17,8 @@ on:
       - "deploy/install.sh"
       - "scripts/release-preflight.py"
       - "scripts/test-native-unified.py"
+      - "scripts/test-signed-tunnel.py"
+      - "scripts/signed_tunnel_fixture/**"
 
 permissions:
   contents: read

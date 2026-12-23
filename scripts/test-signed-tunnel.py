@@ -400,7 +400,14 @@ def main():
             raise SystemExit("requires unshare to isolate its network")
         parent = os.open("/proc/self/ns/net", os.O_RDONLY)
         try:
-            sys.exit(subprocess.call(["unshare", "--user", "--map-root-user", "--net", "--", sys.executable, "-B",
+            # A privileged CI fallback must not enter another user namespace:
+            # mapped root loses DAC access to a runner-owned private checkout.
+            # Isolate the network in both cases; the child verifies the parent
+            # namespace descriptor and requires an isolated lo-only stack.
+            namespace = ["unshare", "--net"] if os.geteuid() == 0 else [
+                "unshare", "--user", "--map-root-user", "--net",
+            ]
+            sys.exit(subprocess.call([*namespace, "--", sys.executable, "-B",
                                       str(Path(__file__).resolve()), *sys.argv[1:], "--parent-netns-fd",
                                       str(parent)], pass_fds=(parent,)))
         finally:
