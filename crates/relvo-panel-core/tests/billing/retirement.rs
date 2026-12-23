@@ -553,12 +553,25 @@ async fn wal_delivery_and_sample_have_independent_deadlines_and_expire_safely() 
     assert_eq!(counted(&f.db, f.node).await, 16);
 }
 
+/// Roll back through the retired-billing migration, regardless of later
+/// additive migrations (for example, the operator alert outbox).
+async fn retired_billing_rollback_count(db: &DatabaseConnection) -> u32 {
+    let applied = Migrator::get_applied_migrations(db).await.unwrap();
+    let index = applied
+        .iter()
+        .position(|migration| migration.name() == "m0048_retired_billing")
+        .expect("retired billing migration applied");
+    u32::try_from(applied.len() - index).unwrap()
+}
+
 #[tokio::test]
 async fn downgrade_preserves_in_flight_ownership_then_refuses_nonempty_audits() {
     let f = fixture().await;
     let schema = sea_orm_migration::SchemaManager::new(&f.db);
-    // Roll back both the Agent setting and the billing schema under test.
-    Migrator::down(&f.db, Some(2)).await.unwrap();
+    // Roll back the billing schema under test and any later migrations.
+    Migrator::down(&f.db, Some(retired_billing_rollback_count(&f.db).await))
+        .await
+        .unwrap();
     assert!(!schema.has_table("retired_route").await.unwrap());
     assert!(!schema.has_table("late_traffic_delta").await.unwrap());
     Migrator::up(&f.db, Some(1)).await.unwrap();
