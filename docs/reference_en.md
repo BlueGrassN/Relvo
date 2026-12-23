@@ -54,15 +54,16 @@ In the admin view, super administrators can choose a node under **Network interf
 
 ### 3.1 Download and verify
 
-Download the [installer](https://relvo.boot.im/install.sh) from the official website. Get the panel archive for the host CPU and the matching `SHA256SUMS.txt` from the [latest stable Relvo release](https://github.com/BlueGrassN/Relvo/releases/latest). Both panel archives include Agents for both architectures. The installer compares each selected archive with its SHA-256 entry.
+Download the [installer](https://relvo.boot.im/install.sh) and the matching unified archive and `SHA256SUMS.txt` from the [latest stable Relvo release](https://github.com/BlueGrassN/Relvo/releases/latest).
 
-| Binary | Purpose | Tarball |
+| Host architecture | Archive | Extracted file |
 | :--- | :--- | :--- |
-| `relvo-panel` | Panel and bundled amd64 and arm64 Agents | `relvo-panel-linux-<arch>.tar.gz` |
-| `relvo-agent` | Separately distributed node executable | `relvo-agent-linux-<arch>.tar.gz` |
-| `relvo` | Standalone CLI data plane (single-host forwarding) | `relvo-linux-<arch>.tar.gz` |
+| AMD64 | `relvo-linux-amd64.tar.gz` | `relvo` |
+| ARM64 | `relvo-linux-arm64.tar.gz` | `relvo` |
 
-To check all six archives, run the following in the download directory. Stop if any check fails.
+Each archive contains a single executable with the standalone CLI, Panel and Agent entry points, plus both native Agent architectures for authenticated node downloads. Use `./relvo --help`, `./relvo panel --help`, or `./relvo agent --help`. The installer preserves existing service/configuration paths and the independent signed Agent upgrade format, and supports legacy split releases.
+
+To check both archives, run the following in the download directory. Stop if any check fails.
 
 ```bash
 sha256sum -c SHA256SUMS.txt

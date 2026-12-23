@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-only"
@@ -39,6 +39,7 @@ relvo-diag = { path = "crates/relvo-diag" }
 relvo-agent = { path = "crates/relvo-agent" }
 relvo-schema = { path = "crates/relvo-schema" }
 relvo-panel-core = { path = "crates/relvo-panel-core" }
+relvo-panel = { path = "crates/relvo-panel" }
 
 # Async & core runtime
 tokio = { version = "1.54.1", features = ["full"] }

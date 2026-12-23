@@ -5,7 +5,6 @@ import argparse
 import contextlib
 import gzip
 import hashlib
-import io
 import os
 import re
 import shutil
@@ -28,6 +27,9 @@ ARCHIVES = {
     for arch in MACHINE
     for binary in BINARIES
 }
+PUBLIC_ARCHIVES = {f"relvo-linux-{arch}.tar.gz": ("relvo", arch) for arch in MACHINE}
+BUNDLE_MAGIC = b"RVPKG02\0"
+BUNDLE_FOOTER = struct.Struct("<8sQQ32s32s")
 MANIFEST = "SHA256SUMS.txt"
 MAX_BINARY = 256 * 1024 * 1024
 MAX_ARCHIVE = MAX_BINARY
@@ -143,11 +145,11 @@ def collect(amd64_dir, arm64_dir, out):
             verify_archive(staged, binary, arch)
 
 
-def verify_archive(path, binary, arch, *, agents=None, pin=None):
+def verify_archive(path, binary, arch, *, carrier=False, pin=None):
     """Validate the exact USTAR layout and return the first executable's SHA-256.
 
-    Jobs compile the two architectures independently. Only the final panel
-    archives include the cache, bound to both standalone Agent digests.
+    Raw internal build archives contain a single native executable. A final
+    public carrier additionally contains both verified native Agent byte ranges.
     """
     regular(path, MAX_ARCHIVE)
     try:
@@ -160,31 +162,24 @@ def verify_archive(path, binary, arch, *, agents=None, pin=None):
                 raise ReleaseError(f"{path.name} must contain a single regular {binary} binary")
             validate_native(f, member.size, arch, path.name, tarfile.BLOCKSIZE)
 
+            if not carrier and member.size >= BUNDLE_FOOTER.size:
+                f.seek(tarfile.BLOCKSIZE + member.size - BUNDLE_FOOTER.size)
+                if f.read(len(BUNDLE_MAGIC)) == BUNDLE_MAGIC:
+                    raise ReleaseError("raw build executable already contains an Agent bundle")
+            agent_digests = verify_carrier(f, member.size, arch, pin) if carrier else None
             f.seek(tarfile.BLOCKSIZE)
-            digest = payload_digest(f, member.size, pin=pin)
-            for target, expected in (agents or {}).items():
-                name = f"packages/relvo-agent-linux-{target}"
-                raw = f.read(tarfile.BLOCKSIZE)
-                item = tarfile.TarInfo.frombuf(raw, "utf-8", "strict")
-                if (not 0 < item.size <= MAX_BINARY or
-                        raw != cache_header(name, item.size).tobuf(tarfile.USTAR_FORMAT)
-                        or payload_digest(f, item.size) != expected):
-                    raise ReleaseError(f"invalid bundled Agent for {target}")
-                sidecar = (expected + "\n").encode("ascii")
-                if (f.read(512) != cache_header(name + ".sha256", len(sidecar)).tobuf(tarfile.USTAR_FORMAT)
-                        or f.read(512) != sidecar.ljust(512, b"\0")):
-                    raise ReleaseError(f"invalid bundled Agent digest for {target}")
+            digest = payload_digest(f, member.size, pin=None if carrier else pin)
             tail = f.read(2 * tarfile.RECORDSIZE + 1)
             if (len(tail) < 2 * tarfile.BLOCKSIZE or any(tail)
                     or len(tail) > 2 * tarfile.RECORDSIZE
                     or len(tail) % tarfile.BLOCKSIZE != 0):
                 raise ReleaseError(f"{path.name} has extra archive entries or invalid padding")
-            return digest
-    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error):
+            return (digest, agent_digests) if carrier else digest
+    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error, struct.error):
         raise ReleaseError(f"cannot validate release archive {path.name}") from None
 
 
-def payload_digest(stream, size, *, pin=None):
+def region_digest(stream, size, *, pin=None):
     digest = hashlib.sha256()
     overlap = b""
     remaining = size
@@ -201,40 +196,84 @@ def payload_digest(stream, size, *, pin=None):
                 overlap = chunk[1 - len(pin):]
     if pin:
         raise ReleaseError("release verification key missing from the primary executable")
-    pad = -size % tarfile.BLOCKSIZE
-    if stream.read(pad) != bytes(pad):
-        raise ReleaseError("invalid archive payload padding")
     return digest.hexdigest()
 
 
-def cache_header(name, size):
-    info = tarfile.TarInfo(name)
-    info.size, info.mode = size, 0o644
-    return info
+def payload_digest(stream, size, *, pin=None):
+    digest = region_digest(stream, size, pin=pin)
+    pad = -size % tarfile.BLOCKSIZE
+    if stream.read(pad) != bytes(pad):
+        raise ReleaseError("invalid archive payload padding")
+    return digest
 
 
-def bundle_panels(stage):
-    # First validate the complete per-architecture input set. Only stream
-    # validated, fixed-name members from the private staging
-    # directory. No execution or extraction of archive paths.
-    digests = {name: verify_archive(stage / name, binary, arch)
+def verify_carrier(f, size, arch, pin):
+    start = tarfile.BLOCKSIZE
+    if size < BUNDLE_FOOTER.size + 3 * 64:
+        raise ReleaseError("missing embedded Agent set")
+    f.seek(start + size - BUNDLE_FOOTER.size)
+    magic, amd_len, arm_len, amd_digest, arm_digest = BUNDLE_FOOTER.unpack(f.read(BUNDLE_FOOTER.size))
+    host_len = size - BUNDLE_FOOTER.size - amd_len - arm_len
+    if magic != BUNDLE_MAGIC or min(host_len, amd_len, arm_len) < 64:
+        raise ReleaseError("invalid embedded Agent footer or lengths")
+    f.seek(start)
+    validate_native(f, host_len, arch, "unified host", start)
+    f.seek(start)
+    region_digest(f, host_len, pin=pin)
+    agents = {}
+    offset = start + host_len
+    for target, length, expected in zip(MACHINE, (amd_len, arm_len), (amd_digest, arm_digest), strict=True):
+        f.seek(offset)
+        validate_native(f, length, target, "embedded Agent", offset)
+        f.seek(offset)
+        digest = region_digest(f, length, pin=pin)
+        if digest != expected.hex():
+            raise ReleaseError(f"invalid bundled Agent digest for {target}")
+        agents[target] = digest
+        offset += length
+    return agents
+
+
+def append_carriers(source, stage):
+    # Verify every internal architecture build before repackaging. Keep the
+    # six inputs private and copy only the two public carriers to the output.
+    digests = {name: verify_archive(source / name, binary, arch)
                for name, (binary, arch) in ARCHIVES.items()}
+    agent_paths = [source / f"relvo-agent-linux-{arch}.tar.gz" for arch in MACHINE]
+    agent_sizes = []
+    for path in agent_paths:
+        with gzip.open(path, "rb") as stream:
+            agent_sizes.append(tarfile.TarInfo.frombuf(stream.read(512), "utf-8", "strict").size)
+    footer = BUNDLE_FOOTER.pack(BUNDLE_MAGIC, *agent_sizes,
+                               *(bytes.fromhex(digests[path.name]) for path in agent_paths))
     for arch in MACHINE:
-        panel = stage / f"relvo-panel-linux-{arch}.tar.gz"
-        output = panel.with_suffix(".bundled")
-        with output.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0) as gz, \
-                tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar:
-            with gzip.open(panel, "rb") as src:
-                tar.addfile(tarfile.TarInfo.frombuf(src.read(512), "utf-8", "strict"), src)
-            for target in MACHINE:
-                name = f"relvo-agent-linux-{target}"
-                archive = name + ".tar.gz"
-                with gzip.open(stage / archive, "rb") as src:
-                    member = tarfile.TarInfo.frombuf(src.read(512), "utf-8", "strict")
-                    tar.addfile(cache_header("packages/" + name, member.size), src)
-                sidecar = (digests[archive] + "\n").encode("ascii")
-                tar.addfile(cache_header(f"packages/{name}.sha256", len(sidecar)), io.BytesIO(sidecar))
-        output.replace(panel)
+        name = f"relvo-linux-{arch}.tar.gz"
+        with gzip.open(source / name, "rb") as host, tempfile.TemporaryFile() as carrier:
+            member = tarfile.TarInfo.frombuf(host.read(512), "utf-8", "strict")
+            total = member.size + sum(agent_sizes) + len(footer)
+            if total > MAX_BINARY:
+                raise ReleaseError("unified carrier exceeds size limit")
+            copy_region(host, carrier, member.size)
+            for path, length in zip(agent_paths, agent_sizes, strict=True):
+                with gzip.open(path, "rb") as agent:
+                    agent.seek(512)
+                    copy_region(agent, carrier, length)
+            carrier.write(footer)
+            carrier.seek(0)
+            member.size = total
+            with (stage / name).open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0) as gz, \
+                    tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+                tar.addfile(member, carrier)
+        verify_archive(stage / name, "relvo", arch, carrier=True)
+
+
+def copy_region(src, dst, length):
+    while length:
+        chunk = src.read(min(length, 128 * 1024))
+        if not chunk:
+            raise ReleaseError("truncated release payload")
+        dst.write(chunk)
+        length -= len(chunk)
 
 
 def require_exact(directory, wanted):
@@ -248,15 +287,14 @@ def require_exact(directory, wanted):
 
 def expected_manifest(archive_dir, *, inspect, pin=None):
     lines = []
-    agents = {arch: verify_archive(archive_dir / f"relvo-agent-linux-{arch}.tar.gz", "relvo-agent", arch, pin=pin)
-              for arch in MACHINE} if inspect else {}
-    for archive, (binary, arch) in sorted(ARCHIVES.items()):
+    reference = None
+    for archive, (binary, arch) in sorted(PUBLIC_ARCHIVES.items()):
         path = archive_dir / archive
         if inspect:
-            if binary == "relvo-panel":
-                verify_archive(path, binary, arch, agents=agents, pin=pin)
-            elif binary != "relvo-agent":
-                verify_archive(path, binary, arch)
+            _, agents = verify_archive(path, binary, arch, carrier=True, pin=pin)
+            if reference is not None and agents != reference:
+                raise ReleaseError("embedded Agent sets do not match across architectures")
+            reference = agents
         else:
             regular(path, MAX_ARCHIVE)
         with path.open("rb") as f:
@@ -266,10 +304,10 @@ def expected_manifest(archive_dir, *, inspect, pin=None):
 
 
 def verify(release, *, pin=None):
-    require_exact(release, {*ARCHIVES, MANIFEST})
+    require_exact(release, {*PUBLIC_ARCHIVES, MANIFEST})
     regular(release / MANIFEST, 8192)
     if (release / MANIFEST).read_bytes() != expected_manifest(release, inspect=True, pin=pin):
-        raise ReleaseError("manifest does not match the exact six release archives")
+        raise ReleaseError("manifest does not match the exact two unified release archives")
 
 
 def verify_release_record(release, output):
@@ -298,10 +336,7 @@ def verify_release_record(release, output):
 def prepare(source, out):
     require_exact(source, set(ARCHIVES))
     with new_directory(out) as stage:
-        for archive in ARCHIVES:
-            regular(source / archive, MAX_ARCHIVE)
-            shutil.copyfile(source / archive, stage / archive)
-        bundle_panels(stage)
+        append_carriers(source, stage)
         (stage / MANIFEST).write_bytes(expected_manifest(stage, inspect=False))
         # Repeat the standalone check, including both embedded Agent copies,
         # before publishing the directory under its final name.
@@ -324,7 +359,7 @@ def options():
     merge.add_argument("--arm64-dir", required=True, type=Path, help="directory containing only the three arm64 archives")
     merge.add_argument("--out-dir", required=True, type=Path,
                        help="fresh path in an existing directory; use a single writer for this output")
-    prep = commands.add_parser("prepare", help="bundle both Agents and generate the SHA256SUMS.txt manifest")
+    prep = commands.add_parser("prepare", help="construct two single-file carriers and generate SHA256SUMS.txt")
     prep.add_argument("--archives-dir", required=True, type=Path)
     prep.add_argument("--out-dir", required=True, type=Path)
     check = commands.add_parser("verify", help="check the complete release layout, binaries and SHA-256 digests")

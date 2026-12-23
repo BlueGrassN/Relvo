@@ -21,7 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if args.next().is_some() {
         return Err("expected one release directory".into());
     }
-    for binary in ["relvo-agent", "relvo-panel"] {
+    for binary in ["relvo", "relvo-agent", "relvo-panel"] {
         let data = fs::read(dir.join(binary))?;
         if !data.windows(key.len()).any(|chunk| chunk == key.as_bytes()) {
             return Err(format!("{binary} is missing the release verification key").into());

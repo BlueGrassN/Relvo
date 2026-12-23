@@ -130,6 +130,16 @@ pub async fn binary_handler(
         }
         return binary_response(&name, bytes);
     }
+    // A configured upstream pin remains authoritative; the embedded bytes
+    // are a fallback for fresh installs and direct single-file Panel runs.
+    if let Ok(Some(bytes)) = crate::embedded_agents::artifact(&name)
+        && pkg
+            .upstream_pins
+            .get(&name)
+            .is_none_or(|pin| sha256_hex(&bytes).eq_ignore_ascii_case(pin))
+    {
+        return binary_response(&name, bytes);
+    }
     if let Some(bytes) = fetch_upstream(&pkg, &name).await {
         return binary_response(&name, bytes);
     }

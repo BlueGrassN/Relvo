@@ -5,6 +5,20 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - ".github/workflows/release.yml"
+      - "crates/relvo-cli/**"
+      - "crates/relvo-panel/src/entry.rs"
+      - "crates/relvo-panel/src/embedded_agents.rs"
+      - "crates/relvo-panel/src/pkg_cache.rs"
+      - "crates/relvo-agent/src/entry.rs"
+      - "deploy/install.sh"
+      - "scripts/release-preflight.py"
+      - "scripts/test-native-unified.py"
+      - "scripts/test-signed-tunnel.py"
+      - "scripts/signed_tunnel_fixture/**"
 
 permissions:
   contents: read
@@ -136,12 +150,10 @@ jobs:
           name: binaries-${{ matrix.arch }}
           path: dist-artifacts/*.tar.gz
 
-  publish-release:
-    name: Verify release and publish tags
+  prepare-release:
+    name: Verify unified release archives
     needs: [build-linux-musl]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -154,7 +166,7 @@ jobs:
         with:
           name: binaries-arm64
           path: release-inputs
-      - name: Assemble the release and verify all six archives
+      - name: Assemble the release and verify both single-file archives
         env:
           RELVO_RELEASE_PUBKEY: ${{ vars.RELVO_RELEASE_PUBKEY }}
         run: |
@@ -177,16 +189,63 @@ jobs:
             release-files/SHA256SUMS.txt
             deploy/install.sh
           if-no-files-found: error
-      - name: Combine release notes with the verified checksums
-        if: startsWith(github.ref, 'refs/tags/v')
+  native-release-smoke:
+    name: Native release execution (${{ matrix.arch }})
+    needs: [prepare-release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: relvo-release
+          path: verified-release
+      - name: Execute actual single-file release and embedded Agent
+        run: python3 -B scripts/test-native-unified.py --release-dir verified-release/release-files
+      - name: Verify authorized download, enrollment and signed forwarding in isolated network
         run: |
-          { cat "docs/releases/$GITHUB_REF_NAME.md"; echo; cat release-summary.md; } > release-body.md
+          if unshare --user --map-root-user --net true; then
+            python3 -B scripts/test-native-unified.py --release-dir verified-release/release-files --signed-flow
+          else
+            sudo -n python3 -B scripts/test-native-unified.py --release-dir verified-release/release-files --signed-flow
+          fi
+
+  publish-release:
+    name: Publish verified tag
+    needs: [prepare-release, native-release-smoke]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: relvo-release
+          path: verified-release
+      - name: Reverify the downloaded release before publication
+        run: |
+          python3 scripts/release-preflight.py verify --release-dir verified-release/release-files
+          cmp deploy/install.sh verified-release/deploy/install.sh
+      - name: Combine release notes with the verified checksums
+        run: |
+          { cat "docs/releases/$GITHUB_REF_NAME.md"; echo; cat verified-release/release-summary.md; } > release-body.md
       - uses: softprops/action-gh-release@v3.0.5
-        if: startsWith(github.ref, 'refs/tags/v')
         with:
           body_path: release-body.md
           files: |
-            deploy/install.sh
-            release-files/*.tar.gz
-            release-files/SHA256SUMS.txt
+            verified-release/deploy/install.sh
+            verified-release/release-files/*.tar.gz
+            verified-release/release-files/SHA256SUMS.txt
           generate_release_notes: true

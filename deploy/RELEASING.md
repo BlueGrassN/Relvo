@@ -14,7 +14,7 @@ To verify just the panel on the current host without installing it, run this fro
 sh deploy/install.sh --component panel --offline /path/to/archives --verify-only
 ```
 
-For an HTTPS mirror, replace `--offline /path/to/archives` with `--mirror https://mirror.example/releases`. To verify the complete release, download all six archives and the manifest into a dedicated directory. From the source directory run the following checks.
+For an HTTPS mirror, replace `--offline /path/to/archives` with `--mirror https://mirror.example/releases`. To verify the complete release, download both unified archives and the manifest into a dedicated directory. From the source directory run the following checks.
 
 ```sh
 python3 -B scripts/release-preflight.py verify --release-dir /path/to/archives
@@ -38,7 +38,7 @@ done
 
 The release publisher signs a task for the raw Agent executable, including its digest, size, platform, version, download URL and validity window. The local administrator can authorize a single pending task with `relvo-agent service authorize-upgrade --config <file> --task <task.pb>` or install a verified local candidate with `relvo-agent service upgrade --config <file> --task <task.pb> --package <binary>`. Use absolute paths and the installed service executable. Task verification is separate from the archive checks above.
 
-The release notes include the source commit and SHA-256 digests for both lockfiles, the installer, the manifest, the six archives and the raw public key. To reproduce that record from the same clean checkout, set `RELVO_RELEASE_PUBKEY` as above and write the report outside the archive directory.
+The release notes include the source commit and SHA-256 digests for both lockfiles, the installer, the manifest, the two unified archives and the raw public key. To reproduce that record from the same clean checkout, set `RELVO_RELEASE_PUBKEY` as above and write the report outside the archive directory.
 
 ```sh
 RELEASE_REVISION="$(git rev-parse --verify HEAD)" python3 -B scripts/release-preflight.py verify \
@@ -65,7 +65,7 @@ echo "$work/release"
 
 The build records the commit, lockfiles, installer, web assets and six Linux executables. The packaging step rechecks these inputs and prepares a new output directory. If approval and packaging happen separately, supply the commit and report digest recorded at approval time.
 
-- `archives/` contains the six final archives for `relvo`, `relvo-agent` and `relvo-panel` on amd64 and arm64, with `SHA256SUMS.txt`.
+- `archives/` contains the two final archives `relvo-linux-amd64.tar.gz` and `relvo-linux-arm64.tar.gz`, each extracting only `relvo`, with `SHA256SUMS.txt`. Each native host carries both signed-upgrade-compatible standalone Agents internally.
 - `deploy/install.sh` is the verified copy of the installer.
 - `verification.json` records the build inputs and the checks performed on the archives.
 

@@ -305,7 +305,7 @@ def package(revision, report_sha256, out):
         (ready / "verification.json").write_text(json.dumps(expected, indent=2, sort_keys=True) + "\n")
         require(not out.exists() and not out.is_symlink(), "output path changed while packaging")
         ready.rename(out)
-    print("Verified the SHA-256 manifest, all six archives and both offline installer branches.")
+    print("Verified the SHA-256 manifest, all two unified archives and both offline installer branches.")
 
 
 if __name__ == "__main__":

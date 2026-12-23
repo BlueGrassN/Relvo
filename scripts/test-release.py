@@ -98,7 +98,7 @@ def check_archives(args):
         run([*tool, "verify", "--release-dir", ready], env)
         for arch in TARGETS:
             FIXTURE["verify_installer"](ROOT / "deploy", ready, arch)
-        print("PASS six archives, checksums and both offline installer architecture branches", flush=True)
+        print("PASS two unified archives, checksums and both offline installer architecture branches", flush=True)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ This is a code-level acceptance fixture, not a test of release signing or deploy
 import argparse
 import concurrent.futures
 import contextlib
+import hashlib
+import http.client
 import json
 import os
 import secrets
@@ -39,6 +41,7 @@ def args():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--panel", type=Path, required=True)
     p.add_argument("--agent", type=Path, required=True)
+    p.add_argument("--embedded-agents", type=Path, help="verify authenticated built-in Agent downloads match this exported directory before enrollment")
     p.add_argument("--concurrent-group", action="store_true", help="also verify two concurrent ingress hosts in distinct local network namespaces")
     p.add_argument("--source-audit", action="store_true", help="only exercise local source recording and expiry")
     p.add_argument("--shared-sni", action="store_true", help="also exercise two direct SNI names on one listener")
@@ -123,6 +126,22 @@ class Fixture:
         nid = data["id"]
         issued = self.api.call("POST", f"/nodes/{nid}/enroll-token", {}, 201)
         token = issued["token"]
+        if getattr(self.options, "embedded_agents", None) is not None and name == "ingress":
+            for arch in ("amd64", "arm64"):
+                artifact = f"relvo-agent-linux-{arch}"
+                for filename in (artifact, artifact + ".sha256"):
+                    expected = (self.options.embedded_agents / filename).read_bytes()
+                    for allowed in (False, True):
+                        with contextlib.closing(http.client.HTTPSConnection(LO, self.panel_port, context=self.api.context, timeout=15)) as conn:
+                            conn.request("GET", "/install/" + filename, headers={"Authorization": "Bearer " + token} if allowed else {})
+                            reply = conn.getresponse()
+                            content = reply.read()
+                            assert reply.status == (200 if allowed else 404), f"embedded package HTTP {reply.status}"
+                            if allowed:
+                                assert content == expected, f"incorrect embedded bytes for {filename}"
+                expected_digest = (self.options.embedded_agents / (artifact + ".sha256")).read_text().strip()
+                assert hashlib.sha256((self.options.embedded_agents / artifact).read_bytes()).hexdigest() == expected_digest
+            emit("PASS unauthorized embedded downloads rejected; both authenticated Agent binaries and sidecars match")
         assert f"base='{self.api.origin}'" in issued["install_command"]
         assert token not in issued["install_command"]
         path = self.root / name
@@ -381,7 +400,14 @@ def main():
             raise SystemExit("requires unshare to isolate its network")
         parent = os.open("/proc/self/ns/net", os.O_RDONLY)
         try:
-            sys.exit(subprocess.call(["unshare", "--user", "--map-root-user", "--net", "--", sys.executable, "-B",
+            # A privileged CI fallback must not enter another user namespace:
+            # mapped root loses DAC access to a runner-owned private checkout.
+            # Isolate the network in both cases; the child verifies the parent
+            # namespace descriptor and requires an isolated lo-only stack.
+            namespace = ["unshare", "--net"] if os.geteuid() == 0 else [
+                "unshare", "--user", "--map-root-user", "--net",
+            ]
+            sys.exit(subprocess.call([*namespace, "--", sys.executable, "-B",
                                       str(Path(__file__).resolve()), *sys.argv[1:], "--parent-netns-fd",
                                       str(parent)], pass_fds=(parent,)))
         finally:
@@ -389,6 +415,8 @@ def main():
     configure_loopback(opts.parent_netns_fd)
     opts.isolated_netns = os.stat("/proc/self/ns/net").st_ino
     opts.panel, opts.agent = opts.panel.resolve(), opts.agent.resolve()
+    if opts.embedded_agents is not None:
+        opts.embedded_agents = opts.embedded_agents.resolve(strict=True)
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix="relvo-signed-tunnel-") as directory:
         fixture = Fixture(opts, Path(directory))
