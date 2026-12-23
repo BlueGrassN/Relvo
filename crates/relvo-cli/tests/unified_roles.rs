@@ -43,17 +43,18 @@ fn unified_roles_preserve_versions_help_and_exit_codes() {
     }
 }
 
+struct Cleanup(std::path::PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn legacy_installed_role_names_dispatch_without_extra_arguments() {
     let exe = Path::new(env!("CARGO_BIN_EXE_relvo"));
     let dir = std::env::temp_dir().join(format!("relvo-role-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
     let _cleanup = Cleanup(dir.clone());
     for role in ["relvo-agent", "relvo-panel"] {
         let alias = dir.join(role);
