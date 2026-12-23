@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 use anyhow::{Context, ensure};
 use relvo_panel_core::{
     backup::PENDING_MARKER_FILENAME,
-    migration::{Migrator, Schema},
+    migration::{Schema, community_schema},
 };
 
 use crate::{
@@ -87,7 +87,7 @@ pub async fn health_only(config: &Config) -> anyhow::Result<()> {
 
 pub async fn run(path: Option<&Path>) -> anyhow::Result<()> {
     let config = configuration(path)?;
-    let _assembled = prepare(&config, Schema::new(Migrator)).await?;
+    let _assembled = prepare(&config, community_schema()).await?;
     health_only(&config).await
 }
 

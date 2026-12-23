@@ -189,6 +189,11 @@ async fn run_inner(
     runtime_config.udp_workers = memory.udp_workers;
     runtime_config.automatic_udp_queues = memory.socket_buffer_bytes.is_none();
     runtime_config.max_offline_secs = agent_config.max_offline_secs;
+    runtime_config.tunnel_max_connections = agent_config.tunnel_max_connections;
+    info!(
+        tunnel_max_connections = runtime_config.tunnel_max_connections,
+        "configured node tunnel concurrency cap"
+    );
     runtime_config.source_audit =
         crate::source_audit::start(identity.node_id, agent_config.source_audit.as_ref())?;
     runtime_config.agent_version = agent_config.version().to_owned();

@@ -282,11 +282,20 @@ fn report_bind_results(
     for outcome in outcomes {
         let rule = ingresses.next_if(|rule| rule.tcp.rule_id == outcome.rule_id);
         if let Some(error) = failures.get(&outcome.rule_id) {
-            if error.kind() == io::ErrorKind::AddrInUse {
-                conflicts.insert(outcome.rule_id);
+            if manager.waiting_udp_rebind(outcome.rule_id) {
+                // The port still belongs to a retired local generation.
+                // Request a fresh signed replay after it closes; don't
+                // trigger a panel-side automatic port reassignment.
+                outcome.status = CompileStatus::Failed(
+                    "previous UDP listener is draining; bind will be retried".into(),
+                );
+            } else {
+                if error.kind() == io::ErrorKind::AddrInUse {
+                    conflicts.insert(outcome.rule_id);
+                }
+                outcome.status = CompileStatus::Failed(format!("engine apply: {error}"));
             }
             warn!(rule_id = %outcome.rule_id, %error, "engine rule not applied");
-            outcome.status = CompileStatus::Failed(format!("engine apply: {error}"));
             outcome.actual_listen_port = 0;
         } else if outcome.status == CompileStatus::Applied
             && outcome.actual_listen_port != 0

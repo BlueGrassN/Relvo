@@ -11,6 +11,20 @@
 - 一条已建立的直连 TCP 转发通常占用两个套接字。10 万条并发直连至少需要 20 万个套接字描述符。此外还要为监听器、按需租借的管道、日志和控制通道等预留空间。负载端和目标端另有开销。
 - 同一源地址到同一目标地址和端口的连接数受可用临时端口影响。还需核对系统文件表、套接字内存、进程内存预算和规则的连接配额。[来源地址计数表](../crates/relvo-core/src/guard/occupancy.rs)在单个准入域同时跟踪至多 65,536 个不同源 IP。同一 IP 可建立多条连接，受规则并发限制约束。
 
+## Agent 节点间隧道的并发上限
+
+默认每个 Agent 最多同时占用 256 个入站隧道处理槽位，所有 TLS、WSS 等隧道监听共享这一上限，并在规则更新或监听重建期间保留该预算。握手、活跃连接及等待入站的监听任务占用槽位；认证后停放的反向回连有独立的有界预算。达到上限时，新连接等待槽位，不会取消已建立的连接，但拨号方的握手超时仍然生效。直连业务、规则并发配额及 UDP Mux 内部会话上限是独立的限制。
+
+对于确实需要较多入站隧道连接且内存、CPU 和文件描述符足够的中继或出口节点，在实际 Agent 配置（通常为 `/etc/relvo/agent.toml`）的**顶层**（在 `[identity]` 等表之前）设置后重启该 Agent：
+
+```toml
+tunnel_max_connections = 512
+```
+
+配置范围为 1–16,384，且不得少于配置的隧道监听数。缺省仍为 256；不接受 0 表示无限制。启动日志 `configured node tunnel concurrency cap` 记录所选值；启用 `relvo_core::tunnel_server::diagnostic=debug` 日志后，`tunnel admission waiting for a concurrency slot` 表明准入正在等待槽位。监听空闲时也可能预留一个槽位，因此配置值略高于实际预期连接数，并留足握手和其他负载的余量。提升上限不等于提升线路带宽；应结合文件描述符、内存、CPU 和真实负载逐步提高。
+
+需要独立验证大于 256 条的隧道连接，请在 Linux 安装 Python、OpenSSL 和支持用户/网络命名空间的 `unshare`，构建 Panel 与 Agent 二进制，然后运行 `python3 scripts/test-tunnel-capacity.py --panel TARGET/debug/relvo-panel --agent TARGET/debug/relvo-agent`（将 `TARGET` 替换为 Cargo 的实际输出目录）。该测试在隔离回环网络中对 280 条同时存活的加密转发流进行两次独立挑战响应。
+
 ## 独立 CLI 的规则文件
 
 [规则加载器](../crates/relvo-cli/src/config.rs)按字节限制 UTF-8 TOML。标准档上限为 4 MiB（4,194,304 字节），低内存档为 1 MiB（1,048,576 字节）。达到上限仍可加载，超出一个字节即拒绝。读取最多探测上限外的一个字节。信任材料和 Agent 配置各自沿用原有上限。

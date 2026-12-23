@@ -1,6 +1,6 @@
 //! Bounded, one-shot AEAD envelopes.
 //!
-//! A backup accepts up to 64 MiB of plaintext, 64 KiB of metadata, and
+//! A backup accepts up to 256 MiB of plaintext, 64 KiB of metadata, and
 //! 1,024 bytes of passphrase. The complete `RVBK1` bundle adds 49 bytes,
 //! including its 16-byte authentication tag.
 //! CA key wrapping accepts up to 16 KiB of PKCS#8 material with the same
@@ -14,7 +14,7 @@ use std::ops::RangeInclusive;
 use argon2::Argon2;
 use chacha20poly1305::{
     ChaCha20Poly1305, KeyInit, Nonce,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInOut, Payload},
 };
 use ed25519_dalek::pkcs8::DecodePrivateKey;
 use zeroize::Zeroizing;
@@ -30,7 +30,8 @@ const TAG_LEN: usize = 16;
 const BACKUP_OVERHEAD: usize = BACKUP_MAGIC.len() + SALT_LEN + NONCE_LEN + TAG_LEN;
 const CA_BACKUP_OVERHEAD: usize = CA_BACKUP_MAGIC.len() + SALT_LEN + NONCE_LEN + TAG_LEN;
 const CA_KEY_OVERHEAD: usize = CA_KEY_MAGIC.len() + NONCE_LEN + TAG_LEN;
-const MAX_BACKUP_PLAINTEXT: usize = 64 * 1024 * 1024;
+/// Maximum plaintext accepted by all RVBK1 backup entry points.
+pub const MAX_BACKUP_PLAINTEXT: usize = 256 * 1024 * 1024;
 const MAX_CA_KEY: usize = 16 * 1024;
 const MAX_METADATA: usize = 64 * 1024;
 const MAX_PASSPHRASE: usize = 1024;
@@ -55,6 +56,43 @@ pub fn encrypt_backup(
         *BACKUP_MAGIC,
         MAX_BACKUP_PLAINTEXT,
     )
+}
+
+/// Seal a backup in place in the existing RVBK1 layout. Large SQLite
+/// snapshots need not coexist with a second, equally large ciphertext
+/// allocation. The caller can reserve `BACKUP_OVERHEAD` bytes beforehand.
+pub fn encrypt_backup_owned(
+    passphrase: &[u8],
+    metadata: &[u8],
+    plaintext: Vec<u8>,
+) -> Result<Vec<u8>, CryptoError> {
+    let mut buffer = Zeroizing::new(plaintext);
+    validate_lengths(
+        buffer.len(),
+        0..=MAX_BACKUP_PLAINTEXT,
+        metadata.len(),
+        Some(passphrase.len()),
+    )?;
+    let salt = random_bytes::<SALT_LEN>().map_err(|_| CryptoError::AeadFailed)?;
+    let key = backup_key(passphrase, &salt)?;
+    let nonce = Nonce::from(random_bytes::<NONCE_LEN>().map_err(|_| CryptoError::AeadFailed)?);
+    let header_len = BACKUP_OVERHEAD - TAG_LEN;
+    let len = buffer.len();
+    buffer
+        .try_reserve_exact(BACKUP_OVERHEAD)
+        .map_err(|_| CryptoError::AeadFailed)?;
+    buffer.resize(len + header_len, 0);
+    buffer.copy_within(..len, header_len);
+    let (header, payload) = buffer.split_at_mut(header_len);
+    header[..BACKUP_MAGIC.len()].copy_from_slice(BACKUP_MAGIC);
+    header[BACKUP_MAGIC.len()..BACKUP_MAGIC.len() + SALT_LEN].copy_from_slice(&salt);
+    header[BACKUP_MAGIC.len() + SALT_LEN..].copy_from_slice(nonce.as_ref());
+    let tag = ChaCha20Poly1305::new_from_slice(&*key)
+        .map_err(|_| CryptoError::AeadFailed)?
+        .encrypt_inout_detached(&nonce, &aad(header, metadata), payload.into())
+        .map_err(|_| CryptoError::AeadFailed)?;
+    buffer.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *buffer))
 }
 
 fn encrypt_backup_with_magic(
@@ -318,6 +356,24 @@ mod tests {
         assert!(validate_lengths(0, 0..=MAX_CA_KEY, 0, Some(0)).is_err());
         assert!(validate_lengths(0, 0..=MAX_CA_KEY, 0, Some(MIN_PASSPHRASE_LEN - 1)).is_err());
         assert!(validate_lengths(0, 0..=MAX_CA_KEY, 0, Some(MIN_PASSPHRASE_LEN)).is_ok());
+    }
+
+    #[test]
+    fn owned_backup_envelope_retains_v1_wire_compatibility() {
+        let passphrase = b"long backup passphrase";
+        let plaintext = b"secret data".repeat(4096);
+        let meta = b"existing metadata";
+        let owned = super::encrypt_backup_owned(passphrase, meta, plaintext.clone()).unwrap();
+        assert_eq!(owned.len(), plaintext.len() + BACKUP_OVERHEAD);
+        assert!(owned.starts_with(b"RVBK1"));
+        assert_eq!(
+            &*super::decrypt_backup(passphrase, meta, &owned).unwrap(),
+            &plaintext
+        );
+        assert!(super::decrypt_backup(passphrase, b"wrong metadata", &owned).is_err());
+        let mut tampered = owned;
+        *tampered.last_mut().unwrap() ^= 1;
+        assert!(super::decrypt_backup(passphrase, meta, &tampered).is_err());
     }
 
     #[test]

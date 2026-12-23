@@ -306,7 +306,7 @@ impl RuntimeConfig {
             early_flush_bytes: 500 * 1024 * 1024,
             tunnel_listens: Vec::new(),
             tunnel_idle_timeout: Some(Duration::from_secs(300)),
-            tunnel_max_connections: 256,
+            tunnel_max_connections: relvo_core::tunnel_server::DEFAULT_MAX_CONCURRENT_CONNECTIONS,
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             wal_config: crate::wal::WalConfig::default(),
             socket_buffer_bytes: None,

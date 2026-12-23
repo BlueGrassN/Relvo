@@ -36,6 +36,8 @@ pub mod webdav;
 use crate::error::ApiError;
 use crate::migration::Schema;
 pub use activate::{ActivationOutcome, activate_pending_restore};
+/// Plaintext cap handed to `RVBK1` (single source of truth in crypto).
+pub use relvo_crypto::aead::MAX_BACKUP_PLAINTEXT;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 pub use sqlite::prepare_activation;
@@ -47,8 +49,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use temporary::{TempFileGuard, sweep_stale_temps};
 use tokio::sync::Mutex as AsyncMutex;
-/// Plaintext cap handed to `RVBK1` (mirrors the crypto layer).
-pub const MAX_BACKUP_PLAINTEXT: usize = 64 * 1024 * 1024;
 /// Cleartext outer-metadata cap (also the crypto AAD cap).
 pub const MAX_METADATA_LEN: usize = 64 * 1024;
 /// Largest accepted backup file (plaintext + overhead + header).

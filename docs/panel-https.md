@@ -60,10 +60,14 @@ challenge_listen = "0.0.0.0:80"    # 可省略；默认使用 listen 的 IP、TC
   panel_domain = "panel.example.com"
   tls_termination = "external"
   listen = "127.0.0.1:8080"
+  trusted_proxy_ips = ["127.0.0.1"]
   secret_base_path = "/console"
   public_base_url = "https://panel.example.com/console"
   ```
   使用反向代理时必须写明 `tls_termination = "external"`。`public_base_url` 只指定公开地址。外部 URL 不接受不同主机、用户信息、查询串或绕行路径。后端 HTTP 不应对公网开放。两种已确认 HTTPS 的入口都强制给会话和 CSRF Cookie 加 `Secure`。
+
+  `trusted_proxy_ips` 默认为空，只有显式启用外部 TLS 后才可设置。填写代理实际发往后端的源 IP（只接受精确的 IPv4/IPv6 地址，不接受网段或通配符）；设置前请确保只有可信代理可从该地址连接后端。同机不可信程序也可能使用回环源地址，此时应先隔离代理与后端。代理必须覆盖传入客户端的 `X-Forwarded-For` 为实际客户端 IP，或追加实际对端 IP；例如单层 Nginx 使用 `proxy_set_header X-Forwarded-For $remote_addr;`。多层代理须在可信名单中逐一登记，并在每层追加实际对端地址。面板从右向左跳过可信代理，采用第一个未受信任的 IP；忽略来自未受信任连接、缺失、重复或可信代理链后缀格式错误的头，回退到实际 TCP 对端 IP。未设置名单（或代理没提供有效头）时，登录防爆破等 IP 限制仍共享代理地址。配置完成后重启面板。
+
 - **显式 ACME / Community**：Community 只填 `panel_domain` 不会自动切换既有 HTTP。要使用内置 HTTPS，设置 `[acme] enabled=true`；`domains` 省略时取 `panel_domain`，显式名单必须涵盖该主机。显式 ACME 是运营者独立选择的证书模式；与手工证书或外部终止配置冲突会拒启。
 - **私有或暂存 CA**：可设置 `acme.directory_url`（HTTPS）和该目录专用的 `acme.directory_ca_cert`（PEM 根证书，不关闭校验）。不同 CA 使用不同 `acme.cert_dir`；请勿丢弃现有生产账号/私钥来切换测试环境。
 

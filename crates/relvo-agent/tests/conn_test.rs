@@ -1498,6 +1498,7 @@ fn enroll_config() -> AgentConfig {
         max_offline_secs: None,
         websockets: relvo_agent::config::WebSockets::default(),
         source_audit: None,
+        tunnel_max_connections: relvo_core::tunnel_server::DEFAULT_MAX_CONCURRENT_CONNECTIONS,
         tunnel_listens: Vec::new(),
         agent_version: None,
     }

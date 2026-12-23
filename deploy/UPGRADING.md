@@ -1,5 +1,24 @@
 # 首次部署、联动验证与回滚
 
+## 从 v0.2.0 升级到 v0.2.1
+
+控制协议仍为修订号 5。本维护版本仅为告警持久化新增 `m0050_alert_outbox` 迁移；社区版面板启动时会先验证已有数据库确实是完整、精确的 v0.2.0 前驱结构，再在事务中应用这一个添加性迁移。缺失、损坏、未知或不匹配的迁移不会被自动修复。从 v0.1.0 切换仍按下文要求全新部署。
+
+1. 暂停业务流量并停止面板及 Agent。保存同一恢复点的程序、SQLite 主库和 WAL、配置、证书、密钥、节点状态和计量日志；在独立环境验证恢复。
+2. 核对同批 v0.2.1 的发行包及 SHA-256 清单。在保留上述数据和服务配置的情况下有计划地替换程序；首次安装脚本不作为无条件覆盖更新工具。
+3. 启动新版面板，核对迁移成功、管理登录与原有规则；启动新版 Agent，核对原身份、规则同步、告警与实际转发。异常时停止新实例并保留现场，不要删除数据库、告警队列或注册身份。
+4. 若需回滚，先停写并另存新版状态，从同一 v0.2.0 恢复点还原全部旧程序及数据；不得直接让旧面板读取已经迁移的新数据库。
+
+v0.2.0 的有效加密备份可在 v0.2.1 社区版进行预检和暂存。恢复激活后的数据库在启动时执行同样的前驱验证；仍需保存完整实例恢复点。该路径不包含 Pro、未知预发布构建或 v0.1.0 的数据库，也不提供自动降级。
+
+## Updating from v0.2.0 to v0.2.1
+
+Control revision remains 5. The Community panel recognizes exactly the complete v0.2.0 predecessor schema and applies the single additive `m0050_alert_outbox` migration transactionally. Unknown, incomplete or damaged schemas are not repaired. v0.1.0 still requires the fresh deployment described below.
+
+Stop traffic, panel and Agents and preserve matching binaries, SQLite database and WAL, configuration, keys, node state and usage logs. Verify the backup in isolation. Verify the v0.2.1 release archives and replace programs deliberately without overwriting state or configuration. Start the new panel, then the matching Agents, and verify login, migration, existing identities, rules, delivery and forwarding. Roll back only to the matching complete v0.2.0 recovery point after saving new state; do not open the migrated database with the older panel.
+
+Valid Community v0.2.0 encrypted backup archives can be verified and staged in v0.2.1; the exact predecessor migration runs when activated. Other editions and unknown schemas are not covered, and automatic downgrade is not supported.
+
 ## 从 v0.1.0 切换到 v0.2.0
 
 **控制协议从修订号 2 升至 5。** 两个版本的面板与 Agent 不能混用。请勿覆盖安装、逐台滚动升级或将 v0.1.0 的数据库或面板备份导入 v0.2.0。
@@ -20,9 +39,9 @@ To roll back, stop traffic and writes to the new instance, preserve its state an
 
 首次部署使用空数据库和独立的服务目录，面板、网页、Agent 和配套 CLI 选用同一次构建的产物。**发现已有数据时暂停首次部署，先确认归属并备份。** 不要把清空数据、删除身份或执行 `--purge` 作为安装重试步骤。
 
-面板和 Agent 的控制协议修订号必须同为 5，详见[控制协议](../docs/protocol.md)。隧道帧版本号为 2，独立于控制协议。预发布构建留下的数据库、配置、证书缓存和节点日志请单独保存。新实例按当前示例重新配置并注册节点，不提供跨版本的自动迁移。恢复现有实例时使用与恢复点配套的程序和数据。
+面板和 Agent 的控制协议修订号必须同为 5，详见[控制协议](../docs/protocol.md)。隧道帧版本号为 2，独立于控制协议。预发布构建留下的数据库、配置、证书缓存和节点日志请单独保存。新实例按当前示例重新配置并注册节点，仅支持上文明确列出的 v0.2.0 至 v0.2.1 社区版补丁迁移；其他跨版本不提供自动迁移。恢复现有实例时使用与恢复点配套的程序和数据。
 
-程序只在空库内建表。已有库会先核对迁移记录、必需的表、列、主键与索引。检查失败时不会自动补表。请停写并保留现场，用同一构建对应的完整恢复点另行验证。从面板导出的备份应在相同版本、相同构建的面板恢复。校验归档后再暂存，重启面板完成激活，并检查节点全量同步结果。
+程序只在空库内建表。已有库会先核对迁移记录、必需的表、列、主键与索引。除上文明确列出的完整前驱迁移外，检查失败时不会自动补表。请停写并保留现场，用同一构建对应的完整恢复点另行验证。除上文明确支持的 v0.2.0 社区版备份外，从面板导出的备份应在相同版本、相同构建的面板恢复。校验归档后再暂存，重启面板完成激活，并检查节点全量同步结果。
 
 配额耗尽后的处理方式为 `hard_cut` 或 `graceful_drain`。限速请在单条规则上设置。配额策略接口已移除 `bandwidth_up_bps` 和 `bandwidth_down_bps`，规则接口已移除 `throttle_up_bps` 和 `throttle_down_bps`。请勿在请求中发送这些已移除的字段，即使取值为 0。
 

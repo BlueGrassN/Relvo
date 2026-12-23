@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 //! Startup policy for the panel and standalone services. Only a database
 //! with no user objects may be initialized. An existing database is checked
-//! without running a migration or creating a missing history table.
+//! without repairing incomplete schema. An explicitly registered exact
+//! predecessor may receive an additive patch migration.
 
 mod catalog;
 mod checks;
@@ -62,18 +63,30 @@ impl<M: MigratorTrait + Sync> Component for M {
 /// One database can hold multiple sets of tables with independent history.
 pub struct Schema {
     parts: Vec<Box<dyn Component>>,
+    predecessor: Option<Box<Schema>>,
 }
 
 impl Schema {
     pub fn new(migrator: impl MigratorTrait + Sync + 'static) -> Self {
         Self {
             parts: vec![Box::new(migrator)],
+            predecessor: None,
         }
     }
 
     #[must_use]
     pub fn with(mut self, migrator: impl MigratorTrait + Sync + 'static) -> Self {
         self.parts.push(Box::new(migrator));
+        // A Community-only patch upgrade is not an edition conversion.
+        self.predecessor = None;
+        self
+    }
+
+    /// Explicitly allow one exact, known previous schema for an
+    /// additive patch upgrade. Never repair arbitrary incomplete schemas.
+    #[must_use]
+    pub fn with_predecessor(mut self, previous: impl MigratorTrait + Sync + 'static) -> Self {
+        self.predecessor = Some(Box::new(Self::new(previous)));
         self
     }
 
@@ -89,8 +102,22 @@ impl Schema {
         let tx = db.begin().await?;
         if catalog::is_empty(&tx).await? {
             self.create(&tx).await?;
-        } else {
-            self.check(&tx, false).await?;
+        } else if let Err(error) = self.check(&tx, false).await {
+            let Some(previous) = &self.predecessor else {
+                return Err(error);
+            };
+            // An exact predecessor catalog and history must pass before
+            // performing any writes. Current migrations are append-only.
+            previous.check(&tx, true).await?;
+            let current_names = self.migration_names();
+            let prior_names = previous.migration_names();
+            if current_names.len() != prior_names.len() + 1
+                || !current_names.starts_with(&prior_names)
+            {
+                return Err(DbErr::Migration("invalid schema predecessor".into()));
+            }
+            self.create(&tx).await?;
+            self.check(&tx, true).await?;
         }
         tx.commit().await
     }
@@ -100,6 +127,31 @@ impl Schema {
         let tx = db.begin().await?;
         self.check(&tx, false).await?;
         tx.commit().await
+    }
+
+    /// Verify an original archive read-only and return its actual validated
+    /// migration list. Only the explicitly configured predecessor is allowed.
+    pub async fn verify_compatible(&self, db: &DatabaseConnection) -> Result<Vec<String>, DbErr> {
+        let tx = db.begin().await?;
+        let migrations = match self.check(&tx, false).await {
+            Ok(()) => self.migration_names(),
+            Err(error) => {
+                let Some(previous) = &self.predecessor else {
+                    return Err(error);
+                };
+                let current_names = self.migration_names();
+                let prior_names = previous.migration_names();
+                if current_names.len() != prior_names.len() + 1
+                    || !current_names.starts_with(&prior_names)
+                {
+                    return Err(DbErr::Migration("invalid schema predecessor".into()));
+                }
+                previous.check(&tx, true).await?;
+                prior_names
+            }
+        };
+        tx.commit().await?;
+        Ok(migrations)
     }
 
     async fn create(&self, db: &DatabaseTransaction) -> Result<(), DbErr> {

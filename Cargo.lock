@@ -3290,7 +3290,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relvo-agent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "futures-util",
@@ -3321,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-control-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "toml",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-control-identity-material"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -3366,7 +3366,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-control-inner-tls"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rcgen",
  "relvo-control-identity-material",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-crypto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-diag"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "relvo-core",
  "relvo-proto",
@@ -3435,7 +3435,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-panel"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3475,7 +3475,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-panel-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3517,7 +3517,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-proto"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "flate2",
  "prost",
@@ -3528,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-public-identity-wire"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "prost-types",
  "protox",
@@ -3537,14 +3537,14 @@ dependencies = [
 
 [[package]]
 name = "relvo-schema"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "sea-orm-migration",
 ]
 
 [[package]]
 name = "relvo-sys-io"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "libc",
  "tokio",
@@ -3552,7 +3552,7 @@ dependencies = [
 
 [[package]]
 name = "relvo-transport"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",

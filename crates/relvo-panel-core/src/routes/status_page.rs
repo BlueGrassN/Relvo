@@ -16,7 +16,7 @@
 //! never mounted at the server root by this module.
 //!
 //! Rate limiting: two-tier fixed-window limiter (global + per-IP,
-//! `ConnectInfo` IP, never `X-Forwarded-For`), bounded per-IP map.
+//! verified `ConnectInfo` IP, never raw forwarding headers), bounded per-IP map.
 //! The data-plane `relvo_core::ratelimit::AtomicTokenBucket` is a
 //! byte-paced async bucket (waits rather than rejecting, minimum
 //! 256 KiB burst), which cannot express HTTP 429 rejection, so the

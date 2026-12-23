@@ -108,8 +108,14 @@ impl AgentRuntime {
     /// its latest signed full instead of retaining an obsolete wire batch.
     pub fn snapshot_resync_due(&mut self) -> bool {
         let now = Instant::now();
+        let udp_rebind = self
+            .manager
+            .as_ref()
+            .is_some_and(relvo_core::engine::RuleManager::udp_rebind_due);
         if !self.link.is_connected()
-            || (!self.retry_snapshot && !self.persistence.checkpoint.load(Ordering::Acquire))
+            || (!udp_rebind
+                && !self.retry_snapshot
+                && !self.persistence.checkpoint.load(Ordering::Acquire))
             || self.next_snapshot_request.is_some_and(|at| now < at)
             || self.wal.pending_count() >= self.config.wal_config.max_pending_batches
         {
@@ -123,7 +129,7 @@ impl AgentRuntime {
         {
             self.retry_snapshot = true;
         }
-        if !self.retry_snapshot {
+        if !self.retry_snapshot && !udp_rebind {
             return false;
         }
         self.next_snapshot_request = Some(now + Duration::from_secs(5));

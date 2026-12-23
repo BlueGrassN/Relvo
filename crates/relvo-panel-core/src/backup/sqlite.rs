@@ -49,7 +49,7 @@ pub(crate) async fn integrity_ok(db: &DatabaseConnection) -> Result<(), ApiError
     Ok(())
 }
 
-/// Only accept a complete database with the exact current migration set.
+/// Only accept a complete current database or an explicitly configured, exact predecessor.
 pub(crate) async fn inspect_dump(
     path: &Path,
     schema: &Schema,
@@ -80,14 +80,14 @@ pub(crate) async fn inspect_open(
     schema: &Schema,
 ) -> Result<Vec<String>, ApiError> {
     integrity_ok(db).await?;
-    schema
-        .verify(db)
+    let migrations = schema
+        .verify_compatible(db)
         .await
         .map_err(|_| bad("backup schema does not match this panel"))?;
     crate::services::route::model::check_stored_guards(db)
         .await
         .map_err(|err| bad(&format!("backup route check failed: {err}")))?;
-    Ok(schema.migration_names())
+    Ok(migrations)
 }
 
 /// `VACUUM INTO` a consistent standalone dump of the live WAL DB.
@@ -248,7 +248,7 @@ pub(crate) async fn verify_bundle(
     let f = frames(&plaintext, CONTAINER_MAGIC, 6)?;
     let manifest: BackupManifest =
         serde_json::from_slice(f[0]).map_err(|_| bad("invalid backup manifest"))?;
-    let sqlite = f[1].to_vec();
+    let sqlite = f[1];
     if manifest.format != BACKUP_FORMAT_VERSION
         || manifest.cluster_epoch != epoch
         || manifest.db_len != u64::try_from(sqlite.len()).unwrap_or(u64::MAX)
@@ -275,7 +275,8 @@ pub(crate) async fn verify_bundle(
     ensure_dir_0700(staging_dir)?;
     let work = super::temporary::PrivateWorkDir::new(staging_dir, "verify")?;
     let tmp = work.database();
-    atomic_write_0600(&tmp, &sqlite)?;
+    atomic_write_0600(&tmp, sqlite)?;
+    drop(plaintext);
     let (migrations, row) = inspect_dump(&tmp, schema).await?;
     if manifest.migrations != migrations {
         return Err(bad("backup manifest mismatch"));

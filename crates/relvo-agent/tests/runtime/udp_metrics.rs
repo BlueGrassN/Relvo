@@ -211,6 +211,143 @@ async fn managed_udp_gauge_survives_billing_flush_and_reaps_failed_tunnel() {
     .unwrap();
 }
 
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end signed rebind and traffic assertions"
+)]
+async fn retired_direct_udp_rebinds_a_new_mux_uuid_after_signed_replay() {
+    use relvo_proto::v1::{CutoffMode, DnsPolicy};
+
+    timeout(Duration::from_secs(12), async {
+        let (mut harness, peer) = tls_pair().await;
+        let old_target = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let listen = UdpSocket::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let old = RuleSpec {
+            protocol: Protocol::Udp.into(),
+            listen_addr: listen.ip().to_string(),
+            listen_port_start: listen.port().into(),
+            listen_port_end: listen.port().into(),
+            port_map_mode: PortMapMode::PortToPort.into(),
+            cutoff_mode: CutoffMode::KeepExisting.into(),
+            udp_idle_timeout_secs: 3,
+            targets: vec![TargetSpec {
+                host: super::local_lan_ip(),
+                port: old_target.local_addr().unwrap().port().into(),
+                weight: 1,
+                dns_policy: DnsPolicy::System.into(),
+                allow_private_lan: true,
+            }],
+            ..minimal_rule(RULE_A, 1)
+        };
+        let mut first = full_with_epoch("udp-rebind", 1, vec![old]);
+        sign_full(&mut first, &harness.signing);
+        let now = now_unix();
+        harness.link.set_connected(true, now);
+        let initial = harness
+            .runtime
+            .apply_full_snapshot(&first, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            initial.statuses[0].sync_state,
+            i32::from(SyncState::Applied)
+        );
+        client.send_to(b"old", listen).await.unwrap();
+        let mut buf = [0; 64];
+        let (len, old_upstream) = old_target.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"old");
+        old_target
+            .send_to(b"old-reply", old_upstream)
+            .await
+            .unwrap();
+        let (len, _) = client.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"old-reply");
+
+        let mut withdrawn = full_with_epoch("udp-rebind", 2, vec![]);
+        sign_full(&mut withdrawn, &harness.signing);
+        harness
+            .runtime
+            .apply_full_snapshot(&withdrawn, now)
+            .await
+            .unwrap();
+
+        let mut new = udp_rule(listen, peer.local_addr().unwrap());
+        new.rule_id = RULE_B.into();
+        let mut desired = full_with_epoch("udp-rebind", 3, vec![new]);
+        desired.required_extensions = vec![
+            SIGNED_TUNNEL_ROLE_CAPABILITY.into(),
+            SIGNED_UDP_MUX_CAPABILITY.into(),
+            relvo_proto::stage::CAPABILITY.into(),
+        ];
+        sign_full(&mut desired, &harness.signing);
+        let rejected = harness
+            .runtime
+            .apply_full_snapshot(&desired, now)
+            .await
+            .unwrap();
+        let status = &rejected.statuses[0];
+        assert_eq!(status.sync_state, i32::from(SyncState::Failed));
+        assert!(status.error.as_ref().unwrap().params.is_empty());
+        assert!(!harness.runtime.snapshot_resync_due());
+
+        // The supervisor's periodic tick asks for a fresh signed full only
+        // after the old listener exits. No agent restart is required.
+        while !harness.runtime.snapshot_resync_due() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let recovered = harness
+            .runtime
+            .apply_full_snapshot(&desired, now_unix())
+            .await
+            .unwrap();
+        assert!(!recovered.changed);
+        let status = &recovered.statuses[0];
+        assert_eq!(status.rule_id, RULE_B);
+        assert_eq!(status.sync_state, i32::from(SyncState::Applied));
+        assert_eq!(status.actual_listen_port, u32::from(listen.port()));
+        assert!(!harness.runtime.snapshot_resync_due());
+
+        // The new UUID gets a fresh kernel listener, not a duplicate of the
+        // prior direct socket. Old-target replies must not reach its peer.
+        old_target.send_to(b"late-old", old_upstream).await.unwrap();
+        client.send_to(b"new", listen).await.unwrap();
+        let mut stream = peer
+            .accept_session()
+            .await
+            .unwrap()
+            .open_stream()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_header(&mut stream).await.unwrap().cmd,
+            FrameCmd::UdpMux
+        );
+        udp_mux::ready(&mut stream).await.unwrap();
+        let frame = udp_mux::read(&mut stream).await.unwrap().unwrap();
+        assert_eq!(frame.payload, b"new");
+        udp_mux::write(&mut stream, udp_mux::Op::Reply, frame.id, b"new-reply")
+            .await
+            .unwrap();
+        let (len, _) = client.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..len], b"new-reply");
+        assert!(
+            timeout(Duration::from_millis(150), client.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        drop(stream);
+        harness.runtime.shutdown_and_flush().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn udp_gauges_saturate_independently_and_never_reenroll_draining_rules_for_billing() {
     let harness = test_runtime(temp_dir("udp-gauge-registry"));

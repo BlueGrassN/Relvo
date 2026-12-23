@@ -459,6 +459,78 @@ async fn backup_export_validate_roundtrip() {
 }
 
 #[tokio::test]
+async fn backup_over_64_mib_exports_validates_and_stages_via_http() {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    let fx = fixture().await;
+    let admin = plant_session(&fx, "super_admin").await;
+    // Same failure shape as the production regression: 80 valid audit
+    // events each holding a 1 MiB JSON string. SQLite snapshots are not
+    // compressed, so this must cross the old 64 MiB envelope ceiling.
+    for _ in 0..80 {
+        fx.db.execute_unprepared(&format!(
+            r#"INSERT INTO security_event(id, action, outcome, detail_json, created_at)
+             VALUES ('{}', 'large-backup-fixture', 'success', '"' || hex(zeroblob(524288)) || '"', datetime('now'))"#,
+            Uuid::new_v4()
+        )).await.expect("seed large fixture");
+    }
+    let export_body = serde_json::json!({"passphrase": PASSPHRASE}).to_string();
+    let (status, _, bytes) = call(
+        &fx,
+        "POST",
+        "/api/v1/backup/export",
+        Some(&admin),
+        Some(export_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "large backup export");
+    assert!(bytes.len() > 80 * 1024 * 1024);
+    let encoded = STANDARD.encode(&bytes);
+    drop(bytes);
+    let body = format!(r#"{{"passphrase":"{PASSPHRASE}","bundle_base64":"{encoded}"}}"#);
+    drop(encoded);
+    let (status, _, result) = call(
+        &fx,
+        "POST",
+        "/api/v1/backup/restore/validate",
+        Some(&admin),
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "validate: {}", json_text(&result));
+    let value: serde_json::Value = serde_json::from_slice(&result).expect("json");
+    assert_eq!(value["data"]["ca_verified"], true);
+    assert!(value["data"]["manifest"]["db_len"].as_u64().unwrap() > 80 * 1024 * 1024);
+    let (status, _, result) = call(
+        &fx,
+        "POST",
+        "/api/v1/backup/restore/stage",
+        Some(&admin),
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stage: {}", json_text(&result));
+    let marker = relvo_panel_core::backup::read_pending_restore(&fx.dir.join("staging"))
+        .expect("marker")
+        .expect("pending restore");
+    let staged = connect_sqlite(&format!(
+        "sqlite://{}",
+        marker.staged_db_path(&fx.dir.join("staging")).display()
+    ))
+    .await
+    .expect("staged db");
+    let row = staged.query_one_raw(Statement::from_string(DbBackend::Sqlite,
+        "SELECT count(*) AS n, min(length(detail_json)) AS bytes FROM security_event WHERE action='large-backup-fixture'"))
+        .await.expect("query").expect("row");
+    assert_eq!(row.try_get::<i64>("", "n").unwrap(), 80);
+    assert_eq!(row.try_get::<i64>("", "bytes").unwrap(), 1024 * 1024 + 2);
+    staged.close().await.expect("close staged db");
+    let dir = fx.dir.clone();
+    // The fixture is isolated; release its own database handles before cleanup.
+    drop(fx);
+    std::fs::remove_dir_all(dir).expect("remove generated fixture");
+}
+
+#[tokio::test]
 async fn import_preview_success_and_unsupported_format_code() {
     let fx = fixture().await;
     let plain = plant_session(&fx, "user").await;

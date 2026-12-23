@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use relvo_crypto::Zeroizing;
-use relvo_panel_core::migration::{Migrator, Schema};
+use relvo_panel_core::migration::{Schema, community_schema};
 use sea_orm::{DatabaseConnection, EntityTrait};
 use tokio::sync::broadcast;
 
@@ -247,7 +247,7 @@ pub async fn assemble(
         panel_domain,
         agent_endpoints,
         secret_dir,
-        Schema::new(Migrator),
+        community_schema(),
     )
     .await
 }
@@ -299,6 +299,9 @@ pub async fn assemble_with_bus(
         tracing::warn!(%error, "route preflight failed, snapshots will withhold malformed rules");
     }
 
+    let event_bus: Arc<dyn EventBus> = Arc::new(
+        relvo_panel_core::security::notify::outbox::JournalBus::new(db.clone(), event_bus),
+    );
     let mut state = AppState::new(
         db.clone(),
         Arc::new(WebSessionAuthorizer),

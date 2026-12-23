@@ -1,4 +1,6 @@
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,7 +12,7 @@ use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use moka::Expiry;
 use moka::future::Cache;
 pub use relvo_proto::v1::DnsPolicy;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 
 /// Canonical cache/lookup key for a target host: one trailing root dot is
 /// removed and ASCII case is folded. This is the single normalization used by
@@ -124,18 +126,86 @@ impl Expiry<String, CachedAddresses> for DnsExpiry {
     }
 }
 
+const SYSTEM_DNS_PATH: &str = "/etc/resolv.conf";
+const CONFIG_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const CONFIG_ERROR_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+
+/// The resolver and its raw address cache belong to the same generation.
+/// A lookup still running when the configuration changes cannot populate
+/// the new generation's cache with answers from the previously used server.
+type LoadedSystem = (Arc<[u8]>, Arc<ResolverGeneration>);
+
+struct ResolverGeneration {
+    resolver: TokioResolver,
+    addresses: Cache<String, CachedAddresses>,
+}
+
+impl ResolverGeneration {
+    fn new(resolver: TokioResolver) -> Arc<Self> {
+        Arc::new(Self {
+            resolver,
+            addresses: Cache::builder()
+                .max_capacity(4096)
+                .expire_after(DnsExpiry)
+                .build(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct SystemState {
+    active: Option<Arc<ResolverGeneration>>,
+    contents: Option<Arc<[u8]>>,
+    next_check: Option<Instant>,
+    error: Option<NetError>,
+}
+
+impl SystemState {
+    fn install(&mut self, contents: Arc<[u8]>, generation: Arc<ResolverGeneration>) {
+        self.active = Some(generation);
+        self.contents = Some(contents);
+        self.next_check = Some(Instant::now() + CONFIG_CHECK_INTERVAL);
+        self.error = None;
+    }
+
+    fn current(&self) -> Result<Arc<ResolverGeneration>, DnsError> {
+        self.active.clone().ok_or_else(|| {
+            let error = self.error.clone().unwrap_or_else(|| {
+                std::io::Error::other("system DNS configuration not loaded").into()
+            });
+            DnsError::ResolverConfig(error)
+        })
+    }
+}
+
+enum ResolverSource {
+    System {
+        path: PathBuf,
+        state: Mutex<SystemState>,
+    },
+    Fixed(Arc<ResolverGeneration>),
+}
+
 /// Resolves egress destinations using system DNS configuration and caches raw
 /// candidates up to their DNS expiry. Each caller's policy is applied anew.
 pub struct DnsResolver {
-    resolver: OnceCell<TokioResolver>,
-    config_error: Mutex<Option<(Instant, NetError)>>,
-    addresses: Cache<String, CachedAddresses>,
+    source: ResolverSource,
 }
 
 impl DnsResolver {
     pub fn new() -> Result<Self, DnsError> {
-        let builder = TokioResolver::builder_tokio().map_err(DnsError::ResolverConfig)?;
-        Self::from_builder(builder)
+        let path = PathBuf::from(SYSTEM_DNS_PATH);
+        let (contents, generation) = Self::load_system(&path, None)
+            .map_err(DnsError::ResolverConfig)?
+            .ok_or_else(|| {
+                DnsError::ResolverConfig(
+                    std::io::Error::other("system DNS configuration not loaded").into(),
+                )
+            })?;
+        let mut state = SystemState::default();
+        state.install(contents, generation);
+        Ok(Self::system(path, state))
     }
 
     /// Agents can resume signed IP-only forwarding before the host has
@@ -143,24 +213,24 @@ impl DnsResolver {
     /// No alternate upstream is contacted when that configuration is absent.
     #[must_use]
     pub fn deferred_system() -> Self {
-        Self::with_resolver(None)
+        Self::system(PathBuf::from(SYSTEM_DNS_PATH), SystemState::default())
     }
 
-    fn with_resolver(resolver: Option<TokioResolver>) -> Self {
+    fn system(path: PathBuf, state: SystemState) -> Self {
         Self {
-            resolver: OnceCell::new_with(resolver),
-            config_error: Mutex::new(None),
-            addresses: Cache::builder()
-                .max_capacity(4096)
-                .expire_after(DnsExpiry)
-                .build(),
+            source: ResolverSource::System {
+                path,
+                state: Mutex::new(state),
+            },
         }
     }
 
     /// Uses a configured upstream resolver with the same destination checks.
     pub fn from_builder(builder: ResolverBuilder<TokioRuntimeProvider>) -> Result<Self, DnsError> {
         Self::build(builder)
-            .map(|resolver| Self::with_resolver(Some(resolver)))
+            .map(|resolver| Self {
+                source: ResolverSource::Fixed(ResolverGeneration::new(resolver)),
+            })
             .map_err(DnsError::ResolverConfig)
     }
 
@@ -173,29 +243,59 @@ impl DnsResolver {
         builder.build()
     }
 
-    async fn configured(&self) -> Result<&TokioResolver, DnsError> {
-        self.resolver
-            .get_or_try_init(|| async {
-                // A burst of first connections shares one file read. Rate-limit
-                // failed initialization while the host network is coming up.
-                let mut failure = self.config_error.lock().await;
-                if let Some((at, error)) = &*failure
-                    && at.elapsed() < Duration::from_secs(5)
-                {
-                    return Err(DnsError::ResolverConfig(error.clone()));
-                }
-                let result = tokio::task::spawn_blocking(|| {
-                    TokioResolver::builder_tokio().and_then(Self::build)
-                })
+    /// Read and parse the very same bytes to avoid a file-replacement race
+    /// between checking a fingerprint and constructing the resolver.
+    fn load_system(path: &Path, previous: Option<&[u8]>) -> Result<Option<LoadedSystem>, NetError> {
+        let mut contents = Vec::new();
+        std::fs::File::open(path)?
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut contents)?;
+        if contents.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(std::io::Error::other("system DNS configuration too large").into());
+        }
+        if previous == Some(contents.as_slice()) {
+            return Ok(None);
+        }
+        let (config, options) = hickory_resolver::system_conf::parse_resolv_conf(&contents)?;
+        let builder = TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+            .with_options(options);
+        let generation = ResolverGeneration::new(Self::build(builder)?);
+        Ok(Some((contents.into(), generation)))
+    }
+
+    async fn configured(&self) -> Result<Arc<ResolverGeneration>, DnsError> {
+        let (path, state) = match &self.source {
+            ResolverSource::System { path, state } => (path, state),
+            ResolverSource::Fixed(generation) => return Ok(generation.clone()),
+        };
+        // A burst of hostname requests shares a single bounded configuration
+        // read. IP-literal forwarding bypasses this path entirely.
+        let mut state = state.lock().await;
+        if state.next_check.is_some_and(|at| Instant::now() < at) {
+            return state.current();
+        }
+
+        let path = path.clone();
+        let previous = state.contents.clone();
+        let result =
+            tokio::task::spawn_blocking(move || Self::load_system(&path, previous.as_deref()))
                 .await
                 .unwrap_or_else(|error| Err(std::io::Error::other(error).into()));
-                *failure = result
-                    .as_ref()
-                    .err()
-                    .map(|error| (Instant::now(), error.clone()));
-                result.map_err(DnsError::ResolverConfig)
-            })
-            .await
+        match result {
+            Ok(Some((contents, generation))) => state.install(contents, generation),
+            Ok(None) => {
+                state.next_check = Some(Instant::now() + CONFIG_CHECK_INTERVAL);
+                state.error = None;
+            }
+            Err(error) => {
+                if state.active.is_some() && state.error.is_none() {
+                    tracing::warn!(%error, "system DNS reload failed; retaining previous configuration");
+                }
+                state.next_check = Some(Instant::now() + CONFIG_ERROR_INTERVAL);
+                state.error = Some(error);
+            }
+        }
+        state.current()
     }
 
     /// Returns checked socket addresses to connect to directly.
@@ -233,11 +333,11 @@ impl DnsResolver {
         }
 
         let host = normalize_target_host(host);
-        let resolver = self.configured().await?;
-        let result = self
+        let generation = self.configured().await?;
+        let result = generation
             .addresses
             .try_get_with_by_ref(&host, async {
-                let lookup = resolver.lookup_ip(host.as_str()).await?;
+                let lookup = generation.resolver.lookup_ip(host.as_str()).await?;
                 Ok(CachedAddresses {
                     ips: lookup.iter().collect(),
                     expires_at: lookup.valid_until(),
@@ -391,11 +491,19 @@ fn check_port(port: u16, block_port_25: bool) -> Result<(), DnsError> {
 mod tests {
     use super::*;
 
+    fn state(dns: &DnsResolver) -> &Mutex<SystemState> {
+        let ResolverSource::System { state, .. } = &dns.source else {
+            panic!("expected system resolver");
+        };
+        state
+    }
+
     #[tokio::test]
     async fn ip_only_forwarding_does_not_require_or_relax_dns_configuration() {
-        let dns = DnsResolver::deferred_system();
-        let missing = NetError::from(std::io::Error::from(std::io::ErrorKind::NotFound));
-        *dns.config_error.lock().await = Some((Instant::now(), missing));
+        let dns = DnsResolver::system(
+            std::env::temp_dir().join(format!("missing-resolv-{}", uuid::Uuid::new_v4())),
+            SystemState::default(),
+        );
         let allowed = dns
             .resolve_and_validate("198.18.0.1", 8443, DnsPolicy::System, true, true)
             .await
@@ -415,24 +523,60 @@ mod tests {
                     .is_err()
             );
         }
+        assert!(state(&dns).lock().await.next_check.is_none());
         assert!(matches!(
             dns.resolve_and_validate("test.invalid", 443, DnsPolicy::System, true, true)
                 .await,
             Err(DnsError::ResolverConfig(_))
         ));
-        assert!(dns.resolver.get().is_none());
+        let state = state(&dns).lock().await;
+        assert!(state.active.is_none());
+        assert!(state.error.is_some());
+        assert!(state.next_check.is_some_and(|at| at > Instant::now()));
     }
 
     #[tokio::test]
-    async fn recovered_host_dns_is_loaded_once_for_concurrent_users() {
-        let dns = DnsResolver::deferred_system();
-        let missing = NetError::from(std::io::Error::from(std::io::ErrorKind::NotFound));
-        let expired = Instant::now()
-            .checked_sub(Duration::from_secs(6))
-            .expect("clock supports the retry window");
-        *dns.config_error.lock().await = Some((expired, missing));
+    async fn reload_switches_generations_once_and_retains_last_good_configuration() {
+        let config = std::env::temp_dir().join(format!("relvo-resolv-{}", uuid::Uuid::new_v4()));
+        // Test an actual file change without altering host resolver settings.
+        let original = "nameserver 127.0.0.1\n";
+        std::fs::write(&config, original).unwrap();
+        let dns = DnsResolver::system(config.clone(), SystemState::default());
         let (left, right) = tokio::join!(dns.configured(), dns.configured());
-        assert!(std::ptr::eq(left.unwrap(), right.unwrap()));
-        assert!(dns.config_error.lock().await.is_none());
+        let initial = left.unwrap();
+        assert!(Arc::ptr_eq(&initial, &right.unwrap()));
+
+        let expire_check = || async { state(&dns).lock().await.next_check = None };
+        let sentinel = "example.test".to_owned();
+        let record = CachedAddresses {
+            ips: Arc::from(["198.18.0.1".parse::<IpAddr>().unwrap()]),
+            expires_at: Instant::now() + Duration::from_secs(60),
+        };
+        initial.addresses.insert(sentinel.clone(), record).await;
+        expire_check().await;
+        let unchanged = dns.configured().await.unwrap();
+        assert!(Arc::ptr_eq(&initial, &unchanged));
+        assert!(unchanged.addresses.get(&sentinel).await.is_some());
+
+        std::fs::write(&config, "nameserver 127.0.0.2\n").unwrap();
+        expire_check().await;
+        let (left, right) = tokio::join!(dns.configured(), dns.configured());
+        let updated = left.unwrap();
+        assert!(!Arc::ptr_eq(&initial, &updated));
+        assert!(Arc::ptr_eq(&updated, &right.unwrap()));
+        assert!(updated.addresses.get(&sentinel).await.is_none());
+
+        std::fs::write(&config, "# empty during replacement\n").unwrap();
+        expire_check().await;
+        assert!(Arc::ptr_eq(&updated, &dns.configured().await.unwrap()));
+        assert!(state(&dns).lock().await.error.is_some());
+
+        std::fs::write(&config, original).unwrap();
+        // A transient absence is retried only after the error interval.
+        assert!(Arc::ptr_eq(&updated, &dns.configured().await.unwrap()));
+        expire_check().await;
+        assert!(!Arc::ptr_eq(&updated, &dns.configured().await.unwrap()));
+        assert!(state(&dns).lock().await.error.is_none());
+        std::fs::remove_file(config).unwrap();
     }
 }

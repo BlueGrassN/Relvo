@@ -2,7 +2,7 @@
 //!
 //! This workspace builds `reqwest` without `multipart`, so the pusher
 //! frames the body manually. Telegram caps Bot API documents at 50 MB,
-//! below the 64 MiB `RVBK1` ceiling, so
+//! below the 256 MiB `RVBK1` ceiling, so
 //! oversized backups fail this sink loudly (other sinks and the
 //! local file are unaffected).
 

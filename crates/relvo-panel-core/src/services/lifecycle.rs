@@ -121,7 +121,11 @@ impl LifecycleService {
                         for event in &events {
                             bus.stage(&txn, event).await?;
                         }
-                        events.extend(notices::collect(&txn, now).await?);
+                        let notices = notices::collect(&txn, now).await?;
+                        for event in &notices {
+                            bus.stage(&txn, event).await?;
+                        }
+                        events.extend(notices);
                         events.extend(bus.due_notices(&txn, now).await?);
                     }
                     txn.commit().await?;
