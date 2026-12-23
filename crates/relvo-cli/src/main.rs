@@ -4,7 +4,9 @@ mod config;
 mod runtime;
 mod service;
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use relvo_cli::memory::MemoryProfile;
@@ -20,7 +22,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
     name = "relvo",
     version,
     args_conflicts_with_subcommands = true,
-    subcommand_negates_reqs = true
+    subcommand_negates_reqs = true,
+    after_help = "Additional roles: relvo panel [ARGS], relvo agent [ARGS]. Use --help after the role for details."
 )]
 struct Args {
     #[command(subcommand)]
@@ -68,8 +71,53 @@ fn init_tracing() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+fn main() -> anyhow::Result<ExitCode> {
+    let mut command_line: Vec<OsString> = std::env::args_os().collect();
+    let basename = command_line
+        .first()
+        .and_then(|arg| Path::new(arg).file_name())
+        .and_then(|arg| arg.to_str());
+    let role = match basename {
+        Some("relvo-panel") => Some("panel"),
+        Some("relvo-agent") => Some("agent"),
+        _ => match command_line.get(1).and_then(|arg| arg.to_str()) {
+            Some("panel") => {
+                command_line.remove(1);
+                Some("panel")
+            }
+            Some("agent") => {
+                command_line.remove(1);
+                Some("agent")
+            }
+            _ => None,
+        },
+    };
+    match role {
+        Some("panel") => {
+            relvo_panel::entry::run(command_line)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("agent") => {
+            let decoded = command_line
+                .into_iter()
+                .skip(1)
+                .map(OsString::into_string)
+                .collect::<Result<Vec<_>, _>>();
+            return Ok(if let Ok(values) = decoded {
+                relvo_agent::entry::run(&values)
+            } else {
+                eprintln!("error: invalid non-UTF-8 Agent arguments");
+                ExitCode::from(2)
+            });
+        }
+        _ => {}
+    }
+    run_cli(command_line)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_cli(command_line: Vec<OsString>) -> anyhow::Result<()> {
+    let args = Args::parse_from(command_line);
     if let Some(Command::Service(action)) = args.command {
         return service::run(action);
     }

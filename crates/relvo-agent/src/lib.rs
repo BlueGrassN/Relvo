@@ -5,6 +5,7 @@ pub mod conn;
 pub mod diag;
 pub mod enroll;
 pub mod enroll_cli;
+pub mod entry;
 pub mod flow;
 pub mod inspection;
 pub mod logging;

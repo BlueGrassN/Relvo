@@ -10,6 +10,8 @@ pub mod assemble;
 pub mod assets;
 pub mod cli;
 pub mod config;
+pub mod embedded_agents;
+pub mod entry;
 pub mod openapi;
 pub mod pkg_cache;
 pub mod router;

@@ -19,6 +19,7 @@ clap = { workspace = true }
 ipnet = { workspace = true }
 mimalloc = { workspace = true, optional = true }
 relvo-agent = { workspace = true }
+relvo-panel = { workspace = true }
 relvo-core = { workspace = true }
 relvo-crypto = { workspace = true }
 relvo-proto = { workspace = true }

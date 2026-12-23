@@ -86,8 +86,7 @@ def verify_release(release, base, root, env, bodies, requests):
         uname = tools / "uname"
         uname.write_text(f'#!/bin/sh\n[ "$1" = -m ] || exit 2\necho {machine}\n')
         uname.chmod(0o700)
-        files = ["SHA256SUMS.txt"] + [
-            f"{binary}-linux-{arch}.tar.gz" for binary in ("relvo", "relvo-panel", "relvo-agent")]
+        files = ["SHA256SUMS.txt", f"relvo-linux-{arch}.tar.gz"]
         wanted = ["/releases/" + name for name in files]
         for name, url in zip(files, wanted, strict=True):
             bodies[url] = (release / name).read_bytes()
@@ -106,7 +105,7 @@ def verify_release(release, base, root, env, bodies, requests):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--release-dir", type=Path, help="also check a verified set of six real archives")
+    parser.add_argument("--release-dir", type=Path, help="also check a verified set of two real unified archives")
     args = parser.parse_args()
     if not __debug__:
         raise SystemExit("installer checks require Python assertions")

@@ -43,7 +43,7 @@ def verify_installer(deploy, release, arch, failure=None):
             return
         if result.returncode or "no installation performed" not in result.stdout:
             raise AssertionError(result.stderr or "installer did not complete verification")
-        for binary in BINARIES:
+        for binary in ("relvo",):
             if f"verified {binary}-linux-{arch}.tar.gz against SHA256SUMS.txt" not in result.stdout:
                 raise AssertionError(f"missing installer digest check for {binary}/{arch}")
 
@@ -319,12 +319,12 @@ class ReleasePreflight(unittest.TestCase):
         self.assertEqual(list(empty.iterdir()), [])
         self.assertEqual(set(self.case.iterdir()), before)
 
-    def test_prepare_creates_exactly_six_archives_and_canonical_manifest(self):
+    def test_prepare_creates_exactly_two_archives_and_canonical_manifest(self):
         self.stage_archives()
         before = {p.name: p.read_bytes() for p in self.source.iterdir()}
         self.prepare()
         self.verify()
-        self.assertEqual({p.name for p in self.ready.iterdir()}, {*before, "SHA256SUMS.txt"})
+        self.assertEqual({p.name for p in self.ready.iterdir()}, {"relvo-linux-amd64.tar.gz", "relvo-linux-arm64.tar.gz", "SHA256SUMS.txt"})
         self.assertEqual((self.ready / "SHA256SUMS.txt").read_bytes(), self.canonical_manifest())
         self.assertEqual({p.name: p.read_bytes() for p in self.source.iterdir()}, before)
         self.prepare(error="already exists")
@@ -342,7 +342,7 @@ class ReleasePreflight(unittest.TestCase):
         manifest.write_bytes(original.replace(digest.encode("ascii"), b"0" * 64))
         verify_installer(self.deploy, self.ready, "amd64", "sha256 mismatch")
         manifest.write_bytes(original)
-        archive = self.ready / "relvo-agent-linux-arm64.tar.gz"
+        archive = self.ready / "relvo-linux-arm64.tar.gz"
         archive.write_bytes(archive.read_bytes() + b"changed")
         verify_installer(self.deploy, self.ready, "arm64", "sha256 mismatch")
 
@@ -359,23 +359,23 @@ class ReleasePreflight(unittest.TestCase):
             expected[name + ".sha256"] = (hashlib.sha256(data).hexdigest() + "\n").encode()
         for arch in ARCHES:
             extracted = self.case / arch
-            with tarfile.open(self.ready / f"relvo-panel-linux-{arch}.tar.gz", "r:gz") as tar:
-                self.assertEqual(tar.getnames(), ["relvo-panel", *("packages/" + name for name in expected)])
+            extracted.mkdir()
+            with tarfile.open(self.ready / f"relvo-linux-{arch}.tar.gz", "r:gz") as tar:
+                self.assertEqual(tar.getnames(), ["relvo"])
                 tar.extractall(extracted, filter="data")
-            # Run only the cache-publishing function, against temporary state.
+            # Exercise the actual shell extraction and cache publisher. Do
+            # not execute synthetic or foreign-architecture binaries.
             source = (self.deploy / "install.sh").read_text()
-            deploy = source[source.index("deploy_panel_cache() {"):source.index("install_binary() {")]
-            state = self.case / "state"
+            digest = source[source.index("lower() {"):source.index("manifest_digest() {")]
+            unpack = source[source.index("verify_native_header() {"):source.index("install_binary() {")]
+            state = extracted / "state"
             cache = state / "relvo-panel/pkg-cache"
             cache.mkdir(parents=True, exist_ok=True)
             (cache / "relvo-agent-linux-amd64").write_bytes(b"old")
-            script = 'set -eu\ninit=procd\nstate_root=$1\ncache_src=$2\nlog() { :; }\ndie() { exit 1; }\n'
-            subprocess.run(["sh", "-c", script + deploy + "\ndeploy_panel_cache", "test",
-                            state, extracted / "packages"], check=True, timeout=10)
+            script = 'set -eu\ninit=procd\nstate_root=$1\nworkdir=$2\narch=$3\nlog() { :; }\ndie() { echo "$*" >&2; exit 1; }\n'
+            subprocess.run(["sh", "-c", script + digest + unpack + '\nextract_unified_agents "$workdir/relvo"\ndeploy_panel_cache', "test", state, extracted, arch], check=True, timeout=10)
             self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, expected)
-
-        for arch in ARCHES:
-            (self.ready / f"relvo-agent-linux-{arch}.tar.gz").unlink()
+            verify_installer(self.deploy, self.ready, arch)
         subprocess.run(["sh", self.deploy / "install.sh", "--offline", self.ready,
                         "--component", "panel", "--verify-only"], check=True, timeout=20, capture_output=True)
 
@@ -400,7 +400,7 @@ class ReleasePreflight(unittest.TestCase):
         extra.write_text(FIXTURE)
         self.verify(error="unexpected files")
         extra.unlink()
-        for name in ("SHA256SUMS.txt", "relvo-agent-linux-amd64.tar.gz"):
+        for name in ("SHA256SUMS.txt", "relvo-linux-amd64.tar.gz"):
             with self.subTest(name=name):
                 path = self.ready / name
                 saved = self.case / name
@@ -426,59 +426,95 @@ class ReleasePreflight(unittest.TestCase):
                 manifest.write_bytes(invalid)
                 self.verify(error="manifest does not match")
         manifest.write_bytes(original)
-        # A well-formed replacement package still invalidates the manifest.
+        # Repack a valid replacement carrier with an altered host and the
+        # same exact Agent set but retain the old manifest.
         bin_dir = self.case / "amd64"
         p = bin_dir / "relvo"
         p.write_bytes(p.read_bytes() + b"new local candidate\n")
         replacement = self.case / "repacked"
         self.run_tool("package", "--arch", "amd64", "--bin-dir", bin_dir, "--out-dir", replacement)
         name = "relvo-linux-amd64.tar.gz"
-        shutil.copyfile(replacement / name, self.ready / name)
+        shutil.copyfile(replacement / name, self.source / name)
+        new = self.case / "new-release"
+        self.run_tool("prepare", "--archives-dir", self.source, "--out-dir", new)
+        shutil.copyfile(new / name, self.ready / name)
         self.verify(error="manifest does not match")
+
+    @staticmethod
+    def carrier_offsets(raw):
+        member = tarfile.TarInfo.frombuf(raw[:512], "utf-8", "strict")
+        end = 512 + member.size
+        magic, amd, arm, _, _ = struct.unpack("<8sQQ32s32s", raw[end - 88:end])
+        assert magic == b"RVPKG02\0"
+        return end - 88 - amd - arm, end - 88 - arm, end - 88, end
 
     def test_verify_checks_embedded_agents_even_when_archive_checksums_match(self):
         self.stage_archives()
         self.prepare()
-        for panel_arch in ARCHES:
-            panel = self.ready / f"relvo-panel-linux-{panel_arch}.tar.gz"
-            original = panel.read_bytes()
-            with tarfile.open(panel, "r:gz") as tar:
-                offsets = {entry.name: entry.offset_data for entry in tar}
-            for arch in ARCHES:
-                for suffix, what in (("", "Agent"), (".sha256", "Agent digest")):
-                    name = f"packages/relvo-agent-linux-{arch}{suffix}"
-                    with self.subTest(panel=panel_arch, member=name):
-                        raw = bytearray(gzip.decompress(original))
-                        raw[offsets[name]] ^= 1
-                        panel.write_bytes(gzip.compress(raw, mtime=0))
+        for host_arch in ARCHES:
+            carrier = self.ready / f"relvo-linux-{host_arch}.tar.gz"
+            original = carrier.read_bytes()
+            raw = gzip.decompress(original)
+            amd, arm, footer, _ = self.carrier_offsets(raw)
+            for arch, offset, digest_offset in (("amd64", amd, footer+24), ("arm64", arm, footer+56)):
+                for pos in (offset + 120, digest_offset):
+                    with self.subTest(host=host_arch, agent=arch, offset=pos):
+                        modified = bytearray(raw)
+                        modified[pos] ^= 1
+                        carrier.write_bytes(gzip.compress(modified, mtime=0))
                         (self.ready / "SHA256SUMS.txt").write_bytes(self.canonical_manifest())
-                        self.verify(error=f"invalid bundled {what} for {arch}")
-            panel.write_bytes(original)
+                        self.verify(error=f"invalid bundled Agent digest for {arch}")
+                        verify_installer(self.deploy, self.ready, host_arch, "sha256 mismatch")
+            carrier.write_bytes(original)
+            (self.ready / "SHA256SUMS.txt").write_bytes(self.canonical_manifest())
 
-    def test_verify_rejects_stale_bundled_agents_with_valid_sidecars(self):
+    def test_unified_footer_lengths_and_architectures_fail_closed(self):
         self.stage_archives()
         self.prepare()
-        # Both panel archives and their sidecars are intact, but the standalone
-        # Agent has been replaced and the release manifest regenerated.
-        agent = self.case / "arm64" / "relvo-agent"
-        agent.write_bytes(agent.read_bytes() + b"new Agent build\n")
-        replacement = self.case / "repacked"
-        self.run_tool("package", "--arch", "arm64", "--bin-dir", agent.parent, "--out-dir", replacement)
-        name = "relvo-agent-linux-arm64.tar.gz"
-        shutil.copyfile(replacement / name, self.ready / name)
+        carrier = self.ready / "relvo-linux-amd64.tar.gz"
+        original = gzip.decompress(carrier.read_bytes())
+        amd, arm, footer, _ = self.carrier_offsets(original)
+        for defect, preflight_error, installer_error in (
+            ("magic", "invalid embedded Agent footer", "invalid embedded Agent footer"),
+            ("length", "invalid embedded Agent footer", "invalid embedded Agent footer"),
+            ("architecture", "not a native executable for amd64", "architecture mismatch"),
+        ):
+            raw = bytearray(original)
+            if defect == "magic":
+                raw[footer] ^= 1
+            elif defect == "length":
+                raw[footer+8:footer+16] = struct.pack("<Q", 2**64-1)
+            else:
+                raw[amd+18] = ARCHES["arm64"]
+                raw[footer+24:footer+56] = hashlib.sha256(raw[amd:arm]).digest()
+            carrier.write_bytes(gzip.compress(raw, mtime=0))
+            (self.ready / "SHA256SUMS.txt").write_bytes(self.canonical_manifest())
+            self.verify(error=preflight_error)
+            verify_installer(self.deploy, self.ready, "amd64", installer_error)
+
+    def test_verify_rejects_inconsistent_agent_sets_with_valid_digests(self):
+        self.stage_archives()
+        self.prepare()
+        carrier = self.ready / "relvo-linux-arm64.tar.gz"
+        raw = bytearray(gzip.decompress(carrier.read_bytes()))
+        _, arm, footer, _ = self.carrier_offsets(raw)
+        raw[arm + 120] ^= 1
+        raw[footer+56:footer+88] = hashlib.sha256(raw[arm:footer]).digest()
+        carrier.write_bytes(gzip.compress(raw, mtime=0))
         (self.ready / "SHA256SUMS.txt").write_bytes(self.canonical_manifest())
-        self.verify(error="invalid bundled Agent for arm64")
+        self.verify(error="embedded Agent sets do not match")
 
     def test_verify_checks_architecture_and_layout_even_when_archive_checksums_match(self):
         self.stage_archives()
         self.prepare()
         archive = self.ready / "relvo-linux-arm64.tar.gz"
         raw = gzip.decompress(archive.read_bytes())
-        end = tarfile.BLOCKSIZE + len(fixture_elf(ARCHES["arm64"]))
+        end = self.carrier_offsets(raw)[-1]
+        padded = (end + 511) // 512 * 512
         for data, error in (
             ((self.ready / "relvo-linux-amd64.tar.gz").read_bytes(), "not a native executable for arm64"),
             (gzip.compress(raw[:end] + b"x" + raw[end + 1:]), "invalid archive payload padding"),
-            (gzip.compress(raw[:1024] + raw), "extra archive entries or invalid padding"),
+            (gzip.compress(raw[:padded] + raw), "extra archive entries or invalid padding"),
             (archive.read_bytes()[:-3], "cannot validate release archive"),
         ):
             with self.subTest(error=error):

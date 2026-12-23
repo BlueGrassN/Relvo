@@ -1,5 +1,13 @@
 # 首次部署、联动验证与回滚
 
+## 从 v0.2.1 升级到 v0.2.2（统一发行包）
+
+本次仅改变发行结构，控制协议修订号和数据库结构不变。先停写并保存完整恢复点，下载与主机架构一致的统一压缩包及 SHA-256 清单。新版安装器仍使用原有面板、节点和独立转发服务及配置路径，为面板刷新同批双架构 Agent 缓存；自定义缓存目录也需同步。不要把统一宿主文件作为独立 Agent 签名升级载荷，须使用对应架构的原生 Agent。升级后逐个核对原身份、规则同步、下载、连接与实际流量。回滚时使用完整匹配的 v0.2.1 恢复点。
+
+## Updating from v0.2.1 to v0.2.2 (unified release)
+
+Only release packaging changes; control revision and database schema are unchanged. Stop writes and save a matching recovery point. Verify the host-architecture archive and checksum manifest. The installer retains the existing Panel, Agent and standalone service/configuration paths and refreshes the matching two-architecture Agent cache; update custom cache directories too. Use the native architecture-specific Agent, not the unified host, for signed Agent upgrades. Verify identity, synchronization, downloads, connections and live forwarding. Restore the matching v0.2.1 recovery point for rollback.
+
 ## 从 v0.2.0 升级到 v0.2.1
 
 控制协议仍为修订号 5。本维护版本仅为告警持久化新增 `m0050_alert_outbox` 迁移；社区版面板启动时会先验证已有数据库确实是完整、精确的 v0.2.0 前驱结构，再在事务中应用这一个添加性迁移。缺失、损坏、未知或不匹配的迁移不会被自动修复。从 v0.1.0 切换仍按下文要求全新部署。

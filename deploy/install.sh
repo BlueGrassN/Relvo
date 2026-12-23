@@ -27,7 +27,7 @@ usage() { cat <<EOF
 Usage: sh install.sh [--dry-run|--verify-only]  (latest stable panel)
        sh install.sh --component <all|panel|agent|cli> (--mirror URL|--panel URL|--offline DIR) [--sysctl] [--dry-run|--verify-only] [--enroll] [--token-stdin] [--tunnel-tls-listen ADDR]
   panel=relvo-panel service, agent=relvo-agent service, cli=relvo CLI only.
-  --mirror URL   release layout <bin>-linux-<arch>.tar.gz + SHA256SUMS.txt (https; loopback http ok)
+  --mirror URL   relvo-linux-<arch>.tar.gz + SHA256SUMS.txt (legacy role archives supported)
   --panel URL    panel cache base https://panel/<secret>; use --token-stdin or RELVO_INSTALL_TOKEN
   --offline DIR  same release layout from a local directory (air-gapped)
   --sysctl       also run sysctl-tuning.sh apply (opt-in)
@@ -303,12 +303,12 @@ verify_sidecar() { # $1=file $2=sidecar (first token = hex digest)
 }
 check_archive() { # Reject duplicate members and links before tar can overwrite a file.
   LC_ALL=C tar -tvzf "$1" > "$workdir/members" || die "cannot inspect archive $1"
-  LC_ALL=C awk -v bin="$2" '
+  LC_ALL=C awk -v bin="$2" -v strict="${3-}" '
     {
       name = $NF
       sub(/^\.\//, "", name)
       if (seen[name]++) exit 1
-      if ($1 ~ /^d/ && (name == "" || (bin == "relvo-panel" && name == "packages/"))) next
+      if (strict == "" && $1 ~ /^d/ && (name == "" || (bin == "relvo-panel" && name == "packages/"))) next
       if ($1 !~ /^-/) exit 1
       if (name == bin) next
       if (bin != "relvo-panel" || name !~ /^packages\/relvo-agent-linux-(amd64|arm64)(\.sha256)?$/) exit 1
@@ -335,7 +335,7 @@ obtain_binary() { # $1=binary name; sets staged_bin
   release_file "$_archive" 268435456
   verify_digest "$_dest" "$_exp"
   log "verified $_archive against SHA256SUMS.txt"
-  check_archive "$_dest" "$_bin"
+  check_archive "$_dest" "$_bin" "${2-}"
   _extract=$workdir/extract-$_bin; mkdir -p "$_extract" || die "cannot create extract dir"
   tar -xzf "$_dest" -C "$_extract" || die "cannot extract $_archive"
   staged_bin=$_extract/$_bin
@@ -369,6 +369,54 @@ verify_native_header() {
   [ "$1:$2:$3:$4:$5:$6:$7" = "127:69:76:70:2:1:1" ] || die 'expected a 64-bit little-endian ELF executable'
   case "${17}:${18}" in 2:0|3:0) ;; *) die 'invalid ELF executable type';; esac
   case "$_expected_arch:${19}:${20}" in amd64:62:0|arm64:183:0) ;; *) die 'native executable architecture mismatch';; esac
+}
+# The two public archives carry both native Agents in a fixed suffix. Read
+# and verify it without executing any downloaded program (also on ARM64
+# verification-only runs on an AMD64 host). The full archive was already
+# SHA-256 checked against the selected release manifest.
+extract_unified_agents() {
+  _carrier=$1
+  _size=$(wc -c < "$_carrier")
+  [ "$_size" -le 268435456 ] && [ "$_size" -ge 280 ] || die 'invalid unified release size'
+  tail -c 88 "$_carrier" > "$workdir/bundle-footer" || die 'cannot read embedded Agent footer'
+  if command -v od >/dev/null 2>&1; then
+    _footer=$(od -An -v -t u1 "$workdir/bundle-footer") || die 'cannot inspect Agent footer'
+  else
+    _footer=$(hexdump -v -e '1/1 "%u "' "$workdir/bundle-footer") || die 'cannot inspect Agent footer'
+  fi
+  # 8-byte magic, two bounded little-endian u64 lengths and two 32-byte
+  # digests. For the 256 MiB cap any nonzero high word is invalid.
+  _metadata=$(printf '%s\n' "$_footer" | LC_ALL=C awk '
+    { for (i=1;i<=NF;i++) { if ($i !~ /^[0-9]+$/ || $i > 255) exit 1; b[++n]=$i } }
+    END {
+      if (n != 88 || b[1]!=82 || b[2]!=86 || b[3]!=80 || b[4]!=75 || b[5]!=71 || b[6]!=48 || b[7]!=50 || b[8]!=0) exit 1
+      for (i=13;i<=16;i++) if (b[i]) exit 1
+      for (i=21;i<=24;i++) if (b[i]) exit 1
+      a=b[9]+256*b[10]+65536*b[11]+16777216*b[12]
+      c=b[17]+256*b[18]+65536*b[19]+16777216*b[20]
+      if (a<64 || c<64 || a>268435456 || c>268435456) exit 1
+      printf "%.0f %.0f ", a,c
+      for (i=25;i<=56;i++) printf "%02x",b[i]
+      printf " "
+      for (i=57;i<=88;i++) printf "%02x",b[i]
+      printf "\n"
+    }') || die 'invalid embedded Agent footer'
+  # shellcheck disable=SC2086
+  set -- $_metadata
+  [ "$#" -eq 4 ] || die 'invalid embedded Agent metadata'
+  _len_a=$1; _len_b=$2; _hash_a=$3; _hash_b=$4
+  [ "$((_size - 88 - _len_a - _len_b))" -ge 64 ] || die 'invalid embedded Agent offsets'
+  cache_src=$workdir/unified-agents
+  mkdir "$cache_src" || die 'cannot create embedded Agent staging'
+  _a=$cache_src/relvo-agent-linux-amd64; _b=$cache_src/relvo-agent-linux-arm64
+  tail -c "$((_len_a + _len_b + 88))" "$_carrier" | head -c "$_len_a" > "$_a" || die 'cannot extract amd64 Agent'
+  tail -c "$((_len_b + 88))" "$_carrier" | head -c "$_len_b" > "$_b" || die 'cannot extract arm64 Agent'
+  [ "$(wc -c < "$_a")" -eq "$_len_a" ] && [ "$(wc -c < "$_b")" -eq "$_len_b" ] || die 'truncated embedded Agent'
+  verify_digest "$_a" "$_hash_a"; verify_native_header "$_a" amd64
+  verify_digest "$_b" "$_hash_b"; verify_native_header "$_b" arm64
+  printf '%s\n' "$_hash_a" > "$_a.sha256"
+  printf '%s\n' "$_hash_b" > "$_b.sha256"
+  log 'verified both embedded native Agents'
 }
 deploy_panel_cache() {
   # The panel owns its state directory. Publish as that account, so even
@@ -406,9 +454,27 @@ if [ -z "$panel_base" ]; then
   release_file SHA256SUMS.txt 1048576
 fi
 mkdir "$workdir/ready"
-for _bin in relvo relvo-panel relvo-agent; do if selected "$_bin"; then
-  obtain_binary "$_bin"; verify_native_header "$staged_bin"; mv -- "$staged_bin" "$workdir/ready/$_bin"
-fi; done
+# Old manifests retain explicit relvo-panel/relvo-agent entries. Do not
+# infer a legacy layout from a failed unified download or integrity check.
+if [ -z "$panel_base" ] && [ "$component" != cli ] &&
+    ! LC_ALL=C awk '{ name=$2; sub(/^\*/, "", name); if (name ~ /^relvo-(panel|agent)-linux-/) legacy=1 } END { exit !legacy }' "$workdir/SHA256SUMS.txt"; then
+  obtain_binary relvo strict
+  command -v head >/dev/null 2>&1 || die 'head is required for unified releases'
+  command -v tail >/dev/null 2>&1 || die 'tail is required for unified releases'
+  carrier=$staged_bin
+  verify_native_header "$carrier"
+  extract_unified_agents "$carrier"
+  # The installed service names are stable: a Panel copy dispatches by
+  # argv[0], and the node is the small native Agent (signed updater stays
+  # independent of the host carrier and is not recursively embedded).
+  if selected relvo; then cp -- "$carrier" "$workdir/ready/relvo"; fi
+  if selected relvo-panel; then cp -- "$carrier" "$workdir/ready/relvo-panel"; fi
+  if selected relvo-agent; then cp -- "$cache_src/relvo-agent-linux-$arch" "$workdir/ready/relvo-agent"; fi
+else
+  for _bin in relvo relvo-panel relvo-agent; do if selected "$_bin"; then
+    obtain_binary "$_bin"; verify_native_header "$staged_bin"; mv -- "$staged_bin" "$workdir/ready/$_bin"
+  fi; done
+fi
 if [ "$enroll" -eq 1 ]; then
   fetch "$panel_base/install/panel-ed25519.pub" "$workdir/panel.pub" 256
   panel_key=$(cat "$workdir/panel.pub")

@@ -54,15 +54,16 @@ flowchart LR
 
 ### 3.1 下载与校验
 
-从官网下载[安装脚本](https://relvo.boot.im/install.sh)，从 [Relvo 最新正式版发布页](https://github.com/BlueGrassN/Relvo/releases/latest) 下载面板主机对应架构的发行包及同批次的 `SHA256SUMS.txt`。每个面板包都包含两种架构的 Agent。安装器会逐一核对所选文件的 SHA-256 摘要。
+从官网下载[安装脚本](https://relvo.boot.im/install.sh)，从 [Relvo 最新正式版发布页](https://github.com/BlueGrassN/Relvo/releases/latest) 下载对应架构的统一发行包及同批次的 `SHA256SUMS.txt`。
 
-| 二进制 | 用途 | tarball |
+| 主机架构 | 发行包 | 解压内容 |
 | :--- | :--- | :--- |
-| `relvo-panel` | 面板程序及 AMD64、ARM64 节点下载包 | `relvo-panel-linux-<arch>.tar.gz` |
-| `relvo-agent` | 单独交付的节点程序 | `relvo-agent-linux-<arch>.tar.gz` |
-| `relvo` | 独立 CLI 数据面（单机转发） | `relvo-linux-<arch>.tar.gz` |
+| AMD64 | `relvo-linux-amd64.tar.gz` | `relvo` |
+| ARM64 | `relvo-linux-arm64.tar.gz` | `relvo` |
 
-如果已下载全部六个包，在下载目录执行以下命令。任何一项校验失败都应停止安装。
+每个包仅有一个可执行文件，包含面板、独立 CLI、Agent 入口及两种架构的原生 Agent。使用 `./relvo --help`、`./relvo panel --help`、`./relvo agent --help` 选择角色。安装器保持已有服务、配置路径和独立 Agent 升级格式，并兼容旧版分包发行。
+
+如果已下载两个包，在下载目录执行以下命令；任何一项校验失败都应停止安装。
 
 ```bash
 sha256sum -c SHA256SUMS.txt

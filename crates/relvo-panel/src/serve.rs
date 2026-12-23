@@ -75,12 +75,18 @@ fn prepare_acme_and_epoch(
     acme::prepare(&config.acme, &acme_cert_dir)
 }
 
+fn load_serve_config(config_path: Option<&Path>) -> anyhow::Result<Config> {
+    let config = load_config(config_path)?;
+    crate::embedded_agents::validate()?;
+    Ok(config)
+}
+
 pub async fn run_serve(
     config_path: Option<&Path>,
     init_token_file: Option<PathBuf>,
     bootstrap_email_override: Option<String>,
 ) -> anyhow::Result<()> {
-    let config = load_config(config_path)?;
+    let config = load_serve_config(config_path)?;
     init_tracing(&config.effective_log_filter())?;
     relvo_sys_io::ignore_sigpipe()?;
     match relvo_sys_io::raise_nofile_limit(65_536) {
